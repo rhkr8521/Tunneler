@@ -117,6 +117,22 @@ def test_single_sign_on_and_revocation(run):
     run(body)
 
 
+def test_letter_case_never_loosens_a_login_rule(run):
+    async def body(env):
+        await env.server()
+        base = await env.app(web.get("/{tail:.*}", lambda r: web.Response(text=r.path)))
+        tid, token = await env.create()
+        await env.admin("/api/access/users", {"name": "kim", "password": "kim-password"})
+        await env.route(tid, type="http", hostname=HOST, service=base, path="^/Docs")  # 공개 규칙은 적은 그대로만 맞는다
+        await env.route(tid, type="http", hostname=HOST, service=base, path="^/(?!public)", access=RULE)
+        await env.route(tid, type="http", hostname=HOST, service=base)
+        await env.connect(token)
+        for path, want in (("/Docs", 200), ("/docs", 401), ("/public", 200), ("/Public", 401), ("/secret", 401)):
+            async with env.visit("GET", path, host=HOST, headers={"Accept": "*/*"}) as r:
+                assert r.status == want, path
+    run(body)
+
+
 def test_stolen_cookie_is_useless_on_another_network(run):
     """브라우저는 같은 이름의 다른 포트에 있는 앱에도 쿠키를 보낸다."""
     async def body(env):
@@ -179,7 +195,8 @@ def test_protected_path_cannot_be_reached_by_other_spellings(run):
         await env.route(tid, type="http", hostname=HOST, service=base, path="^/admin", access=RULE)
         await env.route(tid, type="http", hostname=HOST, service=base)
         await env.connect(token)
-        for path in ("/admin", "//admin", "/%61dmin", "/x/../admin", "/x/%2e%2e/admin", "/x%2f..%2fadmin", "/./admin", "/admin;x", "/%5cadmin"):
+        for path in ("/admin", "//admin", "/%61dmin", "/x/../admin", "/x/%2e%2e/admin", "/x%2f..%2fadmin", "/./admin", "/admin;x", "/%5cadmin",
+                     "/Admin", "/ADMIN/x", "/%41dmin", "/x/../aDmin"):
             reader, writer = await asyncio.open_connection("127.0.0.1", URL(env.url).port)
             writer.write(f"GET {path} HTTP/1.1\r\nHost: {HOST}\r\nX-Forwarded-For: 203.0.113.10\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
             assert b" 401 " in (await reader.read(200)).split(b"\r\n")[0], path
