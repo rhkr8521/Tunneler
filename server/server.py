@@ -2535,6 +2535,11 @@ def block_list() -> List[Dict[str, Any]]:
                     for ip, m in BOT_IP_FLAGS.items() if m["expires_at"] > now]
 
 
+async def control_turn(request: web.Request) -> web.Response:
+    return ok(running=TURN.running, error=TURN.error, conflict=TURN.conflict,
+              ports=[TURN.port, TURN.tls_port if TURN.tls else 0] if TURN.running else [])
+
+
 async def control_blocked(request: web.Request) -> web.Response:
     return ok(items=block_list())
 
@@ -2571,6 +2576,7 @@ async def start_control() -> Optional[web.AppRunner]:
     app.router.add_get("/2fa", control_2fa)
     app.router.add_post("/2fa/{action:begin|confirm|disable}", control_2fa)
     app.router.add_get("/blocked", control_blocked)
+    app.router.add_get("/turn", control_turn)
     app.router.add_post("/unblock", control_unblock)
     runner, path = web.AppRunner(app, access_log=None), os.path.join(DATA_DIR, "control.sock")
     await runner.setup()
