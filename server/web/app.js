@@ -280,7 +280,7 @@ const dirty = form => { form.dataset.dirty = ''; };
 const clean = form => { delete form.dataset.dirty; };
 
 const NAV = [
-  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['access', L('접근 정책', 'Access')],
+  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['history', L('접속 기록', 'History')], ['access', L('접근 정책', 'Access')],
   ['alerts', L('거부된 연결', 'Refused')], ['logs', L('로그', 'Logs')],
 ];
 let navKey = '';
@@ -294,13 +294,15 @@ function renderNav() {
   $('nav').replaceChildren(...NAV.map(([path, label]) => h('a', {
     href: '#/' + path, 'aria-current': (current === path || (path === '' && ['t', 'new'].includes(current))) && 'page',
   }, label, path === 'alerts' && fresh > 0 && h('span', { class: 'count' }, fresh > 99 ? '99+' : fresh))));
+  const nav = $('nav'), on = nav.querySelector('[aria-current]');  // 좁은 화면에서는 메뉴가 옆으로 넘어간다
+  if (on) nav.scrollLeft = on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
 }
 function route() {
   if (!state.snap) return;
   const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   parts = []; tickers.clear(); logSinks.clear(); eventSinks.clear();
   if (watching) watch('');
-  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
+  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, history: historyPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
   $('view').replaceChildren(...[page()].flat());
   renderNav();
 }
@@ -1319,6 +1321,65 @@ function usersPage() {
       users.map(u => ({ cells: [h('strong', { class: 'break' }, u.name), when(u.created_at * 1000), last(u.last_login), menu([[L('비밀번호 바꾸기', 'Change password'), () => change(u)], [L('삭제', 'Delete'), () => removeUser(u), true]])] }))) : empty(L('아직 사용자가 없습니다', 'No users yet')))),
     live(d => d.access.tokens, tokens => panel(L('서비스 토큰', 'Service tokens'), null, button(L('토큰 만들기', 'Create token'), addToken), tokens.length ? table([{ label: L('이름', 'Name') }, { label: 'ID' }, { label: L('마지막 사용', 'Last used') }, { label: '', end: true }],
       tokens.map(t => ({ cells: [h('strong', {}, t.name), h('span', { class: 'mono break' }, t.id), last(t.last_used), button(L('삭제', 'Delete'), () => removeToken(t), 'plain danger')] }))) : empty(L('아직 토큰이 없습니다', 'No tokens yet'))))];
+}
+
+/* ===== 접속 기록 캘린더 ===== */
+const CODES = ['LAN', ...[...Array(676).keys()].map(i => String.fromCharCode(65 + Math.floor(i / 26), 65 + i % 26))].filter(c => c === 'LAN' || countryEnglish(c) !== c);
+function historyPage() {
+  let view = null, month = '', date = '', tunnel = '', search = '', page = 1, timer, asked = 0;
+  const grid = h('div', { class: 'month' }), title = h('strong', { role: 'status' }), dayTitle = h('h2'), dayTotal = h('span', { class: 'muted num' }), list = h('div', { class: 'paged' });
+  const utc = text => new Date(text + 'T00:00:00Z'), shift = n => { const d = utc(month + '-01'); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 7); };
+  const say = (text, options) => utc(text).toLocaleDateString(locale, { ...options, timeZone: 'UTC' });
+  async function load() {
+    const turn = ++asked, q = search.toLowerCase();
+    const codes = q ? CODES.filter(c => [c, placeName(c), c !== 'LAN' && countryEnglish(c)].some(x => x && (x === c ? x.toLowerCase() === q : x.toLowerCase().includes(q)))) : [];
+    const r = await api('/api/admin/history?' + new URLSearchParams({ month, date, tunnel, search: q, countries: codes, page }));
+    if (turn !== asked) return;  // 더 나중에 보낸 요청이 있다
+    if (!r.ok) return toast(explain(r), true);
+    view = r; ({ month, date, page } = r);
+    drawMonth(); drawDay();
+  }
+  const go = to => { month = to; return load(); };
+  const back = button('‹', () => go(shift(-1)), 'plain', { 'aria-label': L('이전 달', 'Previous month') }), next = button('›', () => go(shift(1)), 'plain', { 'aria-label': L('다음 달', 'Next month') });
+  function drawMonth() {
+    const last = new Date(Date.UTC(+month.slice(0, 4), +month.slice(5), 0)).getUTCDate(), most = Math.max(1, ...Object.values(view.days).map(d => d.ips));
+    const focused = grid.contains(document.activeElement) && document.activeElement.dataset.day;
+    title.textContent = say(month + '-01', { year: 'numeric', month: 'long' });
+    back.disabled = month <= view.oldest.slice(0, 7); next.disabled = month >= view.today.slice(0, 7);
+    grid.replaceChildren(...[...Array((utc(month + '-01').getUTCDay() + 6) % 7)].map(() => h('span')), ...[...Array(last).keys()].map(i => {
+      const day = `${month}-${String(i + 1).padStart(2, '0')}`, n = view.days[day]?.ips || 0, share = n && Math.round(10 + 75 * n / most);
+      const cell = h('button', { type: 'button', 'data-day': day, class: share >= 78 ? 'deep' : share >= 62 ? 'mid' : '', 'aria-pressed': String(day === date), disabled: day > view.today || day < view.oldest,
+        'aria-label': `${say(day, { month: 'long', day: 'numeric' })}, ${L(`IP ${n}개`, `${n} addresses`)}`, onclick: () => { date = day; page = 1; load(); } }, h('small', {}, i + 1), h('b', {}, n ? n.toLocaleString(locale) : ''));
+      cell.style.setProperty('--share', share + '%');
+      return cell;
+    }));
+    if (focused) grid.querySelector(`[data-day="${focused}"]`)?.focus();
+  }
+  function drawDay() {
+    const { ips, visits } = view.total;
+    dayTitle.textContent = say(date, { month: 'long', day: 'numeric', weekday: 'long' });
+    dayTotal.textContent = ips ? L(`IP ${ips.toLocaleString(locale)}개, 접속 ${visits.toLocaleString(locale)}회`, `${ips.toLocaleString(locale)} addresses, ${visits.toLocaleString(locale)} visits`) : '';
+    const name = id => findTunnel(id)?.name;
+    const toggle = async x => { if (await (x.blocked ? unblockIp(x.ip, x.tunnel) : blockIp(x.ip, x.tunnel, name(x.tunnel)))) load(); };
+    list.replaceChildren(...[view.items.length ? table([{ label: 'IP' }, { label: L('국가', 'Country') }, { label: L('터널', 'Tunnel') }, { label: L('횟수', 'Visits'), end: true, num: true }, { label: L('처음', 'First'), num: true }, { label: L('마지막', 'Last'), num: true }, { label: '', end: true }],
+      view.items.map(x => ({ cells: [ipText(x.ip), country(x.country), name(x.tunnel) ? h('a', { class: 'break', href: tunnelUrl(x.tunnel, 'visitors') }, name(x.tunnel)) : h('span', { class: 'muted' }, L('삭제된 터널', 'Deleted tunnel')), x.count.toLocaleString(locale), x.first_seen.slice(0, 5), x.last_seen.slice(0, 5),
+        name(x.tunnel) && (x.blocked ? button(L('차단 해제', 'Unblock'), () => toggle(x), 'plain') : button(L('차단', 'Block'), () => toggle(x), 'plain danger'))] })))
+      : empty(search || tunnel ? L('검색 결과가 없습니다', 'No matches') : L('접속 기록이 없습니다', 'No visitors')), pageFoot(page, view.pages, n => { page = n; return load(); })].filter(Boolean));
+  }
+  const pick = h('select', { 'aria-label': L('터널', 'Tunnel'), onchange: () => { tunnel = pick.value; page = 1; load(); } }, h('option', { value: '' }, L('모든 터널', 'All tunnels')), state.snap.tunnels.map(t => h('option', { value: t.id }, t.name)));
+  const box = h('input', { type: 'search', placeholder: L('IP 또는 국가 검색', 'Search IP or country'), 'aria-label': L('IP 또는 국가 검색', 'Search IP or country'), oninput: () => { clearTimeout(timer); timer = setTimeout(() => { search = box.value.trim(); page = 1; load(); }, 250); } });
+  load();
+  const seen = d => JSON.stringify(d.tunnels.map(t => t.visitors));
+  parts.push({ last: seen(state.snap), at: Date.now(), update() {  // 오늘을 보고 있으면 새 방문자가 올 때 다시 읽는다
+    if (!view || date !== view.today || Date.now() - this.at < 10000 || list.contains(document.activeElement)) return;
+    const now = seen(state.snap);
+    if (now !== this.last) { this.last = now; this.at = Date.now(); load(); }
+  } });
+  return [h('div', { class: 'head' }, h('h1', {}, L('접속 기록', 'History'))), h('div', { class: 'filters' }, pick, box),
+    h('div', { class: 'calendar' },
+      h('section', { class: 'panel' }, h('header', {}, h('div', { class: 'month-nav' }, back, title, next), button(L('오늘', 'Today'), () => { date = view.today; page = 1; return go(date.slice(0, 7)); })),
+        h('div', { class: 'weekdays', 'aria-hidden': 'true' }, DAYS.map(([, label]) => h('span', {}, label))), grid),
+      h('section', { class: 'panel' }, h('header', {}, dayTitle, dayTotal), list))];
 }
 
 /* ===== 접근 정책 ===== */

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 288" role="img" aria-label="방문자는 공개 서버로 접속하고, 집이나 회사 안의 클라이언트가 서버로 먼저 연결해 둔 터널을 통해 서비스에 닿습니다." font-family="system-ui,-apple-system,Segoe UI,Apple SD Gothic Neo,Malgun Gothic,Noto Sans KR,Noto Sans CJK KR,sans-serif">
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 8 4 0 8z" fill="#1f6b47"/></marker></defs>
+<rect x="8" y="104" width="136" height="80" rx="10" fill="#ffffff" stroke="#b4beb6"/>
+<text x="76" y="140" fill="#18231d" font-size="17" font-weight="650" text-anchor="middle">방문자</text>
+<text x="76" y="164" fill="#5a675f" font-size="14" font-weight="400" text-anchor="middle">브라우저, 앱</text>
+<path d="M150 144H262" stroke="#1f6b47" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<text x="206" y="130" fill="#5a675f" font-size="14" font-weight="400" text-anchor="middle">HTTPS</text>
+<text x="206" y="170" fill="#5a675f" font-size="14" font-weight="400" text-anchor="middle">TCP, UDP</text>
+<rect x="270" y="84" width="190" height="120" rx="12" fill="#1f6b47"/>
+<g transform="translate(349 98)"><path d="M7 23v-5a9 9 0 0 1 18 0v5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/><path d="M13 23v-4a3 3 0 0 1 6 0v4" fill="none" stroke="#e0a64e" stroke-width="3" stroke-linecap="round"/></g>
+<text x="365" y="154" fill="#ffffff" font-size="17" font-weight="650" text-anchor="middle">Tunneler 서버</text>
+<text x="365" y="180" fill="#cfe3d8" font-size="14" font-weight="400" text-anchor="middle">공개 IP가 있는 컴퓨터</text>
+<rect x="590" y="32" width="362" height="224" rx="14" fill="#eef2ee" stroke="#b4beb6" stroke-dasharray="5 5"/>
+<text x="610" y="60" fill="#5a675f" font-size="14" font-weight="600" text-anchor="start">집, 회사 네트워크</text>
+<path d="M626 126H468" stroke="#1f6b47" stroke-width="2" marker-end="url(#a)"/>
+<path d="M626 138H468" stroke="#1f6b47" stroke-width="2" marker-end="url(#a)"/>
+<path d="M626 150H468" stroke="#1f6b47" stroke-width="2" marker-end="url(#a)"/>
+<path d="M626 162H468" stroke="#1f6b47" stroke-width="2" marker-end="url(#a)"/>
+<text x="527" y="106" fill="#5a675f" font-size="14" font-weight="400" text-anchor="middle">암호화 연결 4개</text>
+<text x="527" y="190" fill="#5a675f" font-size="14" font-weight="400" text-anchor="middle">안에서 밖으로</text>
+<rect x="630" y="104" width="128" height="80" rx="10" fill="#ffffff" stroke="#1f6b47" stroke-width="2"/>
+<text x="694" y="140" fill="#18231d" font-size="16" font-weight="650" text-anchor="middle">클라이언트</text>
+<text x="694" y="164" fill="#5a675f" font-size="13.5" font-weight="400" text-anchor="middle">포트 개방 없음</text>
+<path d="M764 144C786.0 144 786.0 92 808 92" stroke="#1f6b47" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<rect x="814" y="73" width="124" height="38" rx="8" fill="#ffffff" stroke="#b4beb6"/>
+<text x="826" y="97" fill="#18231d" font-size="14" font-weight="500" text-anchor="start">웹사이트</text>
+<text x="928" y="97" fill="#5a675f" font-size="13" font-weight="400" text-anchor="end">:8888</text>
+<path d="M764 144H808" stroke="#1f6b47" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<rect x="814" y="125" width="124" height="38" rx="8" fill="#ffffff" stroke="#b4beb6"/>
+<text x="826" y="149" fill="#18231d" font-size="14" font-weight="500" text-anchor="start">SSH</text>
+<text x="928" y="149" fill="#5a675f" font-size="13" font-weight="400" text-anchor="end">:22</text>
+<path d="M764 144C786.0 144 786.0 196 808 196" stroke="#1f6b47" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<rect x="814" y="177" width="124" height="38" rx="8" fill="#ffffff" stroke="#b4beb6"/>
+<text x="826" y="201" fill="#18231d" font-size="14" font-weight="500" text-anchor="start">게임 서버</text>
+<text x="928" y="201" fill="#5a675f" font-size="13" font-weight="400" text-anchor="end">:25565</text>
+</svg>

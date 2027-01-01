@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+from conftest import AUTH
 from history import MAX_SESSIONS_PER_DAY, History, _day
 
 
@@ -66,3 +67,54 @@ def test_damaged_file_and_previous_records(tmp_path):
         assert not times.exists() and not sessions.exists()
         db.close()
     asyncio.run(body())
+
+
+def test_calendar_counts_people_per_day_and_finds_them(tmp_path):
+    async def body():
+        where = {"1.1.1.1": "AU", "2.2.2.2": "FR", "3.3.3.3": "FR"}
+        db = History(str(tmp_path / "h.db"), 90, print, where.get)
+        for key, value in {("a", "2026-12-26", "1.1.1.1"): [5, "08:00:00", "09:00:00"],
+                           ("b", "2026-12-26", "1.1.1.1"): [2, "10:00:00", "11:00:00"],
+                           ("a", "2026-12-26", "2.2.2.2"): [9, "01:00:00", "02:00:00"],
+                           ("a", "2026-12-31", "3.3.3.3"): [1, "01:00:00", "01:00:00"],
+                           ("a", "2027-01-01", "3.3.3.3"): [1, "01:00:00", "01:00:00"]}.items():
+            db.visits[key] = value
+        # 같은 IP가 터널 두 곳에 와도 한 명으로 센다
+        assert await db.month("2026-12", "", "", []) == {"2026-12-26": {"ips": 2, "visits": 16},
+                                                         "2026-12-31": {"ips": 1, "visits": 1}}
+        assert await db.month("2026-12", "b", "", []) == {"2026-12-26": {"ips": 1, "visits": 2}}
+        assert list(await db.month("2026-12", "a", "1.1.1", [])) == ["2026-12-26"]
+        assert (await db.month("2026-12", "", "fr", ["FR"]))["2026-12-26"] == {"ips": 1, "visits": 9}
+        items, pages, page = await db.on_day("2026-12-26", "", "", [], 9, 2)
+        assert (len(items), pages, page) == (1, 2, 2) and items[0]["tunnel"] == "b"
+        items, _, _ = await db.on_day("2026-12-26", "", "", [], 1, 20)
+        assert [i["count"] for i in items] == [9, 5, 2]
+        db.close()
+    asyncio.run(body())
+
+
+def test_history_page_over_http(run):
+    async def body(env):
+        await env.server()
+        tid, token = await env.create("홈")
+        await env.route(tid, type="http", hostname="h.example.com", service="hello_world", path="")
+        await env.connect(token)
+        async with env.visit("GET", "/", host="h.example.com", ip="203.0.113.10") as r:
+            assert r.status == 200
+
+        async def get(query="", want=200):
+            async with env.http.get(f"{env.url}/api/admin/history{query}", auth=AUTH) as r:
+                assert r.status == want
+                return await r.json()
+        data = await get()
+        assert data["date"] == data["today"] and data["days"][data["today"]] == {"ips": 1, "visits": 1} == data["total"]
+        assert (data["items"][0]["ip"], data["items"][0]["tunnel"], data["items"][0]["blocked"]) == ("203.0.113.10", tid, False)
+        assert (await get("?search=9.9.9"))["items"] == []
+        other = await get(f"?month=2026-01&date={data['today']}")  # 다른 달로 넘겨도 고른 날짜는 그대로다
+        assert other["days"] == {} and other["total"]["ips"] == 1 and len(other["items"]) == 1
+        await get("?date=2026-13-01", 400)
+        await env.admin(f"/api/managed/{tid}", {}, "DELETE")
+        assert (await get())["items"][0]["tunnel"] == tid
+        async with env.http.get(f"{env.url}/api/admin/history") as r:
+            assert r.status == 401
+    run(body)

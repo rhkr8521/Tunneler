@@ -313,7 +313,7 @@ def save_state(now: bool = True) -> None:
 # ===== 기록 =====
 USAGE = JsonStore(USAGE_FILE, 10.0)
 STORES = (USAGE,)
-HISTORY = History(HISTORY_FILE, HISTORY_DAYS, logger.warning)
+HISTORY = History(HISTORY_FILE, HISTORY_DAYS, logger.warning, lambda ip: country_of(ip))
 HISTORY.import_json(*(os.path.join(DATA_DIR, name) for name in
                       ("ip_history_times.json", "ip_sessions.json", "ip_history.json")))
 
@@ -2650,6 +2650,28 @@ async def api_client_history(request: web.Request) -> web.Response:
 
 
 @require_admin
+async def api_history(request: web.Request) -> web.Response:
+    """달력에 쓸 한 달의 날짜별 수와, 고른 날짜에 접속한 IP"""
+    today = datetime.date.today()
+    try:
+        day = datetime.date.fromisoformat(request.query.get("date") or today.isoformat())
+        month = datetime.date.fromisoformat((request.query.get("month") or day.isoformat()[:7]) + "-01")
+    except ValueError:
+        return fail("bad_date")
+    countries = [c for c in request.query.get("countries", "").split(",") if c][:300]
+    wanted = request.query.get("tunnel", ""), request.query.get("search", "").strip().lower()[:64], countries
+    days = await HISTORY.month(month.isoformat()[:7], *wanted)
+    items, pages, page = await HISTORY.on_day(day.isoformat(), *wanted, query_int(request, "page", 1, 1, 1 << 31), 20)
+    total = days.get(day.isoformat()) if day.isoformat()[:7] == month.isoformat()[:7] else None
+    if total is None:
+        total = (await HISTORY.month(day.isoformat()[:7], *wanted)).get(day.isoformat(), {"ips": 0, "visits": 0})
+    for item in items:
+        item["country"], item["blocked"] = country_of(item["ip"]), item["ip"] in deny_rules(item["tunnel"])[0]
+    return ok(today=today.isoformat(), oldest=(today - datetime.timedelta(days=HISTORY_DAYS)).isoformat(),
+              month=month.isoformat()[:7], days=days, date=day.isoformat(), total=total, items=items, pages=pages, page=page)
+
+
+@require_admin
 async def api_ip_sessions(request: web.Request) -> web.Response:
     sub, ip = request.match_info["sub"], request.query.get("ip", "").strip()
     if not ip:
@@ -3813,6 +3835,7 @@ def make_app() -> web.Application:
     post("/api/admin/limits/{sub}", api_limits_set)
     get("/api/admin/clients/{sub}/history", api_client_history)
     get("/api/admin/clients/{sub}/sessions", api_ip_sessions)
+    get("/api/admin/history", api_history)
     get("/api/logs/list", api_logs_list)
     get("/api/logs/get", api_logs_get)
     app.on_startup.append(on_startup)
