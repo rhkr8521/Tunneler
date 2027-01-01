@@ -213,6 +213,7 @@ curl https://tunnel.example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-s
 ### 알아 둘 점
 
 - 모든 서버가 터널과 Cloudflare 토큰을 함께 가집니다. 한 대가 뚫리면 모두 위험하니 믿을 수 있는 서버만 추가하세요. 대시보드에서 **삭제**하면 그 서버의 설정과 토큰을 지우고 서버끼리 쓰는 키를 바꿉니다.
+- 삭제한 서버에는 웹 주소의 인증서와 접속 기록이 남습니다. 서버를 반납하거나 다른 사람에게 넘기기 전에 그 서버에서 `sudo apt purge tunneler-server`를 실행하고, `sudo certbot certificates`에 나온 인증서를 `sudo certbot delete --cert-name 이름`으로 지우세요.
 - 꺼져 있는 서버를 삭제하면 그 서버 안의 토큰은 지울 수 없습니다. 그 서버를 더 이상 믿을 수 없다면 Cloudflare 토큰과 터널 토큰을 교체하세요.
 - 인증서는 서버마다 따로 받습니다. 개인 키를 서버끼리 주고받지 않습니다.
 - TURN은 서버마다 따로 켭니다.

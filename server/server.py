@@ -15,6 +15,7 @@ import base64
 import contextlib
 import datetime
 import functools
+import glob
 import hashlib
 import hmac
 import html
@@ -4197,8 +4198,9 @@ class ServerHooks(Hooks):
             STATE["access"].update(secret=secrets.token_hex(32), users={}, tokens={})
             CLOUDFLARE.adopt({})
             write_state()
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(STATE_FILE + ".bak")
+            for old in (STATE_FILE + ".bak", *glob.glob(glob.escape(STATE_FILE) + ".before-*")):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(old)
             rebuild_routes()
 
     @staticmethod

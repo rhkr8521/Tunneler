@@ -333,12 +333,14 @@ def test_removed_server_forgets_and_cannot_return(pair):
         await a.until(lambda: p.state(b.id, synced=True))
         assert (await p.serve(b))[0] == 200
         saved = (b.dir / "cluster.json").read_text()
+        kept = b.dir / "admin_state.json.before-1"  # 메인이었다가 물러날 때 보관한 설정
+        kept.write_text("old secrets")
         assert (await a.admin(f"/api/servers/{(await p.servers())['main']}", None, "DELETE"))[0] == 409
         assert (await a.admin(f"/api/servers/{b.id}", None, "DELETE"))[0] == 200
         assert p.dns() == [IPS[0]] and p.dns("tunnel-2.example.com") == []
         await a.until(lambda: not (b.dir / "cluster.json").exists())
         await a.until(lambda: "secret tunnel" not in (b.dir / "admin_state.json").read_text())
-        assert not (b.dir / "cloudflare.json").exists() and not (b.dir / "admin_state.json.bak").exists()
+        assert not kept.exists() and not (b.dir / "cloudflare.json").exists() and not (b.dir / "admin_state.json.bak").exists()
         assert json.loads(saved)["key"] != json.loads((a.dir / "cluster.json").read_text())["key"]
         # 예전 설정을 되살려도 다시 들어올 수 없고, 가지고 있던 것을 지운다
         b.main.kill()
