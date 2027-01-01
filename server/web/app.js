@@ -176,14 +176,17 @@ const confirmDialog = (title, text, label, danger = true) => new Promise(resolve
 });
 
 /* ===== 서버 통신 ===== */
-async function api(path, data, method) {
+const signed = headers => ({ ...headers, 'X-Tunneler-Key': store.get('key') || '' });
+const signedOut = () => { store.set('key', null); location.href = '/login' + location.hash; };
+async function api(path, data, method, raw) {
   let response;
   try {
-    response = await fetch(path, data === undefined && !method ? {} : {
-      method: method || 'POST', headers: { 'Content-Type': 'application/json' }, body: data === undefined ? undefined : JSON.stringify(data),
+    response = await fetch(path, data === undefined && !method ? { headers: signed() } : {
+      method: method || 'POST', headers: signed({ 'Content-Type': 'application/json' }), body: data === undefined ? undefined : JSON.stringify(data),
     });
   } catch { return { ok: false, reason: 'network' }; }
-  if (response.status === 401) { location.href = '/login' + location.hash; return { ok: false, reason: 'unauthorized' }; }
+  if (response.status === 401) { signedOut(); return { ok: false, reason: 'unauthorized' }; }
+  if (raw && response.ok) return { ok: true, blob: await response.blob() };
   try { return await response.json(); } catch { return { ok: false, reason: 'network' }; }
 }
 const explain = r => (REASONS[r.reason] || L('처리하지 못했습니다', 'Something went wrong') + ` (${r.reason})`) + (r.items && r.items.length ? `: ${r.items.join(', ')}` : '') + (r.reason === 'cf_error' && r.detail ? `: ${r.detail}` : '');
@@ -215,7 +218,7 @@ function watch(id) {  // 실시간 로그를 볼 터널. 보는 동안만 서버
 }
 
 function connect() {
-  socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/admin_ws');
+  socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/admin_ws', ['tunneler-admin', store.get('key') || 'none']);
   socket.onopen = () => { if (watching) watch(watching); };
   socket.onmessage = event => {
     const msg = JSON.parse(event.data);
@@ -1555,7 +1558,13 @@ function logsPage() {
   const box = h('div', { class: 'log', tabindex: 0, 'aria-label': L('로그', 'Log') });
   const filter = h('input', { type: 'search', placeholder: L('찾을 내용', 'Filter'), 'aria-label': L('찾을 내용', 'Filter'), style: 'width:13rem', oninput: () => draw() });
   const source = h('select', { style: 'width:auto', 'aria-label': L('로그 파일', 'Log file'), onchange: () => pick(source.value) }, h('option', { value: '' }, L('실시간', 'Live')));
-  const download = h('a', { class: 'btn', hidden: true }, L('내려받기', 'Download'));
+  const download = button(L('내려받기', 'Download'), async () => {
+    const name = source.value, r = await api(`/api/logs/get?mode=full&name=${encodeURIComponent(name)}`, undefined, undefined, true);
+    if (!r.ok) return toast(explain(r), true);
+    const url = URL.createObjectURL(r.blob);
+    h('a', { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }, '', { hidden: true });
   const clear = button(L('비우기', 'Clear'), () => act('/api/admin/logs/clear', {}, L('실시간 로그를 비웠습니다', 'Live log cleared')));
   let file = null;
   const line = text => h('div', { class: /FAIL|BLOCK|REJECT|ERROR/.test(text) ? 'bad' : /WARN|FLAG/.test(text) ? 'warn' : null }, text);
@@ -1569,7 +1578,6 @@ function logsPage() {
   async function pick(name) {
     clear.hidden = !!name; download.hidden = !name;
     if (!name) { file = null; return draw(); }
-    download.href = `/api/logs/get?mode=full&name=${encodeURIComponent(name)}`;
     const r = await api(`/api/logs/get?name=${encodeURIComponent(name)}`);
     if (!r.ok) return toast(explain(r), true);
     file = r.text.split('\n');
@@ -1601,7 +1609,7 @@ const themeButton = button(themeLabel(store.get('theme') || ''), () => {
   if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
   themeButton.textContent = themeLabel(t);
 }, 'plain');
-$('tools').append(themeButton, button(KO ? 'English' : '한국어', () => { store.set('lang', KO ? 'en' : 'ko'); location.reload(); }, 'plain'), h('a', { class: 'btn plain', href: '/logout' }, L('로그아웃', 'Sign out')));
+$('tools').append(themeButton, button(KO ? 'English' : '한국어', () => { store.set('lang', KO ? 'en' : 'ko'); location.reload(); }, 'plain'), button(L('로그아웃', 'Sign out'), async () => { await api('/api/logout', {}); signedOut(); }, 'plain'));
 renderNav();
 $('view').append(h('p', { class: 'muted' }, L('불러오는 중…', 'Loading…')));
 addEventListener('hashchange', () => { route(); scrollTo(0, 0); $('view').focus({ preventScroll: true }); });

@@ -18,6 +18,7 @@
     access: '이 주소는 로그인한 사람만 볼 수 있습니다.', access_denied: u => `${u} 사용자는 이 주소를 볼 수 없습니다. 다른 사용자로 로그인하세요.`,
     not_allowed: '이 주소를 볼 권한이 없습니다.', bad_target: '주소가 올바르지 않습니다. 처음 주소로 다시 접속하세요.',
     empty: '아이디와 비밀번호를 입력하세요.', network: '서버에 연결할 수 없습니다. 잠시 뒤 다시 시도하세요.',
+    storage: '브라우저가 사이트 데이터를 저장하지 못하게 되어 있습니다. 이 주소의 쿠키와 사이트 데이터를 허용하세요.',
   } : {
     username: 'Username', password: 'Password', signin: 'Sign in', busy: 'Checking…',
     invalid_credentials: 'The username or password is incorrect.',
@@ -31,6 +32,7 @@
     access: 'Sign in to open this address.', access_denied: u => `${u} cannot open this address. Sign in as someone else.`,
     not_allowed: 'You do not have access to this address.', bad_target: 'That address is not valid. Open the original address again.',
     empty: 'Enter your username and password.', network: 'Cannot reach the server. Try again shortly.',
+    storage: 'The browser is not allowed to store site data. Allow cookies and site data for this address.',
   };
   for (const node of document.querySelectorAll('[data-t]')) {
     const t = text[node.dataset.t];
@@ -50,6 +52,10 @@
     (on ? form.code : form.password).focus();
   };
   if (back) back.addEventListener('click', () => { form.password.value = ''; show(''); ask(false); });
+  // 이미 로그인되어 있으면 바로 연다
+  let key = null;
+  try { key = !access && localStorage.getItem('tunneler.key'); } catch { /* 저장소를 쓸 수 없는 환경 */ }
+  if (key) fetch('/api/session', { headers: { 'X-Tunneler-Key': key } }).then(r => { if (r.ok) location.replace('/dashboard' + location.hash); }, () => {});
   const show = message => { error.textContent = message; error.hidden = !message; };
 
   function countdown(seconds) {
@@ -78,6 +84,8 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, code, to: new URLSearchParams(location.search).get('to') }),
       });
       const data = await response.json();
+      // 쿠키와 달리 이 저장소는 포트까지 같아야 읽을 수 있다. 쿠키만 새어 나가도 대시보드에 들어올 수 없다
+      if (data.ok && !access) try { localStorage.setItem('tunneler.key', data.key); } catch { return show(text.storage); }
       if (data.ok) { location.replace(access ? data.location : '/dashboard' + location.hash); return; }
       if (data.reason === 'code_required') ask(true);
       else if (data.reason === 'ip_blocked') show(text.ip_blocked(data.ip));

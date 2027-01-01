@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import resource
 import secrets
 import signal
 import socket
@@ -85,6 +86,7 @@ HISTORY_FILE = os.getenv("HISTORY_FILE", os.path.join(DATA_DIR, "history.db"))
 ADMIN_USER = os.getenv("ADMIN_USERNAME", "")
 ADMIN_PASS = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_SESSION_COOKIE = "tunneler_admin_session"
+ADMIN_WS_PROTOCOL = "tunneler-admin"
 ADMIN_SESSION_TTL = env_int("ADMIN_SESSION_TTL_SECONDS", 43200, 300, 30 * 86400)
 
 BASE_DOMAIN = os.getenv("BASE_DOMAIN", "").strip().strip(".").lower()
@@ -1106,6 +1108,7 @@ class Tunnel:
         self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
         self.tx = self.rx = 0
         self.closed = False
+        self.full_at = float("-inf")
         self._policy = True
         self._policy_at = 0.0
 
@@ -1283,9 +1286,21 @@ class Tunnel:
         for flow in list(mapping.flows.values()):
             self.close_flow(flow, notify=True)
 
+    def full(self, now_open: int, limit: int, proto: str) -> bool:
+        if now_open < limit:
+            return False
+        if time.monotonic() - self.full_at > 60:
+            self.full_at = time.monotonic()
+            ring_log(f"LIMIT {self.label} has too many {proto} connections ({now_open})")
+        return True
+
     async def _accept(self, mapping: Mapping, reader, writer) -> None:
         peer = writer.get_extra_info("peername")
         ip = normalize_ip(peer[0] if peer else "") or "0.0.0.0"
+        if self.full(len(self.streams), MAX_TUNNEL_STREAMS, "TCP") or self.full(
+                sum(len(t.streams) for t in TUNNELS.values()), MAX_STREAMS, "TCP"):
+            writer.transport.abort()
+            return
         if self.closed or not self.visitor_ok(ip, mapping, "tcp"):
             writer.transport.abort()
             return
@@ -1306,6 +1321,8 @@ class Tunnel:
         now = time.monotonic()
         if flow is None:
             ip = normalize_ip(addr[0]) or "0.0.0.0"
+            if self.full(len(self.flows), MAX_TUNNEL_FLOWS, "UDP"):
+                return
             if self.closed or not self.visitor_ok(ip, mapping, "udp"):
                 return
             link = self.pick()
@@ -1406,6 +1423,22 @@ class UdpListener(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: Any) -> None:
         self.tunnel.udp_from_visitor(self.mapping, data, addr)
 
+
+def file_limit() -> int:
+    """열 수 있는 파일 수를 되는 데까지 올리고 돌려준다."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            soft = wanted
+    return 65536 if soft == resource.RLIM_INFINITY else soft
+
+
+# 한 포트에 접속을 쏟아부어도 대시보드와 다른 터널은 계속 쓸 수 있게 한다
+MAX_STREAMS = file_limit() * 3 // 4  # 모든 터널의 TCP 접속
+MAX_TUNNEL_STREAMS = MAX_STREAMS // 2
+MAX_TUNNEL_FLOWS = 8192  # 터널마다 UDP 방문자. 보낸 주소는 속일 수 있어 메모리가 끝없이 늘 수 있다
 
 TUNNELS: Dict[str, Tunnel] = {}
 INUSE: Dict[str, Set[int]] = {"tcp": set(), "udp": set()}
@@ -1554,7 +1587,7 @@ async def serve_link(request: web.Request, peer: str, settled: Any) -> web.WebSo
                 continue
             try:
                 data = json.loads(msg.data)
-            except ValueError:
+            except (ValueError, RecursionError):
                 await close_ws(ws, b"invalid json", WSCloseCode.PROTOCOL_ERROR)
                 break
             if not isinstance(data, dict):
@@ -1935,7 +1968,7 @@ async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, 
 
 
 # ===== 관리자 인증 =====
-ADMIN_SESSIONS: Dict[str, float] = {}
+ADMIN_SESSIONS: Dict[str, Tuple[float, str]] = {}  # 쿠키의 해시 -> (끝나는 시각, 세션 키의 해시)
 
 
 class LoginGuard:
@@ -2045,15 +2078,30 @@ def session_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
 
 
-def admin_session_valid(request: web.Request) -> bool:
+def sent_session_key(request: web.Request) -> str:
+    """대시보드가 보낸 세션 키. 브라우저의 WebSocket은 헤더를 붙일 수 없어 하위 프로토콜 이름으로 보낸다."""
+    if request.path == "/admin_ws":
+        offered = [p.strip() for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",")]
+        return offered[1] if len(offered) == 2 and offered[0] == ADMIN_WS_PROTOCOL else ""
+    return request.headers.get("X-Tunneler-Key", "")
+
+
+def admin_session_valid(request: web.Request, cookie_only: bool = False) -> bool:
+    """쿠키는 포트를 가리지 않아 같은 주소의 TCP 포트에 있는 앱에도 전달된다. 그래서 대시보드의 저장소에만 있는
+    세션 키를 함께 확인한다. 비밀이 없는 화면 틀만 쿠키로 보여 준다."""
     token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
     if not token:
         return False
-    key, now = session_key(token), time.time()
-    if ADMIN_SESSIONS.get(key, 0) <= now:
-        ADMIN_SESSIONS.pop(key, None)
+    cookie, now = session_key(token), time.time()
+    expires, key = ADMIN_SESSIONS.get(cookie, (0.0, ""))
+    if expires <= now:
+        ADMIN_SESSIONS.pop(cookie, None)
         return False
-    ADMIN_SESSIONS[key] = now + ADMIN_SESSION_TTL
+    if cookie_only:
+        return True
+    if not hmac.compare_digest(session_key(sent_session_key(request)), key):
+        return False
+    ADMIN_SESSIONS[cookie] = (now + ADMIN_SESSION_TTL, key)
     return True
 
 
@@ -2084,9 +2132,7 @@ def require_admin(handler):
             return web.json_response({"ok": False, "reason": "forbidden_by_ip"}, status=403)
         if admin_session_valid(request) or basic_auth_ok(request):
             return await handler(request)
-        if request.path.startswith("/api/") or request.path == "/admin_ws":
-            return web.json_response({"ok": False, "reason": "unauthorized"}, status=401)
-        raise web.HTTPFound("/login")
+        return web.json_response({"ok": False, "reason": "unauthorized"}, status=401)
     return wrapper
 
 
@@ -2108,7 +2154,10 @@ def same_origin(request: web.Request) -> bool:
     origin = request.headers.get("Origin")
     if origin is None:
         return True
-    return (urlsplit(origin).hostname or "") == (urlsplit("//" + request.host).hostname or "?")
+    try:
+        return (urlsplit(origin).hostname or "") == (urlsplit("//" + request.host).hostname or "?")
+    except ValueError:
+        return False
 
 
 ADMIN_HEADERS = {
@@ -2149,7 +2198,7 @@ async def gateway(request: web.Request, handler):
     except web.HTTPException as exc:
         exc.headers.update(ADMIN_HEADERS)
         raise
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         logger.warning("잘못된 관리 요청 %s %r: %r", request.method, request.path, exc)
         return web.json_response({"ok": False, "reason": "bad_request"}, status=400)
     if not response.prepared:
@@ -2232,7 +2281,7 @@ def watch_tunnel(feed: AdminFeed, tunnel_id: str) -> None:
 
 @require_admin
 async def admin_ws(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=64 * 1024, timeout=3.0)
+    ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=64 * 1024, timeout=3.0, protocols=(ADMIN_WS_PROTOCOL,))
     await ws.prepare(request)
     OPEN_SOCKETS.add(ws)
     feed = AdminFeed(ws)
@@ -2352,13 +2401,14 @@ async def index(request: web.Request) -> web.Response:
 async def login_page(request: web.Request) -> web.Response:
     if not admin_ip_ok(client_ip(request)):
         return error_response(request, "forbidden")
-    if admin_session_valid(request):
-        raise web.HTTPFound("/dashboard")
     return admin_page("login.html")
 
 
-@require_admin
 async def dashboard_page(request: web.Request) -> web.Response:
+    if not admin_ip_ok(client_ip(request)):
+        return error_response(request, "forbidden")
+    if not admin_session_valid(request, cookie_only=True) and not basic_auth_ok(request):
+        raise web.HTTPFound("/login")
     return admin_page("dashboard.html")
 
 
@@ -2385,22 +2435,20 @@ async def api_login(request: web.Request) -> web.Response:
     LOGIN_GUARD.success(ip)
     if TWO_FACTOR.enabled:
         save_state()  # 쓴 번호를 기억해 다시 쓰지 못하게 한다
-    token = secrets.token_urlsafe(32)
-    ADMIN_SESSIONS[session_key(token)] = time.time() + ADMIN_SESSION_TTL
+    token, key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    ADMIN_SESSIONS[session_key(token)] = (time.time() + ADMIN_SESSION_TTL, session_key(key))
     ring_log(f"ADMIN LOGIN {ip}")
-    response = web.json_response({"ok": True, "redirect": "/dashboard"})
+    response = web.json_response({"ok": True, "key": key})
     response.set_cookie(ADMIN_SESSION_COOKIE, token, max_age=ADMIN_SESSION_TTL, httponly=True,
                         samesite="Lax", secure=request_is_https(request), path="/")
     return response
 
 
-async def logout(request: web.Request) -> web.Response:
-    token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
-    if token:
-        ADMIN_SESSIONS.pop(session_key(token), None)
-    response = web.HTTPFound("/login")
+async def api_logout(request: web.Request) -> web.Response:
+    ADMIN_SESSIONS.pop(session_key(request.cookies.get(ADMIN_SESSION_COOKIE, "")), None)
+    response = web.json_response({"ok": True})
     response.del_cookie(ADMIN_SESSION_COOKIE, path="/")
-    raise response
+    return response
 
 
 # ===== 관리 API =====
@@ -2410,6 +2458,11 @@ def ok(**data: Any) -> web.Response:
 
 def fail(reason: str, status: int = 400, **data: Any) -> web.Response:
     return web.json_response({"ok": False, "reason": reason, **data}, status=status)
+
+
+@require_admin
+async def api_session(request: web.Request) -> web.Response:
+    return ok()
 
 
 @require_admin
@@ -3395,7 +3448,7 @@ async def ticker() -> None:
                 TURN_GUARD.prune()
                 ACCESS_GUARD.prune()
                 now = time.time()
-                for key in [k for k, exp in ADMIN_SESSIONS.items() if exp <= now]:
+                for key in [k for k, (expires, _) in ADMIN_SESSIONS.items() if expires <= now]:
                     del ADMIN_SESSIONS[key]
             if count % 3600 == 0:
                 spawn(HISTORY.prune())
@@ -3957,7 +4010,6 @@ def make_app() -> web.Application:
     delete("/api/access/users/{name}", api_access_user_delete)
     post("/api/access/tokens", api_access_token_add)
     delete("/api/access/tokens/{id}", api_access_token_delete)
-    get("/logout", logout)
     get("/dashboard", dashboard_page)
     get("/admin_ws", admin_ws)
     get("/assets/{name}", asset)
@@ -3965,6 +4017,8 @@ def make_app() -> web.Application:
         get(path, client_download)
     get("/TunnelerSetup.exe", windows_setup)
     post("/api/login", api_login)
+    post("/api/logout", api_logout)
+    get("/api/session", api_session)
     get("/api/tunnels", api_snapshot)
     for suffix in ("generate-ice-servers", "generate"):
         post("/v1/turn/keys/{key}/credentials/" + suffix, turn_generate)

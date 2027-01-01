@@ -11,7 +11,7 @@ import pytest
 
 import twofactor
 from conftest import AUTH, ROOT
-from test_security import COOKIE, login
+from test_security import sign_in
 
 ADMIN = {"Authorization": AUTH.encode()}
 
@@ -79,8 +79,8 @@ def test_success_resets_the_count(run):
 def test_two_factor(run):
     async def body(env):
         await env.server()
-        cookie = {"Cookie": f"{COOKIE}={(await login(env)).cookies[COOKIE].value}"}
-        ws = await env.http.ws_connect(env.url + "/admin_ws", headers=cookie)
+        cookie = await sign_in(env)
+        ws = await env.http.ws_connect(env.url + "/admin_ws", headers=cookie, protocols=("tunneler-admin", cookie["X-Tunneler-Key"]))
         assert (await cli(env, "2fa", "status"))[1].count("off") == 1
 
         # 등록: 화면에 나온 키로 만든 번호를 넣어야 켜진다
