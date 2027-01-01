@@ -1,5 +1,6 @@
 ; makensis -DVERSION=3.0.0 -DSOURCE=<PyInstaller 결과 폴더의 절대 경로> -DOUTPUT=<TunnelerSetup.exe의 절대 경로> installer.nsi
 ; 조용히 설치: TunnelerSetup.exe /S  (환경 변수 TUNNEL_TOKEN이 있으면 바로 연결한다)
+; /REOPEN: 끝나면 창을 연다 (프로그램의 업데이트 버튼이 쓴다)
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -51,6 +52,28 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Tunneler Setup"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Tunneler"
 
+; 끝난 프로그램이 파일을 놓을 때까지 기다린다. 기다리지 않으면 조용히 설치할 때 그 파일만 옛것으로 남는다
+!macro WaitUnlocked NAME
+  ${If} ${FileExists} "$INSTDIR\${NAME}"
+    StrCpy $1 0
+    ${Do}
+      ClearErrors
+      FileOpen $0 "$INSTDIR\${NAME}" a
+      ${IfNot} ${Errors}
+        FileClose $0
+        ${ExitDo}
+      ${EndIf}
+      IntOp $1 $1 + 1
+      ${If} $1 > 60
+        MessageBox MB_ICONSTOP "$(StopFailed)" /SD IDOK
+        SetErrorLevel 1
+        Abort
+      ${EndIf}
+      Sleep 250
+    ${Loop}
+  ${EndIf}
+!macroend
+
 ; 쓰던 프로그램을 멈춘다. 열린 창은 파일을 잡고 있으므로 닫는다
 !macro StopRunning
   nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM Tunneler.exe'
@@ -64,7 +87,29 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Tunneler"
       Abort
     ${EndIf}
   ${EndIf}
+  !insertmacro WaitUnlocked "Tunneler.exe"
+  !insertmacro WaitUnlocked "tunneler-client.exe"
 !macroend
+
+; 성공하든 실패하든 업데이트를 누른 사람에게 창을 돌려준다
+Function Reopen
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/REOPEN" $1
+  ${IfNot} ${Errors}
+  ${AndIf} ${FileExists} "$INSTDIR\Tunneler.exe"
+    SetOutPath "$INSTDIR"
+    Exec '"$INSTDIR\Tunneler.exe"'
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  Call Reopen
+FunctionEnd
+
+Function .onInstFailed
+  Call Reopen
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}

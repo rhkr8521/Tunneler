@@ -107,12 +107,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           packaging/release_notes.sh "${{ needs.check.outputs.version }}" >notes.md
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Tunneler ${{ needs.check.outputs.version }}" --notes-file notes.md
-          fi
+          publish() {
+            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber &&
+                gh release edit "$GITHUB_REF_NAME" --draft=false --notes-file notes.md
+            else
+              gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Tunneler ${{ needs.check.outputs.version }}" --notes-file notes.md
+            fi
+          }
+          # GitHub가 잠깐 오류를 내도 배포가 멈추지 않게 한다
+          for wait in 15 45 90 0; do
+            if publish; then exit 0; fi
+            sleep "$wait"
+          done
+          exit 1
 
   # 사용자가 하는 그대로 공개된 주소에서 받아 본다
   verify:

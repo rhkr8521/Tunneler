@@ -224,7 +224,7 @@ function connect() {
       if (msg.me) state.me = msg.me;
       if (!state.connected) { state.connected = true; retry = 1000; offline(false); }
       if (!page) route(); else refresh();
-      renderNav();
+      renderNav(); renderVersion();
     } else if (msg.kind === 'bandwidth_history') { state.bw = msg.items.slice(-WINDOW); tickers.forEach(f => f()); }
     else if (msg.kind === 'bandwidth') {
       state.bw.push(msg);
@@ -284,6 +284,32 @@ const NAV = [
   ['alerts', L('거부된 연결', 'Refused')], ['logs', L('로그', 'Logs')],
 ];
 let navKey = '';
+/* ===== 버전 ===== */
+const older = (a, b) => {  // 두 버전을 숫자로 비교한다. 개발 중인 버전은 비교하지 않는다
+  const [x, y] = [a, b].map(v => /^\d+\.\d+\.\d+$/.test(v) ? v.split('.').map(Number) : null);
+  if (!x || !y) return false;
+  const i = x.findIndex((n, k) => n !== y[k]);
+  return i >= 0 && x[i] < y[i];
+};
+const versionText = v => h('span', {}, v, older(v, state.snap.version) && [' ', h('span', { class: 'tag warn' }, L('업데이트 필요', 'Update needed'))]);
+let versionKey = '';
+function renderVersion() {
+  const { version, update } = state.snap, key = JSON.stringify([version, update]);
+  if (key === versionKey) return;
+  versionKey = key;
+  const label = L(`새 버전 ${update.latest}`, `New version ${update.latest}`);
+  $('version').replaceChildren(`Tunneler ${version}`, ...[update.newer ? button(label, updateDialog, 'plain small') : update.latest && h('span', { class: 'tag ok' }, L('최신 버전', 'Up to date'))].filter(Boolean));
+  document.querySelector('.newver')?.remove();
+  if (update.newer) $('tools').prepend(button(L(label, `Get ${update.latest}`), updateDialog, 'newver'));
+}
+function updateDialog() {
+  const { version, update } = state.snap, command = 'sudo apt update && sudo apt install tunneler-server';
+  dialog(L(`새 버전 ${update.latest}`, `New version ${update.latest}`), h('div', { class: 'stack' },
+    h('dl', { class: 'details' }, h('dt', {}, L('지금 버전', 'This version')), h('dd', {}, version), h('dt', {}, L('최신 버전', 'Latest version')), h('dd', {}, update.latest)),
+    h('div', {}, h('p', { style: 'margin-bottom:.5rem' }, L('서버에서 실행하세요.', 'Run this on the server.')), h('div', { class: 'command' }, h('pre', {}, command)))),
+  close => [h('a', { class: 'btn', href: `https://github.com/rhkr8521/Tunneler/releases/tag/v${update.latest}`, target: '_blank', rel: 'noreferrer' }, L('바뀐 점', 'What changed')),
+    button(L('닫기', 'Close'), close), button(L('명령 복사', 'Copy command'), () => copy(command), 'primary', { autofocus: true })]);
+}
 function renderNav() {
   const current = location.hash.replace(/^#\/?/, '').split('/')[0];
   const seen = store.get('alertSeen') || '';
@@ -622,7 +648,7 @@ function summaryTab(id, get) {
       [list.length > 1 && button(L('모두 연결 끊기', 'Disconnect all'), () => disconnect(), 'danger'), h('a', { class: 'btn', href: tunnelUrl(id, 'connect') }, list.length ? L('복제본 추가', 'Add replica') : L('컴퓨터 연결', 'Connect a computer'))],
       list.length ? table([{ label: L('컴퓨터', 'Computer') }, { label: L('접속 IP', 'Public IP') }, { label: L('국가', 'Country') }, { label: L('내부 IP', 'Private IP') }, { label: L('연결', 'Links') }, { label: L('버전', 'Version') }, { label: L('연결된 시간', 'Uptime'), end: true, num: true }, { label: '', end: true }],
         list.map(([r, up]) => ({ cells: [h('span', {}, h('strong', {}, r.hostname || r.id.slice(0, 8)), h('br'), h('span', { class: 'muted small mono' }, r.id.slice(0, 8))), h('span', { class: 'mono' }, r.ip), country(r.country), h('span', { class: 'mono' }, r.private_ip || '-'),
-          h('span', { class: 'num' }, `${r.links}/${r.expected} `, h('span', { class: 'muted' }, r.transport.map(x => ({ websocket: 'WebSocket', quic: 'QUIC' }[x] || x)).join(', '))), h('span', {}, r.version, h('span', { class: 'muted' }, ` ${r.arch}`)), up,
+          h('span', { class: 'num' }, `${r.links}/${r.expected} `, h('span', { class: 'muted' }, r.transport.map(x => ({ websocket: 'WebSocket', quic: 'QUIC' }[x] || x)).join(', '))), h('span', {}, versionText(r.version), h('span', { class: 'muted' }, ` ${r.arch}`)), up,
           menu([[L('ID 복사', 'Copy ID'), () => copy(r.id)], [L('연결 끊기', 'Disconnect'), () => disconnect(r.id, r.hostname), true]])] }))) : empty(L('연결된 컴퓨터가 없습니다', 'No computer is connected')))),
     live(d => !!get(d), on => on && h('section', { class: 'panel' }, h('header', {}, h('h2', {}, L('실시간 전송량', 'Live traffic')), legend()), body(liveChart(id)))),
     live(d => { const t = get(d); return t && [t.created_at]; }, v => v && panel(L('터널 정보', 'Tunnel details'), null, null, body(h('dl', { class: 'details' },

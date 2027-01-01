@@ -50,7 +50,7 @@ code, .mono { font-family: var(--mono); font-size: .93em; }
 .count { background: var(--danger); color: var(--surface); font-size: .75rem; font-weight: 650; line-height: 1.25rem; min-width: 1.25rem; padding: 0 .35rem; border-radius: 1rem; text-align: center; }
 .top-tools { margin-left: auto; display: flex; align-items: center; gap: .3rem; }
 main { flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; padding: 1.75rem 1.5rem 3rem; outline: none; }
-.foot { max-width: 1240px; width: 100%; margin: 0 auto; padding: 0 1.5rem 1.25rem; color: var(--muted); font-size: .82rem; }
+.foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2rem 1rem; max-width: 1240px; width: 100%; margin: 0 auto; padding: 0 1.5rem 1.25rem; color: var(--muted); font-size: .82rem; }
 .banner { background: var(--warn-bg); color: var(--warn); padding: .5rem 1.5rem; text-align: center; font-size: .92rem; }
 
 .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.4rem; }
@@ -97,6 +97,12 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .75; }
 .row { display: flex; gap: .6rem; align-items: end; flex-wrap: wrap; }
 .row > .field { flex: 1 1 9rem; }
 .form-error { color: var(--danger); font-size: .9rem; }
+.foot .btn { padding: 0 .2rem; min-height: 0; font-size: inherit; color: var(--accent); text-decoration: underline; }
+#version > * { margin-left: .35rem; }
+.btn.newver { border-color: var(--accent); color: var(--accent); background: none; font-size: .88rem; padding: .25rem .7rem; min-height: 0; }
+.btn.newver:hover { background: var(--hover); }
+dialog .details { grid-template-columns: max-content 1fr; gap: .35rem 1.5rem; }
+dialog .details dd { margin: 0; }
 .form-foot { display: flex; gap: .6rem; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
 .form-foot > .left { margin-right: auto; }
 .page-foot { display: flex; gap: .7rem; align-items: center; justify-content: flex-end; padding: .8rem 1.15rem; border-top: 1px solid var(--line); }
@@ -319,7 +325,8 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .month button:disabled { background: none; border-style: dashed; opacity: .55; cursor: default; }
 
 .login { align-items: center; justify-content: center; padding: 1.25rem; }
-.login-box { flex: none; width: min(23rem, 100%); max-width: none; margin: 0; padding: 0; }
+.login-box { flex: none; width: min(23rem, 100%); max-width: none; margin: auto 0; padding: 0; }
+.login > .foot { justify-content: flex-end; max-width: none; padding: 1.25rem 0 0; }
 .login-box .brand { font-size: 1.4rem; margin-bottom: 1.5rem; gap: .75rem; }
 .login-box form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1.4rem; gap: 1.05rem; }
 .access-host { font-size: 1.3rem; }
@@ -327,7 +334,8 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .login-box .code { font-family: var(--mono); letter-spacing: .2em; }
 .login-box input { padding: .6rem .7rem; font-size: 1rem; }
 
-@media (max-width: 1160px) {
+@media (max-width: 1260px) { .top { gap: .7rem; } }
+@media (max-width: 1190px) {
   .top { flex-wrap: wrap; gap: 0 1rem; padding: 0 1rem; }
   .top > .brand { min-height: 50px; }
   #nav { order: 3; width: calc(100% + 2rem); margin: 0 -1rem; padding: 0 .4rem; min-height: 42px; border-top: 1px solid var(--line); }
@@ -343,6 +351,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
   .figures dd { font-size: 1.3rem; }
 }
 @media (max-width: 640px) {
+  .btn.newver { display: none; }  /* 맨 아래에 같은 버튼이 있다 */
   .kinds { grid-template-columns: 1fr; }
   .event { grid-template-columns: auto auto 1fr; }
   .event > :nth-child(3) { grid-column: 1 / -1; grid-row: 2; }
