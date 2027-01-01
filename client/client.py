@@ -70,6 +70,22 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def raise_file_limit() -> int:
+    """연결마다 파일 하나를 쓴다. 기본 한도(보통 1,024개)는 접속이 몰리면 모자라므로 올리고, 한도를 돌려준다. 없으면 0"""
+    try:
+        import resource
+    except ImportError:  # Windows에는 이 한도가 없다
+        return 0
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    for wanted in (10240, 65536):  # macOS는 시스템이 정한 값을 넘으면 거절하므로 되는 데까지 올린다
+        wanted = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+        if soft != resource.RLIM_INFINITY and soft < wanted:
+            with contextlib.suppress(ValueError, OSError):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    return 0 if soft == resource.RLIM_INFINITY else soft
+
+
 _tasks: Set[asyncio.Task] = set()
 
 
@@ -384,6 +400,10 @@ class Config:
         except (ValueError, KeyError, TypeError):
             usage("토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.")
         self.connections = connections
+        self.sessions: Set["Session"] = set()
+        files = raise_file_limit()
+        # TCP와 UDP 접속이 아무리 몰려도 웹 요청과 서버 연결에 쓸 파일은 남긴다
+        self.room = files - min(512, files // 2) if files else sys.maxsize
         self.connector = str(uuid.uuid4())
         self.private_ip = ""
 
@@ -462,6 +482,9 @@ class Session:
         self._outbox: asyncio.Queue = asyncio.Queue(maxsize=4096)
         self._sender = spawn(self._send_loop())
 
+    def crowded(self) -> bool:
+        return sum(len(s.streams) + len(s.flows) for s in self.config.sessions) >= self.config.room
+
     # --- 전송 ---
     async def send_json(self, data: Dict[str, Any]) -> None:
         await self.ws.send_str(json.dumps(data, separators=(",", ":")))
@@ -485,6 +508,7 @@ class Session:
     # --- 수신 ---
     async def run(self) -> None:
         try:
+            self.config.sessions.add(self)
             await self.send_json(self.config.hello(self.index))
             async for msg in self.ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
@@ -499,6 +523,7 @@ class Session:
                 if self.rejected:
                     break
         finally:
+            self.config.sessions.discard(self)
             self._sender.cancel()
             for item in [*self.streams.values(), *self.http.values()]:
                 if item.task:
@@ -542,7 +567,7 @@ class Session:
                 exchange.task.cancel()
         elif kind == "tcp_open":
             sid, target = sid_bytes(data.get("stream_id")), self.find_target(data)
-            if not target:
+            if not target or self.crowded():
                 self.post_json({"type": "tcp_close", "stream_id": data.get("stream_id"), "who": "client"})
                 return
             stream = self.streams[sid] = TcpStream(self, sid, target)
@@ -553,7 +578,7 @@ class Session:
                 stream.close_from_server()
         elif kind == "udp_open":
             fid, target = sid_bytes(data.get("flow_id")), self.find_target(data)
-            if not target:
+            if not target or self.crowded():
                 self.post_json({"type": "udp_close", "flow_id": data.get("flow_id"), "who": "client"})
                 return
             flow = self.flows[fid] = UdpFlow(self, fid)

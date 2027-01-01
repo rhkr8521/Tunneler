@@ -42,7 +42,7 @@
   <ol class="steps">
     <li>
       <h2><span lang="ko">서버 설치</span><span lang="en">Install the server</span></h2>
-      <p><span lang="ko">공인 IP가 있는 Ubuntu 20.04, Debian 12 이상에서 실행하세요. 서버 주소와 관리자 계정을 차례로 묻습니다.</span><span lang="en">Run this on Ubuntu 20.04, Debian 12 or later with a public IP address. It asks for the server address and an admin account.</span></p>
+      <p><span lang="ko">공인 IP가 있는 Ubuntu 22.04, Debian 12 이상에서 실행하세요. 서버 주소와 관리자 계정을 차례로 묻습니다.</span><span lang="en">Run this on Ubuntu 22.04, Debian 12 or later with a public IP address. It asks for the server address and an admin account.</span></p>
       <div class="command"><pre id="c-server">sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- server</pre><button type="button" class="btn" data-copy="c-server"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
       <p class="muted"><span lang="ko">먼저 DNS에서 <code>tunnel.example.com</code> 같은 서버 주소가 이 서버를 가리키게 하고, 80과 443 포트를 여세요. 웹 주소는 설치한 뒤 대시보드에서 정합니다.</span><span lang="en">First point a server address such as <code>tunnel.example.com</code> to this server in DNS, and open ports 80 and 443. You choose web addresses later in the dashboard.</span></p>
     </li>

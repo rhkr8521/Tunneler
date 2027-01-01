@@ -91,6 +91,7 @@ prepare_venv() {
     rm -rf "$dir/.venv"  # 배포판 업그레이드로 Python이 바뀐 경우
   fi
   [[ -x "$py" ]] || python3 -m venv "$dir/.venv" || return 1
-  "$py" -m pip install --disable-pip-version-check --no-input -r "$dir/requirements.txt" && return 0
+  # --upgrade가 없으면 처음 설치한 버전이 계속 남아 보안 수정을 받지 못한다
+  "$py" -m pip install --disable-pip-version-check --no-input --upgrade --upgrade-strategy eager -r "$dir/requirements.txt" && return 0
   "$py" -c 'import aiohttp' && echo "pip failed, keeping the existing packages"
 }

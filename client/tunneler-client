@@ -13,15 +13,6 @@ need_root() { [[ $EUID -eq 0 ]] || { ui_err "$(t "root 권한이 필요합니다
 die() { ui_err "$1"; exit 1; }
 packaged() { command -v dpkg-query >/dev/null && [[ "$(dpkg-query -W -f '${Status}' tunneler-client 2>/dev/null)" == *' installed' ]]; }
 
-token_origin() {  # 토큰에 들어 있는 서버 주소
-  python3 - "$1" <<'PY'
-import base64, json, sys
-token = sys.argv[1]
-url = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))["u"]
-print(url.replace("ws", "http", 1).rsplit("/_ws", 1)[0])
-PY
-}
-
 service_install() {
   local token="${1:-${TUNNEL_TOKEN:-}}"
   need_root "service install <token>"
@@ -63,12 +54,16 @@ service_uninstall() {
 }
 
 update() {
-  local origin
+  local origin token
   need_root update
   if packaged; then exec apt-get install --only-upgrade tunneler-client; fi
-  origin="$(token_origin "$(env_get "$ENV_FILE" TUNNEL_TOKEN)")" || die "$(t '저장된 토큰을 읽을 수 없습니다.' 'Could not read the saved token.')"
+  token="$(env_get "$ENV_FILE" TUNNEL_TOKEN)"
+  origin="$(token_origin "$token")" || die "$(t '저장된 토큰을 읽을 수 없습니다.' 'Could not read the saved token.')"
+  if [[ $OS == Darwin && "$origin" != "$(cat "$ORIGIN_FILE" 2>/dev/null)" ]]; then
+    die "$(t '저장된 토큰의 서버가 설치할 때와 다릅니다. 대시보드의 설치 명령을 다시 실행하세요.' 'The saved token points to a different server than the one used at install. Run the install command from the dashboard again.')"
+  fi
   curl -fsSL "$origin/install.sh" -o "$APP/install.sh" || die "$(t "$origin 에 연결할 수 없습니다." "Could not reach $origin.")"
-  TUNNEL_TOKEN="$(env_get "$ENV_FILE" TUNNEL_TOKEN)" exec bash "$APP/install.sh"
+  TUNNEL_TOKEN="$token" exec bash "$APP/install.sh"
 }
 
 case "${1:-help}" in

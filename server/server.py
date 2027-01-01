@@ -115,6 +115,9 @@ def parse_port_range(raw: str) -> Tuple[int, int]:
 TCP_START, TCP_END = parse_port_range(os.getenv("TCP_PORT_RANGE", "20000-20100"))
 UDP_START, UDP_END = parse_port_range(os.getenv("UDP_PORT_RANGE", "21000-21100"))
 
+# 경로로 등록할 수 없고, 와일드카드 경로에도 걸리지 않는 주소
+DASHBOARD_HOSTS = {h for h in (BASE_DOMAIN, (urlsplit(PUBLIC_URL).hostname or "").rstrip(".")) if h}
+
 # ===== 터널 프로토콜 =====
 F_TCP_DATA, F_TCP_EOF, F_UDP_DATA, F_WINDOW = 1, 2, 3, 4
 F_HTTP_REQ, F_HTTP_REQ_END, F_HTTP_RES, F_HTTP_RES_END = 5, 6, 7, 8
@@ -124,12 +127,12 @@ HALF_CLOSE_IDLE = 300.0
 UDP_IDLE = 60.0
 
 # Cloudflare 공개 대역: https://www.cloudflare.com/ips/
-CLOUDFLARE_RANGES = (
+CLOUDFLARE_RANGES = tuple((
     "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 "
     "190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 "
     "104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 "
     "2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
-).split()
+).split())
 
 HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
@@ -164,7 +167,11 @@ def now_iso() -> str:
     return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 def ring_log(line: str) -> None:
+    line = CONTROL_CHARS.sub(lambda m: f"\\x{ord(m[0]):02x}", line)  # 방문자가 보낸 값으로 가짜 줄을 만들지 못하게 한다
     line = f"{datetime.datetime.now():%H:%M:%S} {line}"
     LOG_RING.append(line)
     logger.info(line[9:])
@@ -420,7 +427,7 @@ def split_rules(values: Any) -> Tuple[List[str], List[str]]:
 
 def _trusted_proxies() -> Tuple[str, ...]:
     out: List[str] = []
-    for item in re.split(r"[,\s]+", os.getenv("TRUSTED_PROXIES", "loopback,cloudflare")):
+    for item in re.split(r"[,\s]+", os.getenv("TRUSTED_PROXIES", "loopback")):
         name = item.strip().lower()
         if name == "loopback":
             out += ["127.0.0.0/8", "::1/128"]
@@ -435,6 +442,54 @@ def _trusted_proxies() -> Tuple[str, ...]:
 
 
 TRUSTED_PROXIES = _trusted_proxies()
+# 누구나 Cloudflare Workers로 Cloudflare 주소에서 요청을 보낼 수 있다. 따로 정하지 않았으면 DNS가 Cloudflare를
+# 가리키는(프록시를 켠) 호스트명으로 온 요청에서만 Cloudflare가 알려 준 IP를 믿는다
+CLOUDFLARE_AUTO = os.getenv("TRUSTED_PROXIES") is None
+PROXIED_HOSTS: Dict[str, bool] = {}
+_proxied_due: Dict[str, float] = {}
+_proxied_busy = False
+
+
+def behind_cloudflare(host: str) -> bool:
+    found = PROXIED_HOSTS.get(host)
+    while found is None and "." in host:
+        host = host.partition(".")[2]
+        found = PROXIED_HOSTS.get("*." + host)
+    return bool(found)
+
+
+async def check_proxied() -> None:
+    """대시보드와 등록된 호스트명의 DNS가 Cloudflare를 가리키는지 본다."""
+    global _proxied_busy
+    if not CLOUDFLARE_AUTO or _proxied_busy:
+        return
+    _proxied_busy = True
+    try:
+        names, now = DASHBOARD_HOSTS | public_hosts(), time.monotonic()
+        for table in (PROXIED_HOSTS, _proxied_due):
+            for name in set(table) - names:
+                del table[name]
+        due = [n for n in sorted(names) if _proxied_due.get(n, 0) <= now and not is_ip_literal(n)]
+        gate = asyncio.Semaphore(4)
+
+        async def look(name: str) -> None:
+            async with gate:
+                try:
+                    found = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+                        name.replace("*", "tunneler-check", 1), None, type=socket.SOCK_STREAM), 10)
+                except (OSError, UnicodeError, asyncio.TimeoutError):
+                    _proxied_due[name] = now + 30  # 아직 등록되지 않았을 수 있다. 전에 알던 값은 그대로 둔다
+                    return
+                PROXIED_HOSTS[name] = any(ip_matches(info[4][0], CLOUDFLARE_RANGES) for info in found)
+                _proxied_due[name] = now + 300
+        await asyncio.gather(*(look(name) for name in due))
+    finally:
+        _proxied_busy = False
+
+
+def trusted_proxy(ip: str, request: web.Request) -> bool:
+    return ip_matches(ip, TRUSTED_PROXIES) or (
+        CLOUDFLARE_AUTO and ip_matches(ip, CLOUDFLARE_RANGES) and behind_cloudflare(request_hostname(request)))
 
 
 def peer_ip(request: web.Request) -> str:
@@ -449,21 +504,21 @@ def client_ip(request: web.Request) -> str:
     if cached:
         return cached
     ip = peer_ip(request)
-    if ip_matches(ip, TRUSTED_PROXIES):
+    if trusted_proxy(ip, request):
         hops = ",".join(request.headers.getall("X-Forwarded-For", [])).split(",")
         for hop in reversed(hops):
             candidate = normalize_ip(hop)
             if not candidate:
                 break
             ip = candidate
-            if not ip_matches(ip, TRUSTED_PROXIES):
+            if not trusted_proxy(ip, request):
                 break
     request["client_ip"] = ip
     return ip
 
 
 def request_is_https(request: web.Request) -> bool:
-    if ip_matches(peer_ip(request), TRUSTED_PROXIES):
+    if trusted_proxy(peer_ip(request), request):
         proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
         if proto:
             return proto == "https"
@@ -1432,10 +1487,58 @@ def sid_bytes(value: Any) -> bytes:
         return b""
 
 
-async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+PENDING: Dict[str, int] = {}  # 아직 토큰을 확인하지 않은 연결 수 (IP별)
+MAX_PENDING, MAX_PENDING_PER_IP = 1000, 64
+HELLO_LIMIT = 64 * 1024
+
+
+class HelloFeed:
+    """토큰을 확인하기 전에는 작은 등록 요청만 받는다. 아무나 큰 메시지로 메모리를 채우지 못하게 한다."""
+
+    def __init__(self, protocol: Any):
+        self.protocol, self.parser, self.size = protocol, protocol._payload_parser, 0
+        protocol._payload_parser = self
+
+    def feed_data(self, data: bytes) -> Tuple[bool, bytes]:
+        self.size += len(data)
+        if self.size > HELLO_LIMIT:
+            if self.protocol.transport:
+                self.protocol.transport.abort()
+            return False, b""
+        return self.parser.feed_data(data)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.parser, name)
+
+    def release(self) -> None:
+        if self.protocol._payload_parser is self:
+            self.protocol._payload_parser = self.parser
+
+
+async def ws_handler(request: web.Request) -> web.StreamResponse:
+    peer = client_ip(request)
+    if PENDING.get(peer, 0) >= MAX_PENDING_PER_IP or sum(PENDING.values()) >= MAX_PENDING:
+        return fail("too_many_attempts", 503)
+    PENDING[peer] = PENDING.get(peer, 0) + 1
+    waiting = True
+
+    def settled() -> None:
+        nonlocal waiting
+        if waiting:
+            waiting = False
+            PENDING[peer] -= 1
+            if not PENDING[peer]:
+                del PENDING[peer]
+    try:
+        return await serve_link(request, peer, settled)
+    finally:
+        settled()
+
+
+async def serve_link(request: web.Request, peer: str, settled: Any) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=WS_MAX_MSG, compress=False, timeout=3.0)
     await ws.prepare(request)
-    peer = client_ip(request)
+    hello = HelloFeed(request.protocol)
     link: Optional[Link] = None
     failures = 0
     OPEN_SOCKETS.add(ws)
@@ -1462,6 +1565,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 link = await connect_managed(ws, data, peer)
                 if link:
                     deadline.cancel()
+                    hello.release()
+                    settled()
                     continue
                 failures += 1
                 if failures >= 3:
@@ -1603,7 +1708,7 @@ def outgoing_headers(request: web.Request, ip: str) -> List[List[str]]:
     headers = []
     for key, value in request.headers.items():
         low = key.lower()
-        if low in drop:
+        if low in drop or low.replace("_", "-") in access.PRIVATE_HEADERS:  # 앱에 따라 _와 -를 같게 읽는다
             continue
         if low == "cookie":
             value = strip_admin_cookie(value)
@@ -2017,10 +2122,15 @@ ADMIN_HEADERS = {
 }
 
 
+def find_route(host: str, target: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """대시보드 주소는 와일드카드 경로에 걸려도 넘기지 않는다. 넘기면 대시보드와 클라이언트 연결이 모두 막힌다."""
+    return (None, None) if host in DASHBOARD_HOSTS else ROUTES.match(host, target)
+
+
 @web.middleware
 async def gateway(request: web.Request, handler):
     host = request_hostname(request)
-    tunnel_id, route = ROUTES.match(host, request_target(request))
+    tunnel_id, route = find_route(host, request_target(request))
     if tunnel_id and tunnel_id in TUNNELS:
         return await public_http_handler(request, TUNNELS[tunnel_id], route)
     if request.path == "/_ws":
@@ -2040,7 +2150,7 @@ async def gateway(request: web.Request, handler):
         exc.headers.update(ADMIN_HEADERS)
         raise
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        logger.warning("잘못된 관리 요청 %s %s: %r", request.method, request.path, exc)
+        logger.warning("잘못된 관리 요청 %s %r: %r", request.method, request.path, exc)
         return web.json_response({"ok": False, "reason": "bad_request"}, status=400)
     if not response.prepared:
         response.headers.update(ADMIN_HEADERS)
@@ -3085,6 +3195,8 @@ async def api_managed_delete(request: web.Request, tunnel: Tunnel) -> web.Respon
 
 def prepare_route(tunnel: Tunnel, raw: Any, old: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     route = clean_route(raw, BASE_DOMAIN)
+    if route.get("hostname") in DASHBOARD_HOSTS:
+        raise RouteError("hostname_is_dashboard")
     route["id"] = old["id"] if old else uuid.uuid4().hex[:12]
     if old and old["type"] != route["type"]:
         raise RouteError("bad_type")
@@ -3275,6 +3387,7 @@ async def ticker() -> None:
             spawn(HISTORY.tick())
             if count % 5 == 0:
                 spawn(TURN.tick())
+                spawn(check_proxied())
                 nudge_https()
             if count % 30 == 0:
                 prune_bot_state()
@@ -3372,16 +3485,19 @@ def dashboard_origin(request: web.Request) -> str:
     return f"{'https' if request_is_https(request) else 'http'}://{BASE_DOMAIN}{':' + port if port else ''}"
 
 
-def access_target(raw: Any) -> Tuple[Any, Dict[str, Any]]:
+def access_target(raw: Any, request: web.Request) -> Tuple[Any, Dict[str, Any]]:
     """로그인한 뒤 돌아갈 주소가 실제로 로그인을 요구하는 경로인지 확인한다."""
     try:
         parts = urlsplit(str(raw or ""))
         host = (parts.hostname or "").rstrip(".")
-        parts.port  # 잘못된 포트면 ValueError
+        port = parts.port  # 잘못된 포트면 ValueError
     except ValueError:
         raise AccessError("bad_target") from None
-    route = ROUTES.match(host, parts.path or "/")[1]
-    if parts.scheme not in ("http", "https") or "@" in parts.netloc or not route or not route.get("access"):
+    route = find_route(host, parts.path or "/")[1]
+    # 같은 이름의 다른 포트에는 다른 앱이 있을 수 있다. 그곳으로 로그인 코드를 보내지 않는다
+    web_ports = {None, {"http": 80, "https": 443}.get(parts.scheme), urlsplit("//" + request.host).port,
+                 urlsplit(PUBLIC_URL).port}
+    if port not in web_ports or parts.scheme not in ("http", "https") or "@" in parts.netloc or not route or not route.get("access"):
         raise AccessError("bad_target")
     return parts, route["access"]
 
@@ -3394,7 +3510,7 @@ def access_location(parts: Any, user: str, login_at: float) -> str:
 
 async def access_page(request: web.Request) -> web.Response:
     try:
-        parts, rule = access_target(request.query.get("to"))
+        parts, rule = access_target(request.query.get("to"), request)
     except AccessError:
         return error_response(request, "no_route")
     note, user = "access", ""
@@ -3434,7 +3550,7 @@ async def access_login(request: web.Request) -> web.Response:
     if isinstance(name, web.Response):
         return name
     try:
-        parts, rule = access_target(body.get("to"))
+        parts, rule = access_target(body.get("to"), request)
     except AccessError as exc:
         return fail(str(exc))
     if not ACCESS.permits_user(rule, name):
@@ -3801,6 +3917,7 @@ async def on_startup(app: web.Application) -> None:
     await CLOUDFLARE.start()
     await GEO.start()
     await UPDATE.start()
+    spawn(check_proxied())
     app["ticker"] = asyncio.create_task(ticker())
     app["control"] = await start_control()
 
