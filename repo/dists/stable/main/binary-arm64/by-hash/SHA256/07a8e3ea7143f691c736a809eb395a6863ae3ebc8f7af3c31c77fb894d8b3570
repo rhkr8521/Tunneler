@@ -1,0 +1,229 @@
+Package: tunneler-client
+Version: 1.2.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, python3, python3-venv, python3-pip, systemd, debconf, curl
+Filename: pool/main/t/tunneler-client/tunneler-client_1.2.1_all.deb
+Size: 7918
+MD5sum: 81c4a21afcd1b9625fb659c318bf624e
+SHA1: 185d911a078f201ddb7af136a2e292dae798e79c
+SHA256: 9c068b5e5e39d47092fe96b58710ebe4694e4701a7c9d8bbab22840a85b4133d
+Section: net
+Priority: optional
+Description: Tunneler Client for TCP/UDP/HTTP Tunneling
+ Installs Tunneler client as a systemd service with venv.
+
+Package: tunneler-client
+Version: 2.0.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, python3, python3-venv, python3-pip, systemd, debconf, curl
+Filename: pool/main/t/tunneler-client/tunneler-client_2.0.1_all.deb
+Size: 7916
+MD5sum: c033585c6e38170571ae9538fde7f9bd
+SHA1: f8de10a7bca4892d7200796a5d480fb86611c1c0
+SHA256: e93dd6fa95194285bb342912e9a143384e58da2b858273bdb2c919f08d1c28cb
+Section: net
+Priority: optional
+Description: Tunneler Client for TCP/UDP/HTTP Tunneling
+ Installs Tunneler client as a systemd service with venv.
+
+Package: tunneler-client
+Version: 2.0.5
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, python3, python3-venv, python3-pip, systemd, debconf, curl
+Filename: pool/main/t/tunneler-client/tunneler-client_2.0.5_all.deb
+Size: 24476
+MD5sum: fc82ac8e1755a4bab6245ad9bddaace5
+SHA1: a903a4f18d4e2c87e37cb2c7bba0116cff1be9e8
+SHA256: 599892cb27c598b7a656b905db590da637f22afb7cdebd0c17256d49999c60f4
+Section: net
+Priority: optional
+Description: Tunneler Client for TCP/UDP/HTTP Tunneling
+ Installs Tunneler client as a systemd service with venv.
+
+Package: tunneler-client
+Version: 2.0.6
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, python3, python3-venv, python3-pip, systemd, debconf, curl
+Filename: pool/main/t/tunneler-client/tunneler-client_2.0.6_all.deb
+Size: 25248
+MD5sum: 83bada1dd70806ec1fe168d4cc796247
+SHA1: 2efabd1fb751b19795462312ebbd9e5c8e734509
+SHA256: 27010948ca7571ae7e6496af313bb62b8f3acc1868b02addd8670c9f955e13fa
+Section: net
+Priority: optional
+Description: Tunneler Client for TCP/UDP/HTTP Tunneling
+ Installs Tunneler client as a systemd service with venv.
+
+Package: tunneler-client
+Version: 2.0.7
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, python3, python3-venv, python3-pip, systemd, debconf, curl
+Filename: pool/main/t/tunneler-client/tunneler-client_2.0.7_all.deb
+Size: 25238
+MD5sum: 1cb736275aca68948ae56e2839d163cd
+SHA1: 9b036324434b003ebe5c44a7b07dbad588070503
+SHA256: b3227662c6c6668a1bb17836306b223c0b8c20eb3db4b34889b6e36868226b93
+Section: net
+Priority: optional
+Description: Tunneler Client for TCP/UDP/HTTP Tunneling
+ Installs Tunneler client as a systemd service with venv.
+
+Package: tunneler-client
+Version: 2.1.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, python3, python3-venv, python3-pip, systemd, debconf, curl
+Filename: pool/main/t/tunneler-client/tunneler-client_2.1.1_all.deb
+Size: 26206
+MD5sum: 77a19318bc1a98464314b798f0fd698b
+SHA1: 2eb32544f1afe9cb1b981fcf3faec334c4779d11
+SHA256: 0119eeaedf9e2b0d7a300cb6fbd6c90ee80c90d35d1c50d95676eb58199ca6ba
+Section: net
+Priority: optional
+Description: Tunneler Client for TCP/UDP/HTTP Tunneling
+ Installs Tunneler client as a systemd service with venv.
+
+Package: tunneler-client
+Version: 3.0.0
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, curl, python3 (>= 3.8), python3-venv, ca-certificates, systemd, debconf (>= 0.5) | debconf-2.0
+Filename: pool/main/t/tunneler-client/tunneler-client_3.0.0_all.deb
+Size: 19376
+MD5sum: 029094ba730da536b11a0a6a93f3cbf3
+SHA1: 19fc570fc6985c1cd16ac589f13d2cfeb84cc5c2
+SHA256: c3264331d5e515a4a312586195b35de7d053d977ad14e7400bbc5b7bce42a34c
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Tunneler client for TCP, UDP and HTTP tunnels
+ Connects this computer to a Tunneler server and publishes local services, such
+ as SSH or a web app, without opening any port on the local network.
+ .
+ Runs as a systemd service. Hostnames and ports are managed in the server's
+ dashboard.
+
+Package: tunneler-server
+Version: 1.2.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
+Recommends: certbot, python3-certbot-nginx
+Filename: pool/main/t/tunneler-server/tunneler-server_1.2.1_all.deb
+Size: 27042
+MD5sum: f2008c07bb636afd7a90b50b0d6bbf3e
+SHA1: bbafeb3a935a6182f04b709c1bc08a6890508b14
+SHA256: 418d665e48efbe059205dc5b66ec9303fd7c11b8ff15e16a5d9d3039a597db8a
+Section: net
+Priority: optional
+Description: Tunneler Server with auto nginx/ufw/ssl setup
+ Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
+
+Package: tunneler-server
+Version: 2.0.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
+Recommends: certbot, python3-certbot-nginx
+Filename: pool/main/t/tunneler-server/tunneler-server_2.0.1_all.deb
+Size: 27046
+MD5sum: 543c0e39f2664285dde5440ef1999efc
+SHA1: d05244210ab2806527b9d659a631138b7336bfd2
+SHA256: a809be0ae45f719d3fb558664c843c20a67cf00a5e35e1b48bc1cd0b3bf5a434
+Section: net
+Priority: optional
+Description: Tunneler Server with auto nginx/ufw/ssl setup
+ Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
+
+Package: tunneler-server
+Version: 2.0.5
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
+Recommends: certbot, python3-certbot-nginx
+Filename: pool/main/t/tunneler-server/tunneler-server_2.0.5_all.deb
+Size: 93122
+MD5sum: 44f8ec775bcc202c021e81dfe34e29b3
+SHA1: d5fe61de45eaae59288f09d93fef47f32471cebf
+SHA256: 8b01ed6975b0a368ff46c41c776cdba9ba9422c583f612bedfaad7b4340d7dc0
+Section: net
+Priority: optional
+Description: Tunneler Server with auto nginx/ufw/ssl setup
+ Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
+
+Package: tunneler-server
+Version: 2.0.6
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
+Recommends: certbot, python3-certbot-nginx
+Filename: pool/main/t/tunneler-server/tunneler-server_2.0.6_all.deb
+Size: 98158
+MD5sum: 8b159858b955e3d22b99f407dce43df2
+SHA1: f0ae765a2c54b463b229c2c504d5d2ff0aecc316
+SHA256: 6e2f940e021b5ed35c5735550f7252b43d48c6849a0be8be528593640fba211c
+Section: net
+Priority: optional
+Description: Tunneler Server with auto nginx/ufw/ssl setup
+ Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
+
+Package: tunneler-server
+Version: 2.0.7
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
+Recommends: certbot, python3-certbot-nginx
+Filename: pool/main/t/tunneler-server/tunneler-server_2.0.7_all.deb
+Size: 100358
+MD5sum: fafe19a8c9bbd5b4a27f85950c63457b
+SHA1: e2ab0c05c26b32b8b99e50377f188fd389458d65
+SHA256: a1d46c33e489992bde1d3b6a328af3799cc48848f66cff57eaaffa8854b0172f
+Section: net
+Priority: optional
+Description: Tunneler Server with auto nginx/ufw/ssl setup
+ Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
+
+Package: tunneler-server
+Version: 2.1.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
+Recommends: certbot, python3-certbot-nginx
+Filename: pool/main/t/tunneler-server/tunneler-server_2.1.1_all.deb
+Size: 110218
+MD5sum: 86435a518e6d259d0468b375d680bed7
+SHA1: 9067e5a3d5ebd4301b70e26b59875a8350c23089
+SHA256: 79ce7c55d858bfe9148bffe21b46c1c70bf3257958a53cf1e6f9605463228e5f
+Section: net
+Priority: optional
+Description: Tunneler Server with auto nginx/ufw/ssl setup
+ Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
+
+Package: tunneler-server
+Version: 3.0.0
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, debconf (>= 0.5) | debconf-2.0
+Recommends: python3-certbot-nginx, ufw | iptables-persistent | netfilter-persistent
+Suggests: coturn
+Filename: pool/main/t/tunneler-server/tunneler-server_3.0.0_all.deb
+Size: 113280
+MD5sum: 221aa2715ca551aaa546a673ef85cd77
+SHA1: e43e2fc7c323510b069bfed45cd07a8d64dd3ca3
+SHA256: d20d6a3a2ad0c89303af76d70fe8e7575d0efc6e1ba231bcacd5c9dfe924fc13
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Self-hosted TCP/UDP/HTTP tunnel server with a web dashboard
+ Publishes services that sit behind NAT or a firewall. Clients connect out to
+ this server over a WebSocket, and the server opens public ports and subdomains
+ for them.
+ .
+ The package sets up the systemd service, nginx and, optionally, HTTPS through
+ Let's Encrypt.
+
