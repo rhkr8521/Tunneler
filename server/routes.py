@@ -200,8 +200,15 @@ def normalize_path(raw: str) -> str:
 
 
 @lru_cache(maxsize=1024)
-def _pattern(path: str) -> "re.Pattern[str]":
-    return re.compile(path)
+def _pattern(path: str, flags: int = 0) -> "re.Pattern[str]":
+    return re.compile(path, flags)
+
+
+def path_matches(rule: Dict[str, Any], path: str) -> bool:
+    """로그인을 건 경로는 대소문자만 바꿔도 걸린다. /Admin을 /admin으로 여는 앱이 있다.
+    '이것만 빼고'를 뜻하는 (?!...)가 느슨해지지 않도록, 적은 그대로 맞는 것도 함께 본다."""
+    return bool(_pattern(rule["path"]).search(path) or
+                rule.get("access") and _pattern(rule["path"], re.IGNORECASE).search(path))
 
 
 def host_matches(pattern: str, host: str) -> bool:
@@ -249,6 +256,6 @@ class RouteTable:
                 return tunnel_id, rule
             if path is None:
                 path = normalize_path(raw_path)
-            if _pattern(rule["path"]).search(path):
+            if path_matches(rule, path):
                 return tunnel_id, rule
         return tunnel_id, None
