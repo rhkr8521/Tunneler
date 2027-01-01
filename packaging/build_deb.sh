@@ -42,5 +42,7 @@ for script in config preinst postinst prerm postrm; do
   [[ ! -f "$PKG/DEBIAN/$script" ]] || chmod 0755 "$PKG/DEBIAN/$script"
 done
 
+# 같은 커밋으로 다시 만들면 똑같은 파일이 나오게 한다 (배포를 다시 실행해도 내용이 바뀌지 않는다)
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || date +%s)}"
 # 파일 소유자를 root로 고정하고, Debian 11에서도 풀 수 있는 압축을 쓴다
 dpkg-deb --root-owner-group -Zxz --build "$PKG" "$OUT/tunneler-${KIND}_${VERSION}_all.deb"

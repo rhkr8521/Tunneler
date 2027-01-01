@@ -38,6 +38,7 @@
 │  ├─ tunneler-client service.sh      설치한 뒤 쓰는 관리 명령
 │  └─ windows/                        Windows 프로그램과 설치 파일
 ├─ packaging/             .deb 패키지 (build_deb.sh로 만듭니다)
+├─ site/                  설치 안내 페이지 (rhkr8521.github.io/Tunneler)
 └─ tests/                 자동 테스트
 ```
 
@@ -46,7 +47,7 @@
 ### 요구사항
 
 -   **서버**
-    -   Ubuntu 20.04+ (24.04 권장)
+    -   Ubuntu 20.04+ (24.04 권장), Debian 12+
     -   공개 포트: `80`, `443`, 터널링에 사용할 **TCP/UDP 포트 범위** (앱 포트 `8080`은 열지 않아도 됩니다)
     -   Python 3.8+, Nginx (자동 설치)
     -   도메인. DNS에 `example.com`과 `*.example.com`이 서버를 가리키게 합니다.
@@ -56,36 +57,34 @@
 
 ### 1. 서버 설치 (Ubuntu/Debian)
 
-1.  **Tunneler 전용 APT 저장소를 통해 패키지 관리 및 자동 업데이트를 지원합니다.**
-2.  **저장소를 신뢰하기 위해 인증 키를 등록하고 리스트를 추가합니다. (한번만 수행)**
+1.  **설치**: APT 저장소를 등록하고 서버를 설치합니다. 이후에는 `sudo apt upgrade`로 업데이트됩니다.
 
     ```bash
-    # GPG 공용키 등록
-    curl -fsSL https://rhkr8521.github.io/Tunneler/tunneler-apt-public.key | sudo gpg --dearmor -o /usr/share/keyrings/tunneler-archive-keyring.gpg
-    
-    # APT 저장소 리스트 추가
-    echo "deb [signed-by=/usr/share/keyrings/tunneler-archive-keyring.gpg] https://rhkr8521.github.io/Tunneler/repo stable main" | sudo tee /etc/apt/sources.list.d/tunneler.list
-
-    # APT 업데이트
-    sudo apt update
-    ```
-
-3.  **서버 패키지 설치**
-
-    ```bash
-    sudo apt install tunneler-server
+    curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | sudo bash -s -- server
     ```
 
     -   **주요 입력 항목**: 도메인, HTTPS 사용 여부, 관리자 아이디와 비밀번호, 포트 범위, 방화벽 설정
 
-4.  **설치 확인**
+2.  **설치 확인**
     -   **대시보드 접속**: `http(s)://<도메인>/dashboard`
     -   **상태와 로그**: `sudo tunneler-server status`, `sudo tunneler-server logs`
     -   **헬스 체크**: `curl -fsS https://<도메인>/_health`
 
 **HTTPS**: 설치할 때 HTTPS를 켜면, 대시보드에서 등록하는 호스트명마다 Let's Encrypt 인증서를 자동으로 받습니다. 보통 1분 안에 적용됩니다. 발급하지 못한 이유는 터널의 **경로** 화면에 나오고 매시간 다시 시도합니다. `*.dev.example.com` 같은 와일드카드 주소는 [Cloudflare에 연결한 도메인](#cloudflare-도메인-연결)에서만 자동으로 발급됩니다. 다른 도메인은 와일드카드 인증서를 직접 발급받아 `/etc/letsencrypt/live/<도메인>/`에 두고 `sudo dpkg-reconfigure tunneler-server`를 실행하면 적용됩니다.
 
-**1.x에서 올리기**: 2.0은 1.x의 설정과 클라이언트를 이어받지 않습니다. 업데이트하면 설정을 처음부터 다시 묻고, 모든 컴퓨터를 대시보드에서 만든 터널로 다시 연결해야 합니다.
+**2.1.1 이하에서 올리기**: 3.0은 이전 버전의 설정과 클라이언트를 이어받지 않습니다. 업데이트하면 설정을 처음부터 다시 묻고, 모든 컴퓨터를 대시보드에서 만든 터널로 다시 연결해야 합니다.
+
+<details>
+<summary>스크립트 없이 APT 저장소를 직접 등록하기</summary>
+
+```bash
+sudo curl -fsSLo /usr/share/keyrings/tunneler-archive-keyring.gpg https://rhkr8521.github.io/Tunneler/tunneler-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/tunneler-archive-keyring.gpg] https://rhkr8521.github.io/Tunneler/repo stable main" | sudo tee /etc/apt/sources.list.d/tunneler.list
+sudo apt update
+sudo apt install tunneler-server
+```
+
+</details>
 
 **소스로 설치**: 저장소를 내려받아 `sudo bash server/install_server.sh`를 실행하면 패키지를 직접 만들어 같은 방식으로 설치합니다.
 
@@ -102,7 +101,11 @@
 
 **Windows**는 명령 대신 프로그램으로 설치할 수 있습니다. 대시보드에서 `TunnelerSetup.exe`를 내려받아 실행하고, 열리는 창에 토큰을 붙여 넣으면 됩니다. 연결은 Windows 서비스가 맡으므로 창을 닫거나 로그아웃해도 유지됩니다. 상태 확인, 토큰 바꾸기, 중지는 시작 메뉴의 **Tunneler**에서 합니다. 설치 파일에 코드 서명이 없어 SmartScreen 경고가 나올 수 있습니다.
 
-Ubuntu/Debian에서 APT로 관리하려면 위의 APT 저장소를 등록한 뒤 `sudo apt install tunneler-client`를 실행하고 토큰을 붙여 넣으세요.
+Ubuntu/Debian에서 APT로 관리하려면 대신 다음을 실행하고 토큰을 붙여 넣으세요.
+
+```bash
+curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | sudo bash -s -- client
+```
 
 | 명령 | 하는 일 |
 |---|---|
@@ -216,6 +219,13 @@ python3 -m venv .venv && .venv/bin/pip install -r tests/requirements.txt
 .venv/bin/python -m pytest -n 8 tests
 packaging/build_deb.sh server 0.0.1   # dist/에 .deb를 만듭니다
 ```
+
+### 배포
+
+1.  [CHANGELOG.md](CHANGELOG.md)에 `## 3.0.0`처럼 새 버전의 내용을 적고 `main`에 합칩니다.
+2.  태그를 올립니다: `git tag v3.0.0 && git push origin v3.0.0`
+
+나머지는 자동입니다. 테스트를 통과하면 APT 저장소와 [설치 페이지](https://rhkr8521.github.io/Tunneler/), GitHub Release를 차례로 배포하고, 마지막에 공개된 주소에서 실제로 설치해 확인합니다. 도중에 실패하면 Actions에서 실패한 작업만 다시 실행하면 됩니다. 이미 배포한 버전보다 낮거나 같은 태그는 시작할 때 거부합니다.
 
 Windows 설치 파일은 [windows.yml](.github/workflows/windows.yml)이 만듭니다. 인터넷이 막힌 서버라면 `TunnelerSetup.exe`를 `/var/lib/tunneler/`에 넣어 두면 대시보드가 그 파일을 내려줍니다.
 

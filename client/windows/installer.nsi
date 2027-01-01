@@ -1,4 +1,4 @@
-; makensis -DVERSION=2.0.0 -DSOURCE=<PyInstaller 결과 폴더의 절대 경로> -DOUTPUT=<TunnelerSetup.exe의 절대 경로> installer.nsi
+; makensis -DVERSION=3.0.0 -DSOURCE=<PyInstaller 결과 폴더의 절대 경로> -DOUTPUT=<TunnelerSetup.exe의 절대 경로> installer.nsi
 ; 조용히 설치: TunnelerSetup.exe /S  (환경 변수 TUNNEL_TOKEN이 있으면 바로 연결한다)
 Unicode true
 !include "MUI2.nsh"

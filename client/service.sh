@@ -111,7 +111,7 @@ wait_registered() {  # 등록 결과를 로그에서 확인하고, 실패하면 
 
 valid_token() { [[ "$1" =~ ^eyJ[A-Za-z0-9_-]{60,}$ ]]; }
 
-# 토큰만 저장한다. 1.x 설정이 있으면 공개하던 포트를 확인할 수 있게 따로 보관한다
+# 토큰만 저장한다. 3.0 이전 설정이 있으면 공개하던 포트를 확인할 수 있게 따로 보관한다
 save_token() {
   local tmp
   if [[ -n "$(env_get "$ENV_FILE" WS_URL)" ]]; then

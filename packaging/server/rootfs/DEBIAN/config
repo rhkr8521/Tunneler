@@ -9,7 +9,7 @@ ENV_FILE=/etc/default/tunneler-server
 RECONF=0
 [ "$1" = reconfigure ] || [ "${DEBCONF_RECONFIGURE:-}" = 1 ] && RECONF=1
 
-# 설정이 끝난 서버를 업데이트할 때는 묻지 않는다. 1.x의 설정 파일에는 DATA_DIR이 없어 새로 묻는다
+# 설정이 끝난 서버를 업데이트할 때는 묻지 않는다. 3.0 이전의 설정 파일에는 DATA_DIR이 없어 새로 묻는다
 if [ "$RECONF" = 0 ] && grep -qs '^DATA_DIR=' "$ENV_FILE"; then exit 0; fi
 
 env_get() {
