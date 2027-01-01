@@ -81,17 +81,18 @@ class TurnService:
         self.process: Optional[asyncio.subprocess.Process] = None
         self.task: Optional[asyncio.Task] = None
         self.running, self.error, self.stopping = False, "", False
-        self.restart_wanted = asyncio.Event()
+        self.restart_wanted: Any = None  # 이벤트 루프 안에서 만든다 (start)
         self.sessions: Dict[str, str] = {}  # coturn 세션 번호 -> 사용자 이름
         self.owners: Dict[str, str] = {}    # 사용자 이름 -> 키
         self.cli_port, self.cli_password = 0, ""
-        self.cli_lock = asyncio.Lock()
+        self.cli_lock: Any = None
         self.addresses: List[str] = []
         self.external_used = ""
         self.cert_seen = 0.0
 
     # ===== 실행 =====
     async def start(self) -> None:
+        self.restart_wanted, self.cli_lock = asyncio.Event(), asyncio.Lock()
         if not self.enabled:
             return
         if not self.binary:
