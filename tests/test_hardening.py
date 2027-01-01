@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 
 from conftest import BROWSER, ROOT
@@ -225,3 +226,43 @@ def test_malformed_requests_are_refused_quietly(run):
         assert (await ws.receive(timeout=5)).type.name in ("CLOSE", "CLOSED")
         assert "Traceback" not in (env.dir / "log/server.log").read_text()
     run(body)
+
+
+def test_open_websockets_do_not_block_other_visitors(run):
+    async def body(env):
+        await env.server()
+
+        async def ws(request):
+            sock = web.WebSocketResponse()
+            await sock.prepare(request)
+            async for _ in sock:
+                pass
+            return sock
+        await env.tunnel(http=await env.app(web.get("/ws", ws), web.get("/", lambda r: web.Response(text="ok"))))
+        opened = []
+
+        async def status(ip, path="/"):
+            async with http.get(env.url + path, headers={"Host": "mybox.example.com", "User-Agent": "Mozilla/5.0", "X-Forwarded-For": ip},
+                                timeout=aiohttp.ClientTimeout(total=5)) as r:
+                return r.status
+
+        async def connect(ip):
+            opened.append(await http.ws_connect(env.url + "/ws", headers={
+                "Host": "mybox.example.com", "User-Agent": "Mozilla/5.0", "X-Forwarded-For": ip}))
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as http:
+            for start in range(0, 256, 32):
+                await asyncio.gather(*(connect("203.0.113.1") for _ in range(32)))
+            assert await status("203.0.113.1") == 429  # 한 IP의 한도
+            assert await status("203.0.113.2") == 200
+            await asyncio.gather(*(connect("203.0.113.2") for _ in range(64)))
+            assert await status("203.0.113.3") == 200
+            for sock in opened[:20]:
+                await sock.close()
+            await env.until(lambda: is_ok(status, "203.0.113.1"))
+            for sock in opened[20:]:
+                sock._response.close()
+    run(body)
+
+
+async def is_ok(status, ip):
+    return await status(ip) == 200

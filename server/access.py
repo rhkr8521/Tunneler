@@ -2,13 +2,18 @@
 """경로에 거는 로그인 접근 제어.
 
 사람은 대시보드 주소의 로그인 화면에서 한 번 로그인하고, 프로그램은 서비스 토큰을 헤더로 보낸다.
-세션은 서명한 쿠키라 서버를 다시 시작해도 유지되고, 사용자나 비밀번호가 바뀌면 바로 무효가 된다.
+세션은 서명한 값이라 서버를 다시 시작해도 유지되고, 사용자나 비밀번호가 바뀌면 바로 무효가 된다.
+
+브라우저는 쿠키를 보낼 때 포트를 가리지 않아, 같은 이름의 다른 포트에 있는 앱도 쿠키를 받는다. 그래서
+  - 로그인 화면의 세션(login)은 쿠키가 아니라 그 주소만 읽을 수 있는 localStorage에 둔다.
+  - 앱 주소의 쿠키(app)는 로그인한 네트워크에서만 통한다. 네트워크가 바뀌면 login 세션으로 다시 받는다.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import secrets
@@ -34,6 +39,11 @@ def _scrypt(password: str, salt: bytes) -> str:
 
 def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def network_of(ip: str) -> str:
+    """세션을 묶어 둘 네트워크. 통신사나 사설 릴레이가 바로 옆 주소로 바꾸는 것은 허용한다."""
+    return str(ipaddress.ip_network(f"{ip}/{64 if ':' in ip else 24}", strict=False))
 
 
 class AccessControl:
@@ -79,9 +89,10 @@ class AccessControl:
     def _sign(self, body: str) -> str:
         return _b64(hmac.new(bytes.fromhex(self.state["secret"]), body.encode(), hashlib.sha256).digest())
 
-    def issue(self, kind: str, user: str, host: str, login_at: float, ttl: float) -> str:
+    def issue(self, kind: str, user: str, host: str, login_at: float, ttl: float,
+              network: str = "") -> str:
         body = _b64(json.dumps({"k": kind, "u": user, "v": self.state["users"][user]["version"], "h": host, "t": int(login_at),
-                                "e": int(time.time() + ttl), "n": secrets.token_hex(8)}, separators=(",", ":")).encode())
+                                "e": int(time.time() + ttl), "n": secrets.token_hex(8), "w": network}, separators=(",", ":")).encode())
         return f"{body}.{self._sign(body)}"
 
     def read(self, kind: str, token: str, host: str) -> Optional[Dict[str, Any]]:
@@ -112,11 +123,11 @@ class AccessControl:
     def permits_token(rule: Dict[str, Any], token_id: str) -> bool:
         return "*" in rule["tokens"] or token_id in rule["tokens"]
 
-    def session(self, rule: Dict[str, Any], cookies: List[str], host: str) -> str:
+    def session(self, rule: Dict[str, Any], cookies: List[str], host: str, network: str) -> str:
         """이 경로에 들어갈 수 있는 사용자 이름. 없으면 빈 문자열."""
         for value in cookies:
             data = self.read("app", value, host)
-            if data and time.time() - data["t"] <= rule["hours"] * 3600 and self.permits_user(rule, data["u"]):
+            if data and data.get("w") == network and time.time() - data["t"] <= rule["hours"] * 3600 and self.permits_user(rule, data["u"]):
                 return data["u"]
         return ""
 

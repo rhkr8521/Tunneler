@@ -101,11 +101,11 @@ def test_who_can_reach_which_address(run):
         await env.admin("/api/access/users/kim/password", {"password": "new-password"})
         assert await ask(env, "10.1.1.1:80", kim) == 401
         assert await ask(env, "10.1.1.1:80", {}) == 401
-        # 웹 로그인 쿠키는 이 용도로 쓸 수 없다
+        # 웹 로그인 세션은 이 용도로 쓸 수 없다
         web = await env.route(tid, **http_route("app.example.com", "http://127.0.0.1:1", access={"users": ["*"], "tokens": []}))
         async with env.http.post(env.url + "/access/login", json={"username": "lee", "password": "lee-password", "to": f"http://{web['hostname']}/"}) as r:
-            cookie = r.cookies["tunneler_access"].value
-        assert await ask(env, "10.1.1.1:80", {"Authorization": "Bearer " + cookie}) == 401
+            web_session = (await r.json())["session"]
+        assert await ask(env, "10.1.1.1:80", {"Authorization": "Bearer " + web_session}) == 401
     run(body)
 
 

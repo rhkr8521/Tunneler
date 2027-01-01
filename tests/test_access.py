@@ -35,7 +35,15 @@ async def setup(env, **rule):
 async def login(env, name="kim", password=None, to=f"http://{HOST}/docs?a=1", **kw):
     async with env.visit("POST", "/access/login", host=MAIN, json={
             "username": name, "password": password or name + "-password", "to": to}, **kw) as r:
-        return r.status, await r.json(), cookie(r) if r.status == 200 else None
+        assert "tunneler_access" not in r.cookies  # 로그인 화면의 세션은 쿠키로 주지 않는다
+        data = await r.json()
+        return r.status, data, data.get("session")
+
+
+async def resume(env, session, to):
+    """이미 로그인한 브라우저가 다른 주소를 열 때"""
+    async with env.visit("POST", "/access/session", host=MAIN, json={"session": session, "to": to}) as r:
+        return r.status, await r.json()
 
 
 async def enter(env, name="kim"):
@@ -68,8 +76,7 @@ def test_login_flow(run):
         # 앱 주소의 쿠키는 다른 주소나 로그인 화면에서 쓸 수 없고, 돌아올 때 쓴 코드는 한 번만 통한다
         async with env.visit("GET", callback, host=HOST, allow_redirects=False) as r:
             assert r.status == 302 and "tunneler_access" not in r.cookies
-        async with env.visit("GET", f"/access?to=http://{HOST}/", host=MAIN, headers=seen, allow_redirects=False) as r:
-            assert r.status == 200
+        assert (await resume(env, session, f"http://{HOST}/"))[0] == 401
         bad = session[:-2] + ("aa" if session[-2:] != "aa" else "bb")
         for value in (bad, "x", "x.y", "é.é", ""):
             async with env.visit("GET", "/", host=HOST, headers={"Cookie": f"tunneler_access={value}", "Accept": "*/*"}) as r:
@@ -82,9 +89,11 @@ def test_single_sign_on_and_revocation(run):
         tid, route, base = await setup(env, users=["kim"])
         await env.route(tid, type="http", hostname="wiki.example.com", service=base, access=RULE)
         _, _, main = await login(env)
-        async with env.visit("GET", "/access?to=http://wiki.example.com/", host=MAIN, allow_redirects=False,
-                             headers={"Cookie": f"tunneler_access={main}"}) as r:
-            assert r.status == 302 and r.headers["Location"].startswith("http://wiki.example.com/.tunneler/callback?code=")
+        status, data = await resume(env, main, "http://wiki.example.com/")
+        assert status == 200 and data["location"].startswith("http://wiki.example.com/.tunneler/callback?code=")
+        _, data, other = await login(env, "lee", to="http://wiki.example.com/")
+        status, data = await resume(env, other, f"http://{HOST}/")
+        assert (status, data["reason"], data["user"]) == (403, "not_allowed", "lee")
         status, data, _ = await login(env, "lee")
         assert (status, data["reason"]) == (403, "not_allowed")
         session, _ = await enter(env)
@@ -105,6 +114,32 @@ def test_single_sign_on_and_revocation(run):
         assert await status_now() == 200
         await env.admin("/api/access/users/kim/password", {"password": "another-password"})
         assert await status_now() == 401
+    run(body)
+
+
+def test_stolen_cookie_is_useless_on_another_network(run):
+    """브라우저는 같은 이름의 다른 포트에 있는 앱에도 쿠키를 보낸다."""
+    async def body(env):
+        await setup(env)
+        session, _ = await enter(env)
+        headers = {"Cookie": f"tunneler_access={session}", "Accept": "*/*"}
+        for ip, want in (("203.0.113.10", 200), ("203.0.113.77", 200), ("203.0.114.10", 401), ("2001:db8::1", 401)):
+            async with env.visit("GET", "/", host=HOST, headers=headers, ip=ip) as r:
+                assert r.status == want, ip
+    run(body)
+
+
+def test_guesses_sent_together_still_lock(run):
+    async def body(env):
+        await setup(env)
+
+        async def guess(path, i):
+            async with env.visit("POST", path, host=MAIN, ip="203.0.113.60", json={
+                    "username": "kim", "password": "kim-password" if i == 40 else f"guess-{i}", "to": f"http://{HOST}/"}) as r:
+                return r.status
+        for path in ("/access/cli-login", "/access/login"):
+            got = await asyncio.gather(*(guess(path, i) for i in range(60)))
+            assert 200 not in got and got.count(401) <= 5, path
     run(body)
 
 

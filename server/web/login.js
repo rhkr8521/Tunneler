@@ -34,10 +34,7 @@
     empty: 'Enter your username and password.', network: 'Cannot reach the server. Try again shortly.',
     storage: 'The browser is not allowed to store site data. Allow cookies and site data for this address.',
   };
-  for (const node of document.querySelectorAll('[data-t]')) {
-    const t = text[node.dataset.t];
-    node.textContent = typeof t === 'function' ? t(node.dataset.user) : t;
-  }
+  for (const node of document.querySelectorAll('[data-t]')) node.textContent = text[node.dataset.t];
   const access = location.pathname === '/access';
   const form = document.getElementById('login');
   const error = document.getElementById('error');
@@ -56,7 +53,34 @@
   let key = null;
   try { key = !access && localStorage.getItem('tunneler.key'); } catch { /* 저장소를 쓸 수 없는 환경 */ }
   if (key) fetch('/api/session', { headers: { 'X-Tunneler-Key': key } }).then(r => { if (r.ok) location.replace('/dashboard' + location.hash); }, () => {});
+  const to = new URLSearchParams(location.search).get('to');
+  if (access) enter();
   const show = message => { error.textContent = message; error.hidden = !message; };
+
+  // 이미 로그인한 브라우저는 비밀번호를 묻지 않고 보낸다. 쿠키가 막혀 바로 되돌아온 경우에는 로그인 화면을 보여 준다
+  async function enter() {
+    let session = null, last = [];
+    try {
+      session = localStorage.getItem('tunneler.access');
+      last = JSON.parse(sessionStorage.getItem('tunneler.sent') || '[]');
+    } catch { /* 저장소를 쓸 수 없는 환경 */ }
+    if (!session || (last[0] === to && Date.now() - last[1] < 10000)) return;
+    document.body.hidden = true;
+    try {
+      const response = await fetch('/access/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session, to }),
+      });
+      const data = await response.json();
+      if (data.ok) {
+        sessionStorage.setItem('tunneler.sent', JSON.stringify([to, Date.now()]));
+        location.replace(data.location);
+        return;
+      }
+      if (data.reason === 'not_allowed') document.getElementById('note').textContent = text.access_denied(data.user);
+    } catch { /* 아래에서 로그인 화면을 보여 준다 */ }
+    document.body.hidden = false;
+    form.username.focus();
+  }
 
   function countdown(seconds) {
     clearInterval(timer);
@@ -81,11 +105,12 @@
     button.textContent = text.busy;
     try {
       const response = await fetch(access ? '/access/login' : '/api/login', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, code, to: new URLSearchParams(location.search).get('to') }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, code, to }),
       });
       const data = await response.json();
       // 쿠키와 달리 이 저장소는 포트까지 같아야 읽을 수 있다. 쿠키만 새어 나가도 대시보드에 들어올 수 없다
       if (data.ok && !access) try { localStorage.setItem('tunneler.key', data.key); } catch { return show(text.storage); }
+      if (data.ok && access) try { localStorage.setItem('tunneler.access', data.session); } catch { /* 다음에 다시 로그인한다 */ }
       if (data.ok) { location.replace(access ? data.location : '/dashboard' + location.hash); return; }
       if (data.reason === 'code_required') ask(true);
       else if (data.reason === 'ip_blocked') show(text.ip_blocked(data.ip));
