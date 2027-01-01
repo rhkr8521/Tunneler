@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Tunneler 클라이언트 관리 명령
+set -uo pipefail
+APP=/opt/tunneler-client
+SETUP_LOG=$APP/setup.log
+# shellcheck source=../packaging/common/ui.sh
+. "$APP/ui.sh"
+# shellcheck source=service.sh
+. "$APP/service.sh"
+VERSION="$(cat "$APP/VERSION" 2>/dev/null || echo dev)"
+
+need_root() { [[ $EUID -eq 0 ]] || { ui_err "$(t "root 권한이 필요합니다: sudo tunneler-client $1" "Root is required: sudo tunneler-client $1")"; exit 1; }; }
+die() { ui_err "$1"; exit 1; }
+packaged() { command -v dpkg-query >/dev/null && [[ "$(dpkg-query -W -f '${Status}' tunneler-client 2>/dev/null)" == *' installed' ]]; }
+
+token_origin() {  # 토큰에 들어 있는 서버 주소
+  python3 - "$1" <<'PY'
+import base64, json, sys
+token = sys.argv[1]
+url = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))["u"]
+print(url.replace("ws", "http", 1).rsplit("/_ws", 1)[0])
+PY
+}
+
+service_install() {
+  local token="${1:-${TUNNEL_TOKEN:-}}"
+  need_root "service install <token>"
+  if [[ -z "$token" && -t 0 ]]; then read -rsp "  $(t '토큰: ' 'Token: ')" token; printf '\n'; fi
+  valid_token "$token" || die "$(t '토큰이 올바르지 않습니다. 대시보드에서 명령 전체를 다시 복사하세요.' 'That token is not valid. Copy the whole command from the dashboard again.')"
+  : >"$SETUP_LOG"; chmod 600 "$SETUP_LOG"
+  ui_title "Tunneler Client" "$VERSION"
+  [[ -x "$APP/.venv/bin/python" ]] || ui_step "$(t 'Python 환경 준비' 'Python environment')" prepare_venv "$APP" ||
+    { ui_log_tail 12; exit 1; }
+  ui_step "$(t '토큰 저장' 'Token')" save_token "$token" || { ui_log_tail 8; exit 1; }
+  # shellcheck disable=SC2034
+  REASON=''
+  ui_step "$(t '서비스 시작' 'Service')" start_service || { ui_log_tail 12; exit 1; }
+  if ui_step "$(t '서버 연결 확인' 'Connection to the server')" wait_registered; then
+    ui_rule
+    printf '  %s%s%s\n' "$C_BOLD" "$(t '연결되었습니다. 이제 대시보드에서 경로를 추가하세요.' 'Connected. Add routes in the dashboard.')" "$C_OFF"
+  else
+    ui_rule
+    printf '  %s%s%s\n' "$C_BOLD" "$(t '설치했지만 아직 서버에 연결되지 않았습니다.' 'Installed, but not connected to the server yet.')" "$C_OFF"
+    [[ -z "$REASON" ]] || ui_note "$REASON"
+  fi
+  printf '\n'
+  ui_field "$(t '상태' 'Status')" "tunneler-client status"
+  ui_field "$(t '로그' 'Logs')" "sudo tunneler-client logs"
+  ui_field "$(t '제거' 'Remove')" "sudo tunneler-client service uninstall"
+  printf '\n'
+}
+
+service_uninstall() {
+  need_root "service uninstall"
+  ui_step "$(t '서비스 제거' 'Remove the service')" remove_service
+  rm -f "$ENV_FILE"
+  if packaged; then
+    ui_note "$(t '프로그램도 지우려면: sudo apt purge tunneler-client' 'To remove the program too: sudo apt purge tunneler-client')"
+  else
+    rm -rf "$APP" /usr/local/bin/tunneler-client
+    ui_ok "$(t '프로그램을 지웠습니다' 'Program removed')"
+  fi
+}
+
+update() {
+  local origin
+  need_root update
+  if packaged; then exec apt-get install --only-upgrade tunneler-client; fi
+  origin="$(token_origin "$(env_get "$ENV_FILE" TUNNEL_TOKEN)")" || die "$(t '저장된 토큰을 읽을 수 없습니다.' 'Could not read the saved token.')"
+  curl -fsSL "$origin/install.sh" -o "$APP/install.sh" || die "$(t "$origin 에 연결할 수 없습니다." "Could not reach $origin.")"
+  TUNNEL_TOKEN="$(env_get "$ENV_FILE" TUNNEL_TOKEN)" exec bash "$APP/install.sh"
+}
+
+case "${1:-help}" in
+  -v|--version|version) echo "tunneler-client $VERSION" ;;
+  service)
+    case "${2:-}" in
+      install) service_install "${3:-}" ;;
+      uninstall) service_uninstall ;;
+      *) die "$(t '사용법: tunneler-client service install <토큰> | uninstall' 'Usage: tunneler-client service install <token> | uninstall')" ;;
+    esac ;;
+  run) shift; exec "$APP/.venv/bin/python" -u "$APP/client.py" run "$@" ;;
+  access) shift; exec "$APP/.venv/bin/python" -u "$APP/client.py" access "$@" ;;
+  update) update ;;
+  status)
+    if [[ $OS == Darwin ]]; then launchctl print system/com.tunneler.client 2>/dev/null | grep -E '^\s*(state|pid|last exit code)' ||
+      { ui_warn "$(t '서비스가 실행 중이 아닙니다' 'The service is not running')"; exit 3; }
+    else exec systemctl status tunneler-client --no-pager -l; fi ;;
+  logs)
+    need_root logs
+    if [[ $OS == Darwin ]]; then exec tail -n 100 -f "$CLIENT_LOG"; else exec journalctl -u tunneler-client -n 100 -f; fi ;;
+  restart) need_root restart; start_service && ui_ok "$(t '다시 시작했습니다' 'Restarted')" ;;
+  help|-h|--help)
+    ui_title "Tunneler Client" "$VERSION"
+    ui_field "service install" "$(t '<토큰>으로 이 컴퓨터를 터널에 연결' 'Connect this computer with <token>')"
+    ui_field access "$(t '비공개 네트워크에 접속: access login|tcp|socks' 'Reach a private network: access login|tcp|socks')"
+    ui_field "service uninstall" "$(t '연결을 끊고 서비스 제거' 'Disconnect and remove the service')"
+    ui_field status "$(t '서비스 상태 보기' 'Show the service status')"
+    ui_field logs "$(t '실시간 로그 보기' 'Follow the logs')"
+    ui_field restart "$(t '서비스 다시 시작' 'Restart the service')"
+    ui_field update "$(t '클라이언트 업데이트' 'Update the client')"
+    ui_field run "$(t '서비스 없이 바로 실행: run --token <토큰>' 'Run without a service: run --token <token>')"
+    printf '\n' ;;
+  *) ui_err "$(t "알 수 없는 명령입니다: $1" "Unknown command: $1")"; exit 2 ;;
+esac

@@ -3,22 +3,17 @@ set -e
 . /usr/share/debconf/confmodule
 
 case "$1" in
-  configure|triggered)
-    db_get tunneler-client/server_url; SERVER_URL="$RET"
-    db_get tunneler-client/use_ssl;    USE_SSL="$RET"
-    db_get tunneler-client/subdomain;  SUBDOMAIN="$RET"
-    db_get tunneler-client/token;      TOKEN="$RET"
-    db_get tunneler-client/http_base;  HTTP_BASE="$RET"
-    db_get tunneler-client/tcp_maps;   TCP_MAPS="$RET"
-    db_get tunneler-client/udp_maps;   UDP_MAPS="$RET"
-
-    chmod 0755 /opt/tunneler-client/setup_full_client.sh || true
-    chmod 0755 /usr/bin/tunneler-map || true
-    chmod 0755 /usr/bin/tunneler-client || true
-
-    /opt/tunneler-client/setup_full_client.sh \
-      --server "$SERVER_URL" --ssl "$USE_SSL" --subdomain "$SUBDOMAIN" \
-      --token "$TOKEN" --http "$HTTP_BASE" --tcp "$TCP_MAPS" --udp "$UDP_MAPS"
-    ;;
+  configure) ;;
+  *) exit 0 ;;
 esac
-exit 0
+
+TUNNEL_TOKEN=''
+for key in tunnel_token_keep tunnel_token; do
+  db_get "tunneler-client/$key" || RET=''
+  [ -n "$TUNNEL_TOKEN" ] || TUNNEL_TOKEN="$RET"
+  db_set "tunneler-client/$key" "" || true
+done
+db_stop || true
+
+export TUNNEL_TOKEN
+exec /opt/tunneler-client/setup_full_client.sh 1>&2 3>&- </dev/null

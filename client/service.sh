@@ -1,0 +1,122 @@
+# shellcheck shell=bash
+# 클라이언트 서비스 등록. 패키지 설정 스크립트와 tunneler-client 명령이 함께 쓴다. ui.sh가 먼저 필요하다.
+
+APP=/opt/tunneler-client
+OS="$(uname -s)"
+if [[ $OS == Darwin ]]; then
+  ENV_FILE=$APP/client.env
+  PLIST=/Library/LaunchDaemons/com.tunneler.client.plist
+  CLIENT_LOG=$APP/client.log
+else
+  ENV_FILE=/etc/default/tunneler-client
+  UNIT=/etc/systemd/system/tunneler-client.service
+fi
+
+write_service() {
+  if [[ $OS == Darwin ]]; then
+    local user="${SUDO_USER:-root}"
+    : >>"$CLIENT_LOG"
+    chown "$user" "$ENV_FILE" "$CLIENT_LOG" || return 1
+    cat >"$PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.tunneler.client</string>
+  <key>UserName</key><string>$user</string>
+  <key>ProgramArguments</key><array>
+    <string>$APP/.venv/bin/python</string><string>-u</string><string>-B</string>
+    <string>$APP/client.py</string><string>service</string><string>--env-file</string><string>$ENV_FILE</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$CLIENT_LOG</string>
+  <key>StandardErrorPath</key><string>$CLIENT_LOG</string>
+</dict></plist>
+PLIST_EOF
+    chmod 644 "$PLIST"
+    return
+  fi
+  cat >"$UNIT" <<UNIT_EOF
+# Tunneler가 관리합니다. 바꾸려면 'systemctl edit tunneler-client'를 사용하세요.
+[Unit]
+Description=Tunneler Client
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+# 토큰은 프로세스 목록에 보이지 않도록 이 파일의 환경 변수로만 넘긴다
+EnvironmentFile=$ENV_FILE
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=$APP/.venv/bin/python $APP/client.py service
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+}
+
+stop_service() {
+  if [[ $OS == Darwin ]]; then launchctl bootout system "$PLIST" 2>/dev/null || true; else systemctl stop tunneler-client; fi
+}
+
+start_service() {
+  write_service || return 1
+  if [[ $OS == Darwin ]]; then
+    stop_service
+    : >"$CLIENT_LOG"
+    launchctl bootstrap system "$PLIST"
+  else
+    systemctl daemon-reload && systemctl enable tunneler-client && systemctl restart tunneler-client
+  fi
+}
+
+remove_service() {
+  if [[ $OS == Darwin ]]; then
+    stop_service
+    rm -f "$PLIST"
+  else
+    systemctl disable --now tunneler-client || true
+    rm -f "$UNIT"
+    systemctl daemon-reload
+  fi
+}
+
+service_output() {
+  if [[ $OS == Darwin ]]; then cat "$CLIENT_LOG"; else
+    # 방금 시작한 실행의 기록만 본다. 시각으로 거르면 이전 실행의 기록이 섞일 수 있다
+    journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show tunneler-client -p InvocationID --value)" -o cat --no-pager 2>/dev/null; fi
+}
+
+wait_registered() {  # 등록 결과를 로그에서 확인하고, 실패하면 사유를 REASON에 담는다
+  local out=''
+  for _ in $(seq 1 24); do
+    out="$(service_output)"
+    if grep -q '^\[OK\]' <<<"$out"; then return 0; fi
+    if grep -q '^\[ERR\]' <<<"$out"; then break; fi
+    sleep 0.5
+  done
+  # shellcheck disable=SC2034
+  REASON="$(grep '^\[ERR\]' <<<"$out" | tail -n 1)"
+  [[ -n "$REASON" ]] || REASON="$(grep '^\[WARN\]' <<<"$out" | tail -n 1)"
+  return 1
+}
+
+valid_token() { [[ "$1" =~ ^eyJ[A-Za-z0-9_-]{60,}$ ]]; }
+
+# 토큰만 저장한다. 1.x 설정이 있으면 공개하던 포트를 확인할 수 있게 따로 보관한다
+save_token() {
+  local tmp
+  if [[ -n "$(env_get "$ENV_FILE" WS_URL)" ]]; then
+    cp -p "$ENV_FILE" "$ENV_FILE.local-config" && chmod 600 "$ENV_FILE.local-config" || return 1
+  fi
+  tmp="$(mktemp "$ENV_FILE.XXXXXX")" || return 1
+  env_write "$tmp" TUNNEL_TOKEN "$1" && chmod 600 "$tmp" && mv -f "$tmp" "$ENV_FILE"
+}

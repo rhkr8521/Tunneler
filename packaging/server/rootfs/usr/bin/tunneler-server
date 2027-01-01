@@ -1,20 +1,32 @@
 #!/usr/bin/env bash
+# Tunneler 서버 관리 명령
 set -euo pipefail
+APP=/opt/tunneler
+# shellcheck source=/dev/null
+. "$APP/ui.sh"
+VERSION="$(cat "$APP/VERSION" 2>/dev/null || echo dev)"
 
-VERSION_FILE="/opt/tunneler/VERSION"
-ENV_FILE="/etc/default/tunneler-server"
+need_root() { [[ $EUID -eq 0 ]] || { ui_err "$(t "root 권한이 필요합니다: sudo tunneler-server $1" "Root is required: sudo tunneler-server $1")"; exit 1; }; }
 
-if [[ "${1:-}" == "-v" || "${1:-}" == "--version" ]]; then
-  VERSION="$(cat "${VERSION_FILE}" 2>/dev/null || echo dev)"
-  printf 'tunneler-server %s\n' "${VERSION}"
-  exit 0
-fi
-
-if [[ -f "${ENV_FILE}" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "${ENV_FILE}"
-  set +a
-fi
-
-exec /opt/tunneler/.venv/bin/python /opt/tunneler/server.py "$@"
+case "${1:-help}" in
+  -v|--version|version) echo "tunneler-server $VERSION" ;;
+  status) exec systemctl status tunneler-server --no-pager -l ;;
+  logs) need_root logs; exec journalctl -u tunneler-server -n 100 -f ;;
+  restart) need_root restart; systemctl restart tunneler-server; ui_ok "$(t '다시 시작했습니다' 'Restarted')" ;;
+  turn)
+    action="${2:-}"
+    case "$action" in
+      enable|disable) need_root "turn $action"; exec "$APP/setup_full.sh" "--turn-$action" "${@:3}" ;;
+      *) ui_err "$(t '사용법: tunneler-server turn enable [--host 이름] [--external-ip IP] | disable' 'Usage: tunneler-server turn enable [--host NAME] [--external-ip IP] | disable')"; exit 2 ;;
+    esac ;;
+  setup) need_root setup; exec dpkg-reconfigure tunneler-server ;;
+  help|-h|--help)
+    ui_title "Tunneler Server" "$VERSION"
+    ui_field status "$(t '서비스 상태 보기' 'Show the service status')"
+    ui_field logs "$(t '실시간 로그 보기' 'Follow the logs')"
+    ui_field restart "$(t '서비스 다시 시작' 'Restart the service')"
+    ui_field "turn enable" "$(t 'TURN 서버 켜기 (끄기: turn disable)' 'Turn on the TURN server (off: turn disable)')"
+    ui_field setup "$(t '도메인, 비밀번호, 포트 바꾸기' 'Change the domain, password or ports')"
+    printf '\n' ;;
+  *) ui_err "$(t "알 수 없는 명령입니다: $1" "Unknown command: $1")"; exit 2 ;;
+esac

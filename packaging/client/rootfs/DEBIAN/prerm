@@ -1,4 +1,9 @@
 #!/bin/sh
 set -e
-systemctl disable --now tunneler-client.service || true
+case "$1" in
+  remove|deconfigure)
+    if [ -d /run/systemd/system ]; then systemctl disable --now tunneler-client.service || true; fi
+    rm -rf /opt/tunneler-client/.venv /opt/tunneler-client/__pycache__
+    ;;
+esac
 exit 0

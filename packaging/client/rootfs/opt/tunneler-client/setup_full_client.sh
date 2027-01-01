@@ -1,105 +1,57 @@
 #!/usr/bin/env bash
-# Tunneler Client Full Setup Script (Wrapper Version)
-set -euo pipefail
+# Tunneler 클라이언트 설정. 질문은 하지 않고 환경 변수 TUNNEL_TOKEN으로 토큰을 받는다. 없으면 저장된 토큰을 쓴다.
+set -uo pipefail
+umask 022
 
-detect_ui_lang() {
-  local locale="${LC_ALL:-${LANG:-${LANGUAGE:-en}}}"
-  locale="$(printf '%s' "$locale" | tr '[:upper:]' '[:lower:]')"
-  [[ "$locale" == ko* ]] && printf 'ko' || printf 'en'
-}
-UI_LANG="$(detect_ui_lang)"
-trmsg() {
-  if [[ "$UI_LANG" == "ko" ]]; then
-    printf '%s' "$1"
-  else
-    printf '%s' "$2"
-  fi
-}
+APP=/opt/tunneler-client
 
-# 1. 인자 초기화 및 파싱
-SERVER=""; SSL="false"; SUBDOMAIN=""; TOKEN=""; HTTP=""; TCP=""; UDP=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --server) SERVER="$2"; shift 2 ;;
-    --ssl)    SSL="$2"; shift 2 ;;
-    --subdomain) SUBDOMAIN="$2"; shift 2 ;;
-    --token)     TOKEN="$2"; shift 2 ;;
-    --http)      HTTP="$2"; shift 2 ;;
-    --tcp)       TCP="$2"; shift 2 ;;
-    --udp)       UDP="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
+[[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }
+SETUP_LOG=/var/log/tunneler-client-setup.log
+: >"$SETUP_LOG"; chmod 600 "$SETUP_LOG"
+# shellcheck source=/dev/null
+. "$APP/ui.sh"
+# shellcheck source=/dev/null
+. "$APP/service.sh"
 
-# 2. WebSocket URL 생성
-[[ "$SSL" == "true" ]] && WS_URL="wss://${SERVER}/_ws" || WS_URL="ws://${SERVER}/_ws"
+TOKEN="${TUNNEL_TOKEN:-}"
+die() { ui_err "$1"; ui_log_tail 12; exit 1; }
 
-# 3. 추가 매핑 인자(EXTRA_ARGS) 정리
-EXTRA_ARGS=""
-[[ -n "$HTTP" ]] && EXTRA_ARGS+=" --http $HTTP"
-IFS=',' read -ra TARR <<< "$TCP"
-for x in "${TARR[@]}"; do [[ -n "$x" ]] && EXTRA_ARGS+=" --tcp $x"; done
-IFS=',' read -ra UARR <<< "$UDP"
-for x in "${UARR[@]}"; do [[ -n "$x" ]] && EXTRA_ARGS+=" --udp $x"; done
+ui_title "Tunneler Client" "$(cat "$APP/VERSION" 2>/dev/null || echo dev)"
+ui_step "$(t 'Python 환경 준비' 'Python environment')" prepare_venv "$APP" ||
+  die "$(t '필요한 Python 패키지를 설치하지 못했습니다. 인터넷 연결을 확인한 뒤 "sudo dpkg --configure -a"로 다시 시도하세요.' \
+          'Could not install the Python packages. Check the internet connection and retry with "sudo dpkg --configure -a".')"
+chown -R root:root "$APP"
+if grep -qs 'APP=/opt/tunneler-client' /usr/local/bin/tunneler-client; then rm -f /usr/local/bin/tunneler-client; fi
 
-# 4. 환경 변수 파일 생성 (/etc/default/tunneler-client)
-ENV_FILE="/etc/default/tunneler-client"
-cat > "$ENV_FILE" <<EOF
-WS_URL=${WS_URL}
-SUBDOMAIN=${SUBDOMAIN}
-TOKEN=${TOKEN}
-EXTRA_ARGS="$(echo "$EXTRA_ARGS" | xargs)"
-EOF
-chmod 600 "$ENV_FILE"
-
-# 5. 가상환경(venv) 및 패키지 설치
-INSTALL_DIR="/opt/tunneler-client"
-echo "$(trmsg "[INFO] 가상환경 설정 중..." "[INFO] Preparing virtual environment...")"
-python3 -m venv "$INSTALL_DIR/.venv" || true
-"$INSTALL_DIR/.venv/bin/pip" install -U pip
-"$INSTALL_DIR/.venv/bin/pip" install -r "$INSTALL_DIR/requirements.txt"
-
-# 6. ✅ 핵심: start.sh 실행 래퍼 스크립트 생성
-# systemd 변수 확장 문제를 해결하기 위해 큰따옴표("")로 인자를 보호합니다.
-echo "$(trmsg "[INFO] 실행 래퍼(start.sh) 생성 중..." "[INFO] Creating start wrapper (start.sh)...")"
-cat > "${INSTALL_DIR}/start.sh" <<'EOF'
-#!/bin/bash
-# 설정값 로드
-if [ -f /etc/default/tunneler-client ]; then
-    source /etc/default/tunneler-client
+if [[ -n "$TOKEN" ]] && ! valid_token "$TOKEN"; then
+  ui_warn "$(t '토큰이 올바르지 않아 저장하지 않았습니다.' 'That token is not valid, so it was not saved.')"
+  TOKEN=''
 fi
-# 파이썬 실행 (따옴표를 사용하여 빈 값이라도 자리를 유지하게 함)
-exec /opt/tunneler-client/.venv/bin/python /opt/tunneler-client/client.py \
-    "$WS_URL" \
-    "$SUBDOMAIN" \
-    "$TOKEN" \
-    $EXTRA_ARGS
-EOF
-chmod +x "${INSTALL_DIR}/start.sh"
+if [[ -z "$TOKEN" && -z "$(env_get "$ENV_FILE" TUNNEL_TOKEN)" ]]; then
+  [[ ! -f "$UNIT" ]] || systemctl disable --now tunneler-client >>"$SETUP_LOG" 2>&1 || true
+  ui_rule
+  printf '  %s%s%s\n' "$C_BOLD" "$(t '설치했습니다. 아직 터널에 연결하지 않았습니다.' 'Installed, but not connected to a tunnel yet.')" "$C_OFF"
+  ui_note "$(t '대시보드에서 터널을 만들고 토큰을 복사해 실행하세요.' 'Create a tunnel in the dashboard, copy its token and run:')"
+  printf '\n    sudo tunneler-client service install <token>\n\n'
+  exit 0
+fi
+[[ -z "$TOKEN" ]] || ui_step "$(t '토큰 저장' 'Token')" save_token "$TOKEN" ||
+  die "$(t '토큰을 저장하지 못했습니다.' 'Could not save the token.')"
 
-# 7. ✅ 핵심: Systemd 서비스 파일 생성
-# ExecStart가 파이썬이 아닌 start.sh를 바라보게 설정합니다.
-echo "$(trmsg "[INFO] Systemd 서비스 등록 중..." "[INFO] Registering systemd service...")"
-SERVICE_FILE="/etc/systemd/system/tunneler-client.service"
-cat > "$SERVICE_FILE" <<EOF
-[Unit]
-Description=Tunneler Client Service
-After=network-online.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=${INSTALL_DIR}
-ExecStart=${INSTALL_DIR}/start.sh
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# 8. 서비스 적용 및 시작
-systemctl daemon-reload
-systemctl enable --now tunneler-client
-
-echo "$(trmsg "[SUCCESS] Tunneler 클라이언트 설치 및 서비스 시작 완료!" "[SUCCESS] Tunneler client installation completed and service started.")"
+ui_step "$(t '서비스 시작' 'Service')" start_service || ui_log_tail 12
+REASON=''
+if ui_step "$(t '서버 연결 확인' 'Connection to the server')" wait_registered; then
+  ui_rule
+  printf '  %s%s%s\n' "$C_BOLD" "$(t '연결되었습니다. 이제 대시보드에서 경로를 추가하세요.' 'Connected. Add routes in the dashboard.')" "$C_OFF"
+else
+  ui_rule
+  printf '  %s%s%s\n' "$C_BOLD" "$(t '설치했지만 아직 서버에 연결되지 않았습니다.' 'Installed, but not connected to the server yet.')" "$C_OFF"
+  [[ -z "$REASON" ]] || ui_note "$REASON"
+  ui_note "$(t '연결될 때까지 계속 다시 시도합니다.' 'The client keeps retrying.')"
+fi
+printf '\n'
+ui_field "$(t '상태 보기' 'Status')" "tunneler-client status"
+ui_field "$(t '로그 보기' 'Logs')" "sudo tunneler-client logs"
+ui_field "$(t '토큰 바꾸기' 'Change token')" "sudo tunneler-client service install <token>"
+printf '\n'
+exit 0

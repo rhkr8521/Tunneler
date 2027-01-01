@@ -9,8 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  # 0. 테스트를 통과해야 배포한다
+  test:
+    uses: ./.github/workflows/test.yml
+
   # 1. 빌드 Job: 서버와 클라이언트 .deb 패키지를 생성
   build:
+    needs: test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -19,19 +24,8 @@ jobs:
         run: |
           # 태그에서 버전 추출 (v1.2.3 -> 1.2.3)
           VER="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-
-          # 실행 권한 부여
-          chmod +x packaging/server/rootfs/scripts/build_deb.sh
-          chmod +x packaging/client/rootfs/scripts/build_deb.sh
-
-          # 1) 서버 패키지 빌드
-          echo "[BUILD] Building Tunneler Server v$VER..."
-          packaging/server/rootfs/scripts/build_deb.sh "$VER"
-
-          # 2) 클라이언트 패키지 빌드
-          echo "[BUILD] Building Tunneler Client v$VER..."
-          packaging/client/rootfs/scripts/build_deb.sh "$VER"
+          packaging/build_deb.sh server "$VER" dist
+          packaging/build_deb.sh client "$VER" dist
 
           ls -al dist
 
@@ -89,11 +83,9 @@ jobs:
       # 이 스크립트가 dist/*.deb를 스캔하여 amd64, arm64, all 인덱스를 모두 생성합니다.
       - name: Publish All debs into APT repo
         run: |
-          chmod +x packaging/server/rootfs/scripts/apt_repo_publish.sh
-          
           # dist 폴더 내의 모든 패키지를 gh-pages-wt/repo 경로로 배포
           # 배포 스크립트 내부에서 dpkg-scanpackages와 apt-ftparchive가 돌아갑니다.
-          packaging/server/rootfs/scripts/apt_repo_publish.sh dist gh-pages-wt/repo
+          packaging/apt_repo_publish.sh dist gh-pages-wt/repo
 
           # index.html 유지 (웹 접속 확인용)
           if [ ! -f gh-pages-wt/index.html ]; then

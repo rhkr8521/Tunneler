@@ -1,4832 +1,3407 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""
+Tunneler Server
 
-import asyncio, base64, json, logging, os, signal, socket, sys, uuid, ipaddress, datetime, time, contextlib
+- 제어/데이터 채널: /_ws (WebSocket)
+- 데이터는 바이너리 프레임, HTTP는 스트리밍, 스트림별 흐름 제어
+
+바이너리 프레임 = 종류(1바이트) + 스트림 ID(16바이트) + 내용
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import datetime
+import functools
+import hashlib
+import hmac
+import html
+import io
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import signal
+import socket
+import sys
+import tarfile
+import time
+import uuid
+import zipfile
 from collections import deque
-from contextlib import closing
-from typing import Dict, Any, Optional, Tuple, List
-from aiohttp import web, WSMsgType
 from logging.handlers import TimedRotatingFileHandler
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import quote, urlsplit
 
-# ===== 로깅(일별 회전) =====
-LOG_DIR = os.getenv("LOG_DIR", "/var/log/tunneler")
-os.makedirs(LOG_DIR, exist_ok=True)
+from aiohttp import WSCloseCode, WSMsgType, web
 
-root_logger = logging.getLogger()
-root_logger.setLevel(os.getenv("LOG_LEVEL","INFO"))
-fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
-file_handler = TimedRotatingFileHandler(
-    filename=os.path.join(LOG_DIR, "server.log"),
-    when="midnight", interval=1, backupCount=30, encoding="utf-8"
-)
-file_handler.setFormatter(fmt)
-stream_handler = logging.StreamHandler()
-stream_handler.setFormatter(fmt)
-root_logger.handlers = [file_handler, stream_handler]
-
-logger = logging.getLogger("tunnel-server")
-
-DEFAULT_BOT_RULES = [
-    "bot",
-    "crawl",
-    "spider",
-    "slurp",
-    "archiver",
-    "facebookexternalhit",
-    "preview",
-    "headless",
-    "phantom",
-    "selenium",
-    "scrapy",
-    "python-requests",
-    "wget",
-]
-
-# ===== 전역 상태 =====
-TUNNELS: Dict[str, Dict[str, Any]] = {}   # subdomain -> {ws, tcp:{}, udp:{}}
-PENDING: Dict[str, asyncio.Future] = {}   # HTTP 프록시 응답 대기
-CONTROL_PENDING: Dict[str, asyncio.Future] = {}  # 클라이언트 제어 응답 대기
-ADMIN_WSS: List[web.WebSocketResponse] = []  # 대시보드 실시간 구독자(관리자 WS)
-ADMIN_SESSIONS: Dict[str, float] = {}  # session_token -> expires_at
-BOT_IP_FLAGS: Dict[str, Dict[str, Any]] = {}
-BOT_ACCESS_RECENT: Dict[str, deque] = {}
+import access
+from access import AccessControl, AccessError
+from routes import host_matches, RouteError, RouteTable, clean_route
+from turn import TurnError, TurnService
 
 APP_NAME = "tunneler-server"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(BASE_DIR, "web")
 
-def app_version(default: str="dev") -> str:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.getenv("TUNNELER_VERSION_FILE", "").strip(),
-        os.path.join(base_dir, "VERSION"),
-    ]
-    for candidate in candidates:
-        if not candidate:
+
+def env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.getenv(name, "") or default)
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
+def app_version(default: str = "dev") -> str:
+    for path in (os.getenv("TUNNELER_VERSION_FILE", "").strip(), os.path.join(BASE_DIR, "VERSION")):
+        if not path:
             continue
-        try:
-            with open(candidate, "r", encoding="utf-8") as f:
+        with contextlib.suppress(OSError):
+            with open(path, "r", encoding="utf-8") as f:
                 value = f.read().strip()
             if value:
                 return value
-        except Exception:
-            continue
     return default
 
+
 APP_VERSION = app_version()
-REGISTRATION_ALERT_LIMIT = max(10, int(os.getenv("REGISTRATION_ALERT_LIMIT", "40")))
-REGISTRATION_ALERT_DEDUPE_SECONDS = max(15, int(os.getenv("REGISTRATION_ALERT_DEDUPE_SECONDS", "90")))
-REGISTRATION_ALERT_THROTTLE: Dict[str, float] = {}
 
-# 실시간 대역폭(초당 누적)
-_bw_counters: Dict[str, Dict[str, int]] = {}
-_bw_total: Dict[str, int] = {"tx":0, "rx":0}
+# ===== 설정 =====
+DATA_DIR = os.getenv("DATA_DIR", "/opt/tunneler")
+LOG_DIR = os.getenv("LOG_DIR", "/var/log/tunneler")
+STATE_FILE = os.getenv("ADMIN_STATE_FILE", os.path.join(DATA_DIR, "admin_state.json"))
+USAGE_FILE = os.getenv("USAGE_FILE", os.path.join(DATA_DIR, "usage.json"))
+IP_HISTORY_FILE = os.getenv("IPHIST_FILE", os.path.join(DATA_DIR, "ip_history.json"))
+IPHIST_TIMES_FILE = os.getenv("IPHIST_TIMES_FILE", os.path.join(DATA_DIR, "ip_history_times.json"))
+SESSIONS_FILE = os.getenv("SESSIONS_FILE", os.path.join(DATA_DIR, "ip_sessions.json"))
 
-def _bw_acc(sub: str, key: str, n: int):
-    n = max(0, int(n))
-    c = _bw_counters.setdefault(sub or "_", {"tx":0,"rx":0})
-    c[key] = c.get(key,0) + n
-    _bw_total[key] = _bw_total.get(key,0) + n
-
-# === 사용량 집계(디스크 저장) ===
-USAGE_FILE = os.getenv("USAGE_FILE", "/opt/tunneler/usage.json")
-def _load_usage():
-    if not os.path.exists(USAGE_FILE): return {}
-    try:
-        with open(USAGE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-USAGE: Dict[str, Any] = _load_usage()
-_usage_dirty = False
-_last_usage_save = 0.0
-
-def _date_keys(now: Optional[datetime.datetime]=None):
-    if now is None: now = datetime.datetime.now()
-    day = now.strftime("%Y-%m-%d")
-    week = f"{now.strftime('%G')}-W{now.strftime('%V')}"
-    month = now.strftime("%Y-%m")
-    return day, week, month
-
-def _add_usage(sub: str, tx: int, rx: int, now: Optional[datetime.datetime]=None):
-    global _usage_dirty
-    day, week, month = _date_keys(now)
-    u = USAGE.setdefault(sub, {"daily":{}, "weekly":{}, "monthly":{}})
-    for bucket, key in (("daily",day), ("weekly",week), ("monthly",month)):
-        d = u[bucket].setdefault(key, {"tx":0,"rx":0})
-        d["tx"] += max(0,int(tx))
-        d["rx"] += max(0,int(rx))
-    _usage_dirty = True
-
-def _save_usage_if_needed(force=False):
-    global _usage_dirty, _last_usage_save
-    now = time.time()
-    if not force and (not _usage_dirty or now - _last_usage_save < 5.0):
-        return
-    tmp = USAGE.copy()
-    try:
-        os.makedirs(os.path.dirname(USAGE_FILE), exist_ok=True)
-        with open(USAGE_FILE, "w", encoding="utf-8") as f:
-            json.dump(tmp, f, ensure_ascii=False, indent=2)
-        _last_usage_save = now
-        _usage_dirty = False
-    except Exception as e:
-        logger.warning("usage save failed: %s", e)
-
-def _get_usage_slice(sub: str, period: str, limit: int=30):
-    u = USAGE.get(sub, {})
-    b = u.get(period, {})
-    keys = list(b.keys()); keys.sort()
-    if limit > 0: keys = keys[-limit:]
-    items = [{"key":k, "tx":b[k]["tx"], "rx":b[k]["rx"], "total": b[k]["tx"]+b[k]["rx"]} for k in keys]
-    return items
-
-# === 접속 IP 기록 ===
-IP_HISTORY_FILE = os.getenv("IPHIST_FILE", "/opt/tunneler/ip_history.json")
-IPHIST_TIMES_FILE = os.getenv("IPHIST_TIMES_FILE", "/opt/tunneler/ip_history_times.json")
-
-def _load_json(path: str, default):
-    if not os.path.exists(path): return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-IP_HISTORY: Dict[str, Dict[str, List[str]]] = _load_json(IP_HISTORY_FILE, {})
-IP_TIMES: Dict[str, Dict[str, Dict[str, List[str]]]] = _load_json(IPHIST_TIMES_FILE, {})
-_ip_hist_dirty = False
-_last_ip_hist_save = 0.0
-_ip_times_dirty = False
-_last_ip_times_save = 0.0
-
-def _save_ip_hist_if_needed(force=False):
-    global _ip_hist_dirty, _last_ip_hist_save
-    now = time.time()
-    if not force and (not _ip_hist_dirty or now - _last_ip_hist_save < 5.0): return
-    try:
-        os.makedirs(os.path.dirname(IP_HISTORY_FILE), exist_ok=True)
-        with open(IP_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(IP_HISTORY, f, ensure_ascii=False, indent=2)
-        _last_ip_hist_save = now
-        _ip_hist_dirty = False
-    except Exception as e:
-        logger.warning("ip_history save failed: %s", e)
-
-def _save_ip_times_if_needed(force=False):
-    global _ip_times_dirty, _last_ip_times_save
-    now = time.time()
-    if not force and (not _ip_times_dirty or now - _last_ip_times_save < 5.0): return
-    try:
-        os.makedirs(os.path.dirname(IPHIST_TIMES_FILE), exist_ok=True)
-        with open(IPHIST_TIMES_FILE, "w", encoding="utf-8") as f:
-            json.dump(IP_TIMES, f, ensure_ascii=False, indent=2)
-        _last_ip_times_save = now
-        _ip_times_dirty = False
-    except Exception as e:
-        logger.warning("ip_times save failed: %s", e)
-
-def _record_ip_seen(sub: str, ip: str, when: Optional[datetime.datetime]=None):
-    global _ip_hist_dirty, _ip_times_dirty
-    if not sub or not ip: return
-    if when is None: when = datetime.datetime.now()
-    day = when.strftime("%Y-%m-%d")
-    s = IP_HISTORY.setdefault(sub, {}); arr = s.setdefault(day, [])
-    if ip not in arr:
-        arr.append(ip); _ip_hist_dirty = True
-    tmap = IP_TIMES.setdefault(sub, {}).setdefault(day, {}).setdefault(ip, [])
-    hhmmss = when.strftime("%H:%M:%S")
-    if not tmap or tmap[-1] != hhmmss:
-        tmap.append(hhmmss); _ip_times_dirty = True
-
-CURRENT_IPS: Dict[str, Dict[str,int]] = {}
-def _ip_inc(sub: str, ip: str):
-    m = CURRENT_IPS.setdefault(sub, {}); m[ip] = m.get(ip, 0) + 1
-def _ip_dec(sub: str, ip: str):
-    m = CURRENT_IPS.get(sub);
-    if not m: return
-    c = m.get(ip, 0) - 1
-    if c <= 0: m.pop(ip, None)
-    else: m[ip] = c
-def _current_ips_for(sub: str) -> List[str]:
-    m = CURRENT_IPS.get(sub, {}); return sorted([ip for ip,cnt in m.items() if cnt>0])
-
-# === 세션 로그 ===
-SESSIONS_FILE = os.getenv("SESSIONS_FILE", "/opt/tunneler/ip_sessions.json")
-SESSIONS: Dict[str, Dict[str, Dict[str, List[Dict[str, Optional[str]]]]]] = _load_json(SESSIONS_FILE, {})
-_sessions_dirty = False
-_last_sessions_save = 0.0
-
-def _save_sessions_if_needed(force=False):
-    global _sessions_dirty, _last_sessions_save
-    now = time.time()
-    if not force and (not _sessions_dirty or now - _last_sessions_save < 5.0): return
-    try:
-        os.makedirs(os.path.dirname(SESSIONS_FILE), exist_ok=True)
-        with open(SESSIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(SESSIONS, f, ensure_ascii=False, indent=2)
-        _last_sessions_save = now
-        _sessions_dirty = False
-    except Exception as e:
-        logger.warning("sessions save failed: %s", e)
-
-def _start_session(
-    sub: str,
-    ip: str,
-    when: Optional[datetime.datetime]=None,
-    proto: Optional[str]=None,
-    mapping_name: Optional[str]=None,
-    remote_port: int=0,
-):
-    global _sessions_dirty
-    if not when: when = datetime.datetime.now()
-    day = when.strftime("%Y-%m-%d")
-    rec = {"start": when.replace(microsecond=0).isoformat(), "end": None}
-    if proto:
-        rec["proto"] = proto
-    if mapping_name:
-        rec["mapping"] = mapping_name
-    if remote_port > 0:
-        rec["remote_port"] = int(remote_port)
-    arr = SESSIONS.setdefault(sub, {}).setdefault(day, {}).setdefault(ip, [])
-    arr.append(rec); _sessions_dirty = True
-    return (sub, day, ip, len(arr)-1)
-
-def _end_session(key, when: Optional[datetime.datetime]=None):
-    global _sessions_dirty
-    if not key: return
-    sub, day, ip, idx = key
-    try:
-        if not when: when = datetime.datetime.now()
-        arr = SESSIONS.get(sub, {}).get(day, {}).get(ip, [])
-        if 0 <= idx < len(arr) and not arr[idx].get("end"):
-            arr[idx]["end"] = when.replace(microsecond=0).isoformat()
-            _sessions_dirty = True
-    except Exception:
-        pass
-
-# 인증(클라이언트용): 토큰 화이트리스트
-TOK_FILE = os.getenv("TOK_FILE", "/opt/tunneler/tokens.txt")
-def load_tokens() -> List[str]:
-    if not os.path.exists(TOK_FILE): return []
-    try:
-        with open(TOK_FILE, "r", encoding="utf-8") as f:
-            return [x.strip() for x in f.read().split(",") if x.strip()]
-    except Exception:
-        return []
-ALLOWED_TOKENS = set(load_tokens())
-
-# 관리자 Basic Auth
 ADMIN_USER = os.getenv("ADMIN_USERNAME", "")
 ADMIN_PASS = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_SESSION_COOKIE = "tunneler_admin_session"
-ADMIN_SESSION_TTL = max(300, int(os.getenv("ADMIN_SESSION_TTL_SECONDS", "43200")))
+ADMIN_SESSION_TTL = env_int("ADMIN_SESSION_TTL_SECONDS", 43200, 300, 30 * 86400)
 
-# 상태 파일
-STATE_FILE = os.getenv("ADMIN_STATE_FILE", "/opt/tunneler/admin_state.json")
-def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {
-            "admin_ip_allow": [],
-            "access_schedules": [],
-            "bot_blocking": {"enabled": True, "block_empty_ua": True, "rules": list(DEFAULT_BOT_RULES)},
-            "per_tunnel_schedules": {},
-            "per_tunnel_ip_deny": {},
-            "token_meta": {},
-            "revoked_tokens": [],
-            "registration_alerts": [],
-            "tunnel_ip_deny": [],
-            "per_tunnel_limits": {},
-            "managed_mappings": {},
-            "suppressed_client_mappings": {}
-        }
-    try:
-        with open(STATE_FILE,"r",encoding="utf-8") as f:
-            s=json.load(f)
-            s.setdefault("admin_ip_allow",[])
-            s.setdefault("access_schedules",[])
-            s.setdefault("bot_blocking", {"enabled": True, "block_empty_ua": True, "rules": list(DEFAULT_BOT_RULES)})
-            s.setdefault("per_tunnel_schedules",{})
-            s.setdefault("per_tunnel_ip_deny",{})
-            s.setdefault("token_meta",{})
-            s.setdefault("revoked_tokens",[])
-            s.setdefault("registration_alerts",[])
-            s.setdefault("tunnel_ip_deny",[])
-            s.setdefault("per_tunnel_limits",{})
-            s.setdefault("managed_mappings",{})
-            s.setdefault("suppressed_client_mappings",{})
-            return s
-    except Exception:
-        return {
-            "admin_ip_allow": [],
-            "access_schedules": [],
-            "bot_blocking": {"enabled": True, "block_empty_ua": True, "rules": list(DEFAULT_BOT_RULES)},
-            "per_tunnel_schedules": {},
-            "per_tunnel_ip_deny": {},
-            "token_meta": {},
-            "revoked_tokens": [],
-            "registration_alerts": [],
-            "tunnel_ip_deny": [],
-            "per_tunnel_limits": {},
-            "managed_mappings": {},
-            "suppressed_client_mappings": {}
-        }
+BASE_DOMAIN = os.getenv("BASE_DOMAIN", "").strip().strip(".").lower()
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")  # 비워 두면 대시보드를 연 주소를 쓴다
+if PUBLIC_URL and not re.fullmatch(r"https?://[A-Za-z0-9.\[\]:_-]+", PUBLIC_URL):
+    raise SystemExit(f"PUBLIC_URL 형식이 잘못되었습니다 (예: https://example.com): {PUBLIC_URL!r}")
 
-def save_state(state):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE,"w",encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+REQUEST_TIMEOUT = env_int("REQUEST_TIMEOUT", 60, 1, 3600)
+WS_MAX_MSG = env_int("WS_MAX_MSG_MB", 16, 4, 256) * 1024 * 1024
+HISTORY_DAYS = env_int("HISTORY_RETENTION_DAYS", 90, 1, 3650)
+SCAN_THRESHOLD = env_int("BOT_SCAN_THRESHOLD", 20, 5, 10000)
+PORT_SCAN_THRESHOLD = env_int("BOT_PORT_SCAN_THRESHOLD", 10, 3, 10000)
+BOT_BLOCK_SECONDS = env_int("BOT_BLOCK_SECONDS", 3600, 60, 30 * 86400)
+REGISTRATION_ALERT_LIMIT = env_int("REGISTRATION_ALERT_LIMIT", 40, 10, 1000)
+REGISTRATION_ALERT_DEDUPE_SECONDS = env_int("REGISTRATION_ALERT_DEDUPE_SECONDS", 90, 15, 86400)
 
-STATE = load_state()
 
-def normalized_bot_blocking(raw: Optional[Dict[str, Any]]=None, fill_defaults: bool=False) -> Dict[str, Any]:
-    src = raw or {}
-    raw_rules = src.get("rules") if "rules" in src else None
-    rules = [str(rule).strip().lower() for rule in (raw_rules or []) if str(rule).strip()]
-    if fill_defaults and not rules:
-        rules = list(DEFAULT_BOT_RULES)
-    return {
-        "enabled": bool(src.get("enabled", True)),
-        "block_empty_ua": bool(src.get("block_empty_ua", True)),
-        "rules": sorted(dict.fromkeys(rules)),
-    }
+def parse_port_range(raw: str) -> Tuple[int, int]:
+    match = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", raw or "")
+    if not match:
+        raise SystemExit(f"포트 범위 형식이 잘못되었습니다 (예: 20000-20100): {raw!r}")
+    start, end = int(match.group(1)), int(match.group(2))
+    if not 1 <= start <= end <= 65535:
+        raise SystemExit(f"포트 범위 값이 잘못되었습니다: {raw!r}")
+    return start, end
 
-STATE["bot_blocking"] = normalized_bot_blocking(STATE.get("bot_blocking"), fill_defaults=True)
 
-# 포트 범위
-PORT_RANGE_TCP = os.getenv("TCP_PORT_RANGE","20000-20100")
-PORT_RANGE_UDP = os.getenv("UDP_PORT_RANGE","21000-21100")
-TCP_START, TCP_END = [int(x) for x in PORT_RANGE_TCP.split("-")]
-UDP_START, UDP_END = [int(x) for x in PORT_RANGE_UDP.split("-")]
-INUSE_TCP, INUSE_UDP = set(), set()
+TCP_START, TCP_END = parse_port_range(os.getenv("TCP_PORT_RANGE", "20000-20100"))
+UDP_START, UDP_END = parse_port_range(os.getenv("UDP_PORT_RANGE", "21000-21100"))
+
+# ===== 터널 프로토콜 =====
+F_TCP_DATA, F_TCP_EOF, F_UDP_DATA, F_WINDOW = 1, 2, 3, 4
+F_HTTP_REQ, F_HTTP_REQ_END, F_HTTP_RES, F_HTTP_RES_END = 5, 6, 7, 8
+CHUNK = 64 * 1024
+RECV_WINDOW = 2 * 1024 * 1024
+HALF_CLOSE_IDLE = 300.0
+UDP_IDLE = 60.0
+
+# Cloudflare 공개 대역: https://www.cloudflare.com/ips/
+CLOUDFLARE_RANGES = (
+    "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 "
+    "190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 "
+    "104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 "
+    "2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
+).split()
 
 HOP_BY_HOP_HEADERS = {
-    "connection","keep-alive","proxy-authenticate","proxy-authorization",
-    "te","trailers","transfer-encoding","upgrade"
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade",
+}
+FORWARDING_HEADERS = {
+    "x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host", "forwarded",
 }
 
-# 최근 로그(대시보드 실시간)
-LOG_RING = deque(maxlen=500)
-MAX_LOG_LINES = 500
-def ring_log(line: str):
-    if len(LOG_RING) >= MAX_LOG_LINES:
-        with contextlib.suppress(Exception):
-            LOG_RING.popleft()
+DEFAULT_BOT_RULES = [
+    "bot", "crawl", "spider", "slurp", "archiver", "facebookexternalhit", "preview", "headless",
+    "phantom", "selenium", "scrapy", "python-requests", "wget",
+]
+
+# ===== 로깅 =====
+os.makedirs(LOG_DIR, exist_ok=True)
+_fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+_file_handler = TimedRotatingFileHandler(
+    os.path.join(LOG_DIR, "server.log"), when="midnight", interval=1, backupCount=30, encoding="utf-8")
+_stream_handler = logging.StreamHandler()
+for _handler in (_file_handler, _stream_handler):
+    _handler.setFormatter(_fmt)
+logging.getLogger().setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+logging.getLogger().handlers = [_file_handler, _stream_handler]
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+logger = logging.getLogger("tunnel-server")
+
+LOG_RING: Deque[str] = deque(maxlen=500)
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def ring_log(line: str) -> None:
+    line = f"{datetime.datetime.now():%H:%M:%S} {line}"
     LOG_RING.append(line)
-    logger.info(line)
+    logger.info(line[9:])
+    broadcast({"kind": "log", "line": line})
 
-def b64e(b: bytes) -> str: return base64.b64encode(b).decode("ascii")
-def b64d(s: Optional[str]) -> bytes: return base64.b64decode((s or "").encode("ascii")) if s else b""
 
-def extract_subdomain(host: str) -> Optional[str]:
-    host = host.split(":")[0]; parts = host.split(".")
-    return parts[0] if len(parts) >= 3 else None
+_background: Set[asyncio.Task] = set()
 
-def _normalized_ip(value: str) -> Optional[str]:
-    raw = (value or "").strip().strip('"').strip("'")
-    if not raw or raw.lower() == "unknown":
-        return None
+
+def spawn(coro) -> asyncio.Task:
+    """참조를 보관해 실행 중인 태스크가 수거되지 않게 한다."""
+    task = asyncio.get_running_loop().create_task(coro)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return task
+
+
+# ===== 파일 저장 =====
+def atomic_write(path: str, payload: bytes, backup: bool = False) -> None:
+    """임시 파일에 쓴 뒤 교체한다. 중간에 중단되어도 기존 파일이 깨지지 않는다."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        if backup and os.path.exists(path):
+            with contextlib.suppress(OSError):
+                os.replace(path, path + ".bak")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def dump_json(data: Any) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+class JsonStore:
+    """기록성 데이터 저장소. 직렬화가 오래 걸릴수록 저장 간격을 늘린다."""
+
+    def __init__(self, path: str, interval: float):
+        self.path = path
+        self.interval = interval
+        self.dirty = False
+        self.saved_at = time.monotonic()
+        self.cost = 0.0
+        self.busy = False
+        self.data: Dict[str, Any] = {}
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    self.data = loaded
+            except (OSError, ValueError) as exc:
+                keep = f"{path}.corrupt-{int(time.time())}"
+                with contextlib.suppress(OSError):
+                    os.replace(path, keep)
+                logger.error("기록 파일이 손상되어 새로 시작합니다: %s (보관: %s, %s)", path, keep, exc)
+
+    async def maybe_save(self) -> None:
+        if not self.dirty or self.busy:
+            return
+        if time.monotonic() - self.saved_at < max(self.interval, self.cost * 50):
+            return
+        self.busy = True
+        started = time.monotonic()
+        payload = dump_json(self.data)
+        self.cost = time.monotonic() - started
+        self.dirty = False
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, atomic_write, self.path, payload)
+        except OSError as exc:
+            self.dirty = True
+            logger.warning("저장 실패 %s: %s", self.path, exc)
+        finally:
+            self.saved_at = time.monotonic()
+            self.busy = False
+
+    def save_now(self) -> None:
+        if self.dirty:
+            try:
+                atomic_write(self.path, dump_json(self.data))
+                self.dirty = False
+            except OSError as exc:
+                logger.warning("저장 실패 %s: %s", self.path, exc)
+
+
+# ===== 관리 상태 =====
+STATE_DEFAULTS: Dict[str, Any] = {
+    "admin_ip_allow": [], "access_schedules": [], "per_tunnel_schedules": {}, "per_tunnel_ip_deny": {},
+    "registration_alerts": [], "tunnel_ip_deny": [], "per_tunnel_limits": {}, "managed_tunnels": {},
+    "turn": {}, "access": {},
+}
+
+
+def load_state() -> Dict[str, Any]:
+    """정책 파일을 읽는다. 손상되면 제한이 풀린 채로 뜨지 않도록 백업을 쓰거나 시작을 중단한다."""
+    state = None
+    for path in (STATE_FILE, STATE_FILE + ".bak"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError("JSON object가 아닙니다")
+            state = loaded
+            if path != STATE_FILE:
+                logger.error("정책 파일이 손상되어 백업(%s)으로 복구했습니다.", path)
+            break
+        except (OSError, ValueError) as exc:
+            logger.error("정책 파일을 읽을 수 없습니다: %s (%s)", path, exc)
+    else:
+        if os.path.exists(STATE_FILE):
+            raise SystemExit(
+                f"정책 파일이 손상되어 시작을 중단합니다: {STATE_FILE}\n"
+                "IP 제한과 터널 설정이 사라지는 것을 막기 위한 조치입니다. 파일을 고치거나, "
+                "초기화해도 된다면 삭제한 뒤 다시 시작하세요.")
+    state = state or {}
+    for key, default in STATE_DEFAULTS.items():
+        if not isinstance(state.get(key), type(default)):
+            state[key] = json.loads(json.dumps(default))
+    return state
+
+
+STATE = load_state()
+_state_dirty = False
+
+
+def save_state(now: bool = True) -> None:
+    """정책 변경은 즉시, 사용 기록 같은 부수 정보는 다음 저장 주기에 기록한다."""
+    global _state_dirty
+    _state_dirty = True
+    if now:
+        atomic_write(STATE_FILE, dump_json(STATE), backup=True)
+        _state_dirty = False
+
+
+# ===== 기록 =====
+USAGE = JsonStore(USAGE_FILE, 10.0)
+IP_HISTORY = JsonStore(IP_HISTORY_FILE, 30.0)
+IP_TIMES = JsonStore(IPHIST_TIMES_FILE, 30.0)
+SESSIONS = JsonStore(SESSIONS_FILE, 30.0)
+STORES = (USAGE, IP_HISTORY, IP_TIMES, SESSIONS)
+MAX_TIMES_PER_DAY = 200
+MAX_SESSIONS_PER_DAY = 300
+
+
+def _date_keys(now: Optional[datetime.datetime] = None) -> Tuple[str, str, str]:
+    now = now or datetime.datetime.now()
+    return now.strftime("%Y-%m-%d"), now.strftime("%G-W%V"), now.strftime("%Y-%m")
+
+
+def add_usage(sub: str, tx: int, rx: int) -> None:
+    usage = USAGE.data.setdefault(sub, {})
+    for period, key in zip(("daily", "weekly", "monthly"), _date_keys()):
+        item = usage.setdefault(period, {}).setdefault(key, {"tx": 0, "rx": 0})
+        item["tx"] += tx
+        item["rx"] += rx
+    USAGE.dirty = True
+
+
+def usage_slice(sub: str, period: str, limit: int) -> List[Dict[str, Any]]:
+    bucket = USAGE.data.get(sub, {}).get(period, {})
+    keys = sorted(bucket)[-limit:] if limit > 0 else sorted(bucket)
+    return [{"key": k, "tx": bucket[k]["tx"], "rx": bucket[k]["rx"],
+             "total": bucket[k]["tx"] + bucket[k]["rx"]} for k in keys]
+
+
+def current_usage(sub: str) -> Dict[str, int]:
+    usage = USAGE.data.get(sub, {})
+    result = {}
+    for period, key in zip(("daily", "weekly", "monthly"), _date_keys()):
+        item = usage.get(period, {}).get(key) or {"tx": 0, "rx": 0}
+        result[period] = item["tx"] + item["rx"]
+    return result
+
+
+def record_ip_seen(sub: str, ip: str) -> None:
+    now = datetime.datetime.now()
+    day, stamp = now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")
+    by_ip = IP_TIMES.data.setdefault(sub, {}).setdefault(day, {})
+    times = by_ip.get(ip)
+    if times is None:
+        times = by_ip[ip] = []
+        seen = IP_HISTORY.data.setdefault(sub, {}).setdefault(day, [])
+        if ip not in seen:
+            seen.append(ip)
+            IP_HISTORY.dirty = True
+    if not times or times[-1] != stamp:
+        times.append(stamp)
+        if len(times) > MAX_TIMES_PER_DAY:
+            del times[1:len(times) - MAX_TIMES_PER_DAY + 1]  # 첫 접속 시각은 남긴다
+        IP_TIMES.dirty = True
+
+
+def start_session(sub: str, ip: str, proto: str, mapping: str, port: int) -> Dict[str, Any]:
+    now = datetime.datetime.now().replace(microsecond=0)
+    rec = {"start": now.isoformat(), "end": None, "proto": proto, "mapping": mapping, "remote_port": port}
+    items = SESSIONS.data.setdefault(sub, {}).setdefault(now.strftime("%Y-%m-%d"), {}).setdefault(ip, [])
+    items.append(rec)
+    if len(items) > MAX_SESSIONS_PER_DAY:
+        del items[0]
+    SESSIONS.dirty = True
+    return rec
+
+
+def end_session(rec: Dict[str, Any]) -> None:
+    if not rec.get("end"):
+        rec["end"] = datetime.datetime.now().replace(microsecond=0).isoformat()
+        SESSIONS.dirty = True
+
+
+def close_stale_sessions() -> None:
+    """이전 실행에서 비정상 종료되어 끝나지 않은 세션을 정리한다."""
+    for days in SESSIONS.data.values():
+        for ips in days.values():
+            for items in ips.values():
+                for rec in items:
+                    if not rec.get("end"):
+                        rec["end"] = rec.get("start")
+                        SESSIONS.dirty = True
+
+
+def prune_history() -> None:
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d")
+    for store in (IP_HISTORY, IP_TIMES, SESSIONS):
+        for sub in list(store.data):
+            days = store.data[sub]
+            for day in [d for d in days if d < cutoff]:
+                del days[day]
+                store.dirty = True
+            if not days:
+                del store.data[sub]
+
+
+# ===== IP 규칙 =====
+def normalize_ip(value: str) -> Optional[str]:
+    raw = (value or "").strip().strip("\"'")
     if raw.startswith("[") and "]" in raw:
         raw = raw[1:raw.index("]")]
     elif raw.count(":") == 1:
-        host, port = raw.rsplit(":", 1)
-        if port.isdigit():
-            raw = host
+        raw = raw.rsplit(":", 1)[0]
     try:
-        return str(ipaddress.ip_address(raw))
-    except Exception:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
         return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped or ip)
+
+
+@functools.lru_cache(maxsize=256)
+def compile_rules(rules: Tuple[str, ...]) -> Tuple[frozenset, tuple]:
+    exact, networks = set(), []
+    for rule in rules:
+        with contextlib.suppress(ValueError):
+            if "/" in rule:
+                networks.append(ipaddress.ip_network(rule, strict=False))
+            else:
+                exact.add(str(ipaddress.ip_address(rule)))
+    return frozenset(exact), tuple(networks)
+
+
+@functools.lru_cache(maxsize=8192)
+def _ip_matches(ip: str, rules: Tuple[str, ...]) -> bool:
+    exact, networks = compile_rules(rules)
+    if ip in exact:
+        return True
+    try:
+        obj = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(obj.version == net.version and obj in net for net in networks)
+
+
+def ip_matches(ip: str, rules: Iterable[str]) -> bool:
+    rules = tuple(rules)
+    return bool(rules) and _ip_matches(ip, rules)
+
+
+def split_rules(values: Any) -> Tuple[List[str], List[str]]:
+    """입력한 규칙을 (정상, 오류)로 나눈다."""
+    good, bad = [], []
+    for raw in values if isinstance(values, list) else []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            if "/" in text:
+                good.append(str(ipaddress.ip_network(text, strict=False)))
+            else:
+                good.append(str(ipaddress.ip_address(text)))
+        except ValueError:
+            bad.append(text)
+    return sorted(set(good)), bad
+
+
+def _trusted_proxies() -> Tuple[str, ...]:
+    out: List[str] = []
+    for item in re.split(r"[,\s]+", os.getenv("TRUSTED_PROXIES", "loopback,cloudflare")):
+        name = item.strip().lower()
+        if name == "loopback":
+            out += ["127.0.0.0/8", "::1/128"]
+        elif name == "cloudflare":
+            out += CLOUDFLARE_RANGES
+        elif name and name != "none":
+            good, bad = split_rules([item])
+            if bad:
+                raise SystemExit(f"TRUSTED_PROXIES 값이 잘못되었습니다: {item}")
+            out += good
+    return tuple(out)
+
+
+TRUSTED_PROXIES = _trusted_proxies()
+
 
 def peer_ip(request: web.Request) -> str:
-    peer = None
-    transport = getattr(request, "transport", None)
-    if transport is not None:
-        peername = transport.get_extra_info("peername")
-        if isinstance(peername, tuple) and peername:
-            peer = peername[0]
-        elif isinstance(peername, str):
-            peer = peername
-    return _normalized_ip(str(peer or request.remote or "")) or "127.0.0.1"
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    raw = peer[0] if isinstance(peer, tuple) and peer else (request.remote or "")
+    return normalize_ip(str(raw)) or "127.0.0.1"
 
-def forwarded_ip(request: web.Request) -> Optional[str]:
-    header_order = [
-        "CF-Connecting-IP",
-        "True-Client-IP",
-        "Fastly-Client-IP",
-        "X-Forwarded-For",
-        "X-Original-Forwarded-For",
-        "X-Real-IP",
-        "X-Client-IP",
-        "X-Cluster-Client-IP",
-        "X-ProxyUser-IP",
-        "Fly-Client-IP",
-    ]
-    for header in header_order:
-        raw = request.headers.get(header, "")
-        if not raw:
-            continue
-        for part in raw.split(","):
-            ip = _normalized_ip(part)
-            if ip:
-                return ip
-    forwarded = request.headers.get("Forwarded", "")
-    for entry in forwarded.split(","):
-        for part in entry.split(";"):
-            seg = part.strip()
-            if not seg.lower().startswith("for="):
-                continue
-            ip = _normalized_ip(seg.split("=", 1)[1])
-            if ip:
-                return ip
-    return None
 
 def client_ip(request: web.Request) -> str:
-    return forwarded_ip(request) or peer_ip(request)
+    """신뢰하는 프록시가 덧붙인 X-Forwarded-For만 오른쪽부터 따라간다. 방문자가 보낸 값은 쓰지 않는다."""
+    cached = request.get("client_ip")
+    if cached:
+        return cached
+    ip = peer_ip(request)
+    if ip_matches(ip, TRUSTED_PROXIES):
+        hops = ",".join(request.headers.getall("X-Forwarded-For", [])).split(",")
+        for hop in reversed(hops):
+            candidate = normalize_ip(hop)
+            if not candidate:
+                break
+            ip = candidate
+            if not ip_matches(ip, TRUSTED_PROXIES):
+                break
+    request["client_ip"] = ip
+    return ip
 
-def request_ip_label(request: web.Request) -> str:
-    real = client_ip(request)
-    peer = peer_ip(request)
-    if real != peer:
-        return f"{real} via {peer}"
-    return real
 
-LOG_META_CACHE: Dict[str, Any] = {"stamp": 0.0, "items": []}
+def request_is_https(request: web.Request) -> bool:
+    if ip_matches(peer_ip(request), TRUSTED_PROXIES):
+        proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        if proto:
+            return proto == "https"
+    return request.secure
 
-def _log_modified_at(ts: float) -> str:
-    return datetime.datetime.fromtimestamp(ts).replace(microsecond=0).isoformat()
 
-def list_log_files(force: bool=False) -> List[Dict[str, Any]]:
-    now = time.time()
-    if not force and now - float(LOG_META_CACHE.get("stamp", 0.0)) < 2.0:
-        return list(LOG_META_CACHE.get("items", []))
+def admin_ip_ok(ip: str) -> bool:
+    allow = STATE["admin_ip_allow"]
+    return not allow or ip_matches(ip, allow)
 
-    items: List[Dict[str, Any]] = []
-    try:
-        with os.scandir(LOG_DIR) as entries:
-            for entry in entries:
-                if not entry.name.startswith("server.log") or not entry.is_file():
-                    continue
-                stat = entry.stat()
-                items.append({
-                    "name": entry.name,
-                    "size": int(stat.st_size),
-                    "mtime": float(stat.st_mtime),
-                    "modified_at": _log_modified_at(stat.st_mtime),
-                })
-    except FileNotFoundError:
-        items = []
-    items.sort(key=lambda item: (item["mtime"], item["name"]), reverse=True)
-    LOG_META_CACHE["stamp"] = now
-    LOG_META_CACHE["items"] = items
-    return list(items)
 
-def read_log_tail(path: str, max_lines: int=800, max_bytes: int=262144) -> Tuple[str, bool]:
-    max_lines = max(50, min(5000, int(max_lines or 800)))
-    max_bytes = max(32 * 1024, min(2 * 1024 * 1024, int(max_bytes or 262144)))
-    chunk_size = 8192
-    data = b""
-    pos = 0
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        pos = f.tell()
-        remaining = pos
-        while remaining > 0 and len(data) < max_bytes and data.count(b"\n") <= max_lines:
-            read_size = min(chunk_size, remaining)
-            remaining -= read_size
-            f.seek(remaining)
-            data = f.read(read_size) + data
-        pos = remaining
-    text = data.decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    truncated = pos > 0 or len(lines) > max_lines
-    if len(lines) > max_lines:
-        lines = lines[-max_lines:]
-    return "\n".join(lines), truncated
+def tunnel_ip_blocked(ip: str, sub: str) -> bool:
+    return ip_matches(ip, STATE["tunnel_ip_deny"]) or ip_matches(ip, STATE["per_tunnel_ip_deny"].get(sub) or ())
 
-# === 대시보드 접속 허용 IP ===
-def ip_allowed(ip: str) -> bool:
-    allow = STATE.get("admin_ip_allow", [])
-    if not allow: return True
-    try:
-        ip_obj = ipaddress.ip_address(ip)
-    except Exception:
-        return False
-    for rule in allow:
-        try:
-            if "/" in rule:
-                if ip_obj in ipaddress.ip_network(rule, strict=False): return True
-            else:
-                if ip == rule: return True
-        except Exception:
-            continue
-    return False
 
-def request_blocked_as_bot(request: web.Request) -> bool:
-    cfg = normalized_bot_blocking(STATE.get("bot_blocking"))
-    if not cfg.get("enabled"):
-        return False
-    ua = (request.headers.get("User-Agent") or "").strip().lower()
-    if not ua:
-        return bool(cfg.get("block_empty_ua", True))
-    return any(rule in ua for rule in cfg.get("rules", []))
+# ===== 봇 차단 =====
+BOT_IP_FLAGS: Dict[str, Dict[str, Any]] = {}
+BOT_ACCESS_RECENT: Dict[str, Deque[Tuple[float, str]]] = {}
+SCAN_WINDOW = 30.0
 
-def _prune_bot_state():
-    now = time.time()
-    expired = [ip for ip, meta in BOT_IP_FLAGS.items() if float(meta.get("expires_at", 0.0)) <= now]
-    for ip in expired:
-        BOT_IP_FLAGS.pop(ip, None)
-    stale = []
-    for ip, entries in BOT_ACCESS_RECENT.items():
-        while entries and now - entries[0][0] > 30.0:
-            entries.popleft()
-        if not entries:
-            stale.append(ip)
-    for ip in stale:
-        BOT_ACCESS_RECENT.pop(ip, None)
 
-def flag_bot_ip(ip: str, reason: str, ttl: float=86400.0):
-    if not ip:
-        return
-    BOT_IP_FLAGS[ip] = {"reason": reason, "expires_at": time.time() + ttl}
+def normalized_bot_blocking(raw: Any, fill_defaults: bool = False) -> Dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    rules = [str(r).strip().lower() for r in (src.get("rules") or []) if str(r).strip()]
+    if fill_defaults and not rules:
+        rules = list(DEFAULT_BOT_RULES)
+    return {"enabled": bool(src.get("enabled", True)),
+            "block_empty_ua": bool(src.get("block_empty_ua", True)),
+            "rules": sorted(set(rules))}
+
+
+STATE["bot_blocking"] = normalized_bot_blocking(STATE.get("bot_blocking"), fill_defaults=True)
+
 
 def bot_ip_blocked(ip: str) -> bool:
-    _prune_bot_state()
-    return ip in BOT_IP_FLAGS
-
-def register_bot_signature(ip: str, signature: str) -> bool:
-    if not ip or not signature:
+    if not BOT_IP_FLAGS or not STATE["bot_blocking"]["enabled"]:
         return False
-    _prune_bot_state()
-    entries = BOT_ACCESS_RECENT.setdefault(ip, deque())
-    entries.append((time.time(), signature))
-    unique_signatures = {sig for _, sig in entries}
-    if len(unique_signatures) >= 6:
-        flag_bot_ip(ip, f"scan:{len(unique_signatures)}")
-        return True
-    return False
+    meta = BOT_IP_FLAGS.get(ip)
+    return bool(meta and meta["expires_at"] > time.time())
 
-def protocol_blocked_as_bot(ip: str, signature: str, user_agent: str="") -> bool:
-    cfg = normalized_bot_blocking(STATE.get("bot_blocking"))
-    if not cfg.get("enabled"):
+
+def note_suspicious(ip: str, signature: str, threshold: int) -> None:
+    """짧은 시간에 서로 다른 의심 요청이 쌓인 IP만 차단한다. 정상 응답은 세지 않는다."""
+    if not STATE["bot_blocking"]["enabled"]:
+        return
+    now = time.monotonic()
+    entries = BOT_ACCESS_RECENT.setdefault(ip, deque(maxlen=threshold * 4))
+    while entries and now - entries[0][0] > SCAN_WINDOW:
+        entries.popleft()
+    entries.append((now, signature))
+    distinct = len({sig for _, sig in entries})
+    if distinct >= threshold:
+        BOT_IP_FLAGS[ip] = {"reason": f"scan:{distinct}", "expires_at": time.time() + BOT_BLOCK_SECONDS}
+        BOT_ACCESS_RECENT.pop(ip, None)
+        ring_log(f"BOT FLAG {ip} scan:{distinct}")
+        broadcast_refresh()
+
+
+def ua_blocked(user_agent: str) -> bool:
+    cfg = STATE["bot_blocking"]
+    if not cfg["enabled"]:
         return False
-    if bot_ip_blocked(ip):
-        return True
-    ua = (user_agent or "").strip().lower()
-    if ua:
-        for rule in cfg.get("rules", []):
-            if rule and rule in ua:
-                flag_bot_ip(ip, f"ua:{rule}")
-                return True
-    elif user_agent == "":
-        # HTTP only. Non-HTTP callers should pass a non-empty sentinel if empty user-agent shouldn't apply.
-        if cfg.get("block_empty_ua"):
-            flag_bot_ip(ip, "empty-user-agent")
-            return True
-    if register_bot_signature(ip, signature):
-        return True
-    return False
+    ua = user_agent.strip().lower()
+    return cfg["block_empty_ua"] if not ua else any(rule in ua for rule in cfg["rules"])
 
-# === 터널 접근 차단 IP ===
-def tunnel_ip_rules(sub: Optional[str]=None) -> List[str]:
-    rules = list(STATE.get("tunnel_ip_deny", []) or [])
-    if sub:
-        rules.extend(((STATE.get("per_tunnel_ip_deny") or {}).get(sub, []) or []))
-    return rules
 
-def tunnel_ip_blocked(ip: str, sub: Optional[str]=None) -> bool:
-    deny = tunnel_ip_rules(sub)
-    if not deny: return False
-    try:
-        ip_obj = ipaddress.ip_address(ip)
-    except Exception:
-        return False
-    for rule in deny:
-        try:
-            if "/" in rule:
-                if ip_obj in ipaddress.ip_network(rule, strict=False): return True
-            else:
-                if ip == rule: return True
-        except Exception:
-            continue
-    return False
+def prune_bot_state() -> None:
+    now, mono = time.time(), time.monotonic()
+    for ip in [ip for ip, meta in BOT_IP_FLAGS.items() if meta["expires_at"] <= now]:
+        del BOT_IP_FLAGS[ip]
+    for ip in [ip for ip, e in BOT_ACCESS_RECENT.items() if not e or mono - e[-1][0] > SCAN_WINDOW]:
+        del BOT_ACCESS_RECENT[ip]
+
 
 # ===== 접속 허용 시간대 =====
-def _parse_days(spec: str) -> set:
-    spec = (spec or "all").lower().strip()
-    mapd = {"mon":0,"tue":1,"wed":2,"thu":3,"fri":4,"sat":5,"sun":6}
-    if spec == "all": return set(range(7))
-    if spec == "mon-fri": return set(range(5))
-    if spec == "sat-sun": return {5,6}
-    days=set()
-    for part in spec.split(","):
-        p=part.strip()[:3]
-        if p in mapd: days.add(mapd[p])
-    return days or set(range(7))
+DAY_INDEX = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 
-def _time_in_ranges(rules, now=None) -> bool:
-    if not rules: return True
-    if now is None: now = datetime.datetime.now()
-    wd = now.weekday()
-    cur = now.hour*60 + now.minute
-    for sch in rules:
-        days = _parse_days(sch.get("days","all"))
-        st = sch.get("start","00:00"); en = sch.get("end","23:59")
-        try:
-            sh,sm = [int(x) for x in st.split(":")]
-            eh,em = [int(x) for x in en.split(":")]
-        except Exception:
+
+@functools.lru_cache(maxsize=256)
+def parse_days(spec: str) -> Optional[frozenset]:
+    """'all', 'mon-fri', 'fri-mon', 'mon,wed,sat-sun' 형식을 요일 집합으로 바꾼다. 잘못된 값이면 None."""
+    spec = (spec or "all").strip().lower()
+    if spec == "all":
+        return frozenset(range(7))
+    days: Set[int] = set()
+    for part in spec.split(","):
+        ends = [DAY_INDEX.get(p.strip()) for p in part.split("-")]
+        if None in ends or len(ends) > 2:
+            return None
+        first, last = ends[0], ends[-1]
+        days.update((first + i) % 7 for i in range((last - first) % 7 + 1))
+    return frozenset(days)
+
+
+def parse_hm(text: str) -> Optional[int]:
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", (text or "").strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    return hour * 60 + minute if hour < 24 and minute < 60 else None
+
+
+def time_in_ranges(rules: List[Dict[str, Any]], now: Optional[datetime.datetime] = None) -> bool:
+    if not rules:
+        return True
+    now = now or datetime.datetime.now()
+    weekday, cur = now.weekday(), now.hour * 60 + now.minute
+    for rule in rules:
+        days = parse_days(str(rule.get("days") or "all"))
+        if days is None:
+            days = frozenset(range(7))  # 이전 버전이 저장한 잘못된 요일 값은 예전처럼 매일로 본다
+        start, end = parse_hm(rule.get("start", "00:00")), parse_hm(rule.get("end", "23:59"))
+        if start is None or end is None:
             continue
-        smin = sh*60+sm; emin = eh*60+em
-        if wd in days:
-            if smin <= emin:
-                if smin <= cur <= emin: return True
-            else:
-                if cur >= smin or cur <= emin: return True
+        if start <= end:
+            if weekday in days and start <= cur <= end:
+                return True
+        elif (weekday in days and cur >= start) or ((weekday - 1) % 7 in days and cur <= end):
+            return True  # 자정을 넘기는 구간의 새벽 부분은 전날 규칙에 속한다
     return False
 
-def access_allowed_for(sub: Optional[str]) -> bool:
-    rules = []
-    if sub:
-        rules = (STATE.get("per_tunnel_schedules") or {}).get(sub, [])
-    if not rules:
-        rules = STATE.get("access_schedules", [])
-    return _time_in_ranges(rules)
 
-# ===== 토큰 메타 =====
-def touch_token_meta(token: str, ip: str):
-    if not token: return
-    meta = STATE.setdefault("token_meta", {})
-    meta[token] = {
-        "last_ip": ip,
-        "last_at": datetime.datetime.now().replace(microsecond=0).isoformat()
-    }
-    save_state(STATE)
+def normalize_schedules(body: Any) -> Tuple[List[Dict[str, str]], List[str]]:
+    items = body if isinstance(body, list) else (body or {}).get("items") or (body or {}).get("schedules") or []
+    good, bad = [], []
+    for item in items:
+        days = str((item or {}).get("days") or "all").strip().lower()
+        start = str(item.get("start") or "00:00").strip()
+        end = str(item.get("end") or "23:59").strip()
+        if parse_days(days) is None or parse_hm(start) is None or parse_hm(end) is None:
+            bad.append(f"{days} {start}~{end}")
+        else:
+            good.append({"days": days, "start": start, "end": end})
+    return good, bad
 
-def validate_registration_configs(configs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
-    valid = []
-    issues: List[Dict[str, str]] = []
-    seen = set()
-    for cfg in configs or []:
-        name = str(cfg.get("name") or "").strip()
-        if not name:
-            issues.append({"name": "", "issue": "missing_name"})
-            continue
-        if not name.isidentifier():
-            issues.append({"name": name, "issue": "invalid_name"})
-            continue
-        if name in seen:
-            issues.append({"name": name, "issue": "duplicate_name"})
-            continue
-        seen.add(name)
-        valid.append(cfg)
-    return valid, issues
 
-def registration_issue_message(issue: str) -> str:
-    labels = {
-        "missing_name": "이름이 비어 있습니다.",
-        "invalid_name": "이름은 영문/숫자/밑줄만 사용할 수 있고 숫자로 시작할 수 없습니다.",
-        "duplicate_name": "같은 이름이 중복되어 있습니다.",
-    }
-    return labels.get(issue, issue or "알 수 없는 오류")
+def access_allowed(sub: str) -> bool:
+    return time_in_ranges(STATE["per_tunnel_schedules"].get(sub) or STATE["access_schedules"])
 
-def registration_failure_message(reason: str, details: Optional[Dict[str, Any]]=None) -> str:
-    messages = {
-        "bad_subdomain": "서브도메인은 영문과 숫자만 사용할 수 있습니다.",
-        "invalid_mapping_config": "클라이언트 등록 포트 이름 설정이 올바르지 않습니다.",
-        "time_forbidden": "현재 시간대 정책상 이 클라이언트는 등록이 허용되지 않습니다.",
-        "quota_exceeded": "설정된 대역폭 제한을 초과해 등록이 차단되었습니다.",
-        "unauthorized": "등록 토큰이 허용 목록과 일치하지 않습니다.",
-        "token_revoked": "이미 무효화된 토큰이라 등록할 수 없습니다.",
-    }
-    if reason == "invalid_mapping_config":
-        tcp_count = len((details or {}).get("tcp") or [])
-        udp_count = len((details or {}).get("udp") or [])
-        parts = []
-        if tcp_count:
-            parts.append(f"TCP {tcp_count}건")
-        if udp_count:
-            parts.append(f"UDP {udp_count}건")
-        if parts:
-            return f"클라이언트 등록 포트 이름 설정이 올바르지 않습니다. ({', '.join(parts)})"
-    return messages.get(reason, f"클라이언트 등록이 거부되었습니다. ({reason})")
 
-def record_registration_alert(
-    peer_ip: str,
-    token: str,
-    subdomain: Optional[str],
-    reason: str,
-    details: Optional[Dict[str, Any]]=None,
-) -> Optional[Dict[str, Any]]:
-    now = time.time()
-    signature = json.dumps({
-        "peer_ip": peer_ip or "",
-        "token": token or "",
-        "subdomain": (subdomain or "").strip(),
-        "reason": reason,
-        "details": details or {},
-    }, ensure_ascii=False, sort_keys=True)
-    if now - REGISTRATION_ALERT_THROTTLE.get(signature, 0.0) < REGISTRATION_ALERT_DEDUPE_SECONDS:
-        return None
-    REGISTRATION_ALERT_THROTTLE[signature] = now
-    stale_keys = [key for key, ts in REGISTRATION_ALERT_THROTTLE.items() if now - ts > REGISTRATION_ALERT_DEDUPE_SECONDS * 4]
-    for key in stale_keys:
-        REGISTRATION_ALERT_THROTTLE.pop(key, None)
+def within_limit(sub: str) -> bool:
+    limits = STATE["per_tunnel_limits"].get(sub)
+    if not limits:
+        return True
+    used = current_usage(sub)
+    return not any(int(limits.get(p) or 0) and used[p] >= int(limits[p]) for p in used)
 
-    entry = {
-        "id": uuid.uuid4().hex,
-        "at": datetime.datetime.now().replace(microsecond=0).isoformat(),
-        "peer_ip": peer_ip or "",
-        "token": token or "",
-        "subdomain": (subdomain or "").strip(),
-        "reason": reason,
-        "message": registration_failure_message(reason, details),
-        "details": details or {},
-    }
-    alerts = STATE.setdefault("registration_alerts", [])
-    alerts.append(entry)
-    if len(alerts) > REGISTRATION_ALERT_LIMIT:
-        del alerts[:-REGISTRATION_ALERT_LIMIT]
-    save_state(STATE)
-    ring_log(f"REGISTER FAIL sub={entry['subdomain'] or '-'} peer={peer_ip or '-'} reason={reason}")
-    broadcast({"kind":"registration_alert","alert":entry})
-    return entry
 
-# ===== 대역폭 제한 =====
-def _current_usage_of(sub: str):
-    day, week, month = _date_keys()
-    d = USAGE.get(sub, {})
-    daily = (d.get("daily", {}).get(day) or {"tx":0,"rx":0})
-    weekly= (d.get("weekly",{}).get(week) or {"tx":0,"rx":0})
-    monthly=(d.get("monthly",{}).get(month) or {"tx":0,"rx":0})
-    return {"daily": daily["tx"]+daily["rx"], "weekly": weekly["tx"]+weekly["rx"], "monthly": monthly["tx"]+monthly["rx"]}
+# ===== 스트림 =====
+class StreamClosed(Exception):
+    pass
 
-def allowed_by_limit(sub: str) -> bool:
-    limits = (STATE.get("per_tunnel_limits") or {}).get(sub, {})
-    if not limits: return True
-    cur = _current_usage_of(sub)
-    for k in ("daily","weekly","monthly"):
-        lim = max(0, int(limits.get(k, 0) or 0))
-        if lim and cur.get(k,0) >= lim:
-            return False
-    return True
 
-def verify_auth(auth_token: str) -> Tuple[bool, str]:
-    revoked = set(STATE.get("revoked_tokens", []) or [])
-    if auth_token and auth_token in revoked:
-        return False, "token_revoked"
-    if ALLOWED_TOKENS:
-        if auth_token in ALLOWED_TOKENS:
-            return True, "ok"
-        return False, "unauthorized"
-    return True, "ok"
+class ConnectionLost(StreamClosed):
+    """응답을 받기 전에 클라이언트 연결이 끊겼다."""
 
-def broadcast(event: dict):
-    dead = []
-    payload = json.dumps(event)
-    for ws in ADMIN_WSS:
+
+EOF, CLOSE = object(), object()
+
+
+class Inbox:
+    """상대가 보낸 데이터를 소비 속도에 맞춰 넘겨주는 버퍼."""
+
+    def __init__(self, limit: int):
+        self.items: Deque[Any] = deque()
+        self.size = 0
+        self.limit = limit
+        self._ready = asyncio.Event()
+        self._room = asyncio.Event()
+
+    def put(self, item: Any) -> None:
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            self.size += len(item)
+            if self.size > self.limit:
+                raise StreamClosed("receive window exceeded")
+        self.items.append(item)
+        self._ready.set()
+
+    async def get(self) -> Any:
+        while not self.items:
+            self._ready.clear()
+            await self._ready.wait()
+        item = self.items.popleft()
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            self.size -= len(item)
+            self._room.set()
+        return item
+
+    def finish(self) -> None:
+        self.items.append(EOF)
+        self._ready.set()
+
+class RawFeed:
+    """업그레이드된 HTTP 연결의 원시 바이트. aiohttp가 파서 대신 이 객체에 데이터를 넘긴다."""
+
+    HIGH = 256 * 1024
+
+    def __init__(self, protocol: Any):
+        self.protocol, self.paused, self.ended = protocol, False, False
+        self.buffer = bytearray()
+        self._ready = asyncio.Event()
+
+    def feed_data(self, data: bytes) -> Tuple[bool, bytes]:
+        self.buffer += data
+        self._ready.set()
+        if len(self.buffer) > self.HIGH and not self.paused:
+            self.paused = True
+            self.protocol.pause_reading()
+        return False, b""
+
+    def feed_eof(self, *_: Any) -> None:
+        self.ended = True
+        self._ready.set()
+
+    set_exception = feed_eof
+
+    async def read(self, limit: int) -> bytes:
+        while not self.buffer:
+            if self.ended:
+                return b""
+            self._ready.clear()
+            await self._ready.wait()
+        chunk = bytes(self.buffer[:limit])
+        del self.buffer[:limit]
+        if self.paused and len(self.buffer) < self.HIGH // 2:
+            self.paused = False
+            self.protocol.resume_reading()
+        return chunk
+
+
+class SendWindow:
+    """상대가 허용한 만큼만 보내게 한다. 느린 연결 하나가 터널 전체를 막지 않는다."""
+
+    def __init__(self, size: int):
+        self.available = size
+        self._event = asyncio.Event()
+
+    def credit(self, amount: int) -> None:
+        self.available += amount
+        self._event.set()
+
+    async def wait(self) -> int:
+        while self.available <= 0:
+            self._event.clear()
+            await self._event.wait()
+        return min(CHUNK, self.available)
+
+
+class Mapping:
+    """공개 포트 하나와 연결할 서비스."""
+
+    __slots__ = ("key", "name", "port", "target", "server", "transport", "flows", "allowed")
+
+    def __init__(self, key: str, name: str, port: int, target: str):
+        self.key, self.name, self.port, self.target = key, name, port, target
+        self.server: Optional[asyncio.AbstractServer] = None
+        self.transport: Optional[asyncio.DatagramTransport] = None
+        self.flows: Dict[Any, "UdpFlow"] = {}
+        self.allowed: Any = None  # 비공개 경로: 아직 접속 권한이 있는지 확인하는 함수
+
+    def close(self) -> None:
+        if self.server:
+            self.server.close()
+        if self.transport:
+            self.transport.close()
+
+
+class UdpFlow:
+    __slots__ = ("id", "link", "mapping", "addr", "ip", "last", "rec")
+
+    def __init__(self, link: "Link", mapping: Mapping, addr: Any, ip: str, rec: Dict[str, Any], now: float):
+        self.id = uuid.uuid4().bytes
+        self.link = link
+        self.mapping, self.addr, self.ip, self.rec, self.last = mapping, addr, ip, rec, now
+
+
+class HttpExchange:
+    def __init__(self, link: "Link"):
+        self.id = uuid.uuid4().bytes
+        self.link = link
+        self.head: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.inbox = Inbox(RECV_WINDOW + CHUNK)
+        self.window = SendWindow(link.peer_window)
+        self.upload_at = 0.0
+
+    def fail(self, reason: str, lost: bool = False) -> None:
+        if not self.head.done():
+            self.head.set_exception(ConnectionLost(reason) if lost else StreamClosed(reason))
+            self.head.exception()  # 기다리는 쪽이 이미 떠났어도 경고가 남지 않게 한다
+        self.inbox.items.append(CLOSE)
+        self.inbox._ready.set()
+
+
+class TcpStream:
+    """외부 TCP 연결 하나."""
+
+    def __init__(self, tunnel: "Tunnel", link: "Link", mapping: Mapping, reader, writer, ip: str):
+        self.id = uuid.uuid4().bytes
+        self.tunnel, self.link, self.mapping, self.ip = tunnel, link, mapping, ip
+        self.reader, self.writer = reader, writer
+        self.inbox = Inbox(RECV_WINDOW + CHUNK)
+        self.window = SendWindow(link.peer_window)
+        self.rec = start_session(tunnel.sub, ip, "tcp", mapping.name, mapping.port)
+        self.last = time.monotonic()
+        self.peer_closed = False
+        self.eof_done = False
+        self.task: Optional[asyncio.Task] = None
+
+    async def run(self) -> None:
+        tunnel, link, sid = self.tunnel, self.link, str(uuid.UUID(bytes=self.id))
+        self.task = asyncio.current_task()
+        tunnel.streams[self.id] = self
+        link.load += 1
+        tunnel.ip_inc(self.ip)
+        record_ip_seen(tunnel.sub, self.ip)
+        ring_log(f"TCP OPEN {tunnel.label}/{self.mapping.name} from {self.ip}")
+        tunnel.event("tcp", ip=self.ip, name=self.mapping.name, port=self.mapping.port, link=link)
+        jobs: Set[asyncio.Task] = set()
         try:
-            asyncio.create_task(ws.send_str(payload))
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        with contextlib.suppress(ValueError):
-            ADMIN_WSS.remove(ws)
+            await link.send_json({"type": "tcp_open", "name": self.mapping.name, "stream_id": sid,
+                                  "target": self.mapping.target})
+            jobs = {asyncio.create_task(self._to_client()), asyncio.create_task(self._to_visitor())}
+            pending = set(jobs)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, timeout=HALF_CLOSE_IDLE if len(pending) == 1 else None,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if any(t.exception() for t in done):
+                    break
+                if not done and time.monotonic() - self.last > HALF_CLOSE_IDLE:
+                    break
+        except (asyncio.CancelledError, ConnectionError, StreamClosed, RuntimeError):
+            pass
+        finally:
+            for job in jobs:
+                job.cancel()
+            tunnel.streams.pop(self.id, None)
+            link.load -= 1
+            tunnel.ip_dec(self.ip)
+            end_session(self.rec)
+            with contextlib.suppress(Exception):
+                self.writer.close()
+            if not self.peer_closed:
+                link.post_json({"type": "tcp_close", "stream_id": sid, "who": "server"})
+
+    async def _to_client(self) -> None:
+        tunnel, link = self.tunnel, self.link
+        while True:
+            chunk = await self.reader.read(await self.window.wait())
+            self.last = time.monotonic()
+            if not chunk:
+                await link.send_frame(F_TCP_EOF, self.id)
+                return
+            if not tunnel.policy_ok():
+                raise StreamClosed("policy")
+            tunnel.count(rx=len(chunk))
+            self.window.available -= len(chunk)
+            await link.send_frame(F_TCP_DATA, self.id, chunk)
+
+    async def _to_visitor(self) -> None:
+        link, credit = self.link, 0
+        while True:
+            item = await self.inbox.get()
+            if item is CLOSE:
+                await self.writer.drain()
+                raise StreamClosed("closed by client")
+            if item is EOF:
+                self.eof_done = True
+                if self.writer.can_write_eof():
+                    self.writer.write_eof()
+                return
+            self.writer.write(item)
+            await self.writer.drain()
+            self.last = time.monotonic()
+            credit += len(item)
+            if credit >= RECV_WINDOW // 4:
+                await link.send_frame(F_WINDOW, self.id, credit.to_bytes(4, "big"))
+                credit = 0
+
+    def close_from_client(self) -> None:
+        self.peer_closed = True
+        if self.eof_done:  # 받을 데이터가 더 없으므로 바로 끝낸다
+            if self.task:
+                self.task.cancel()
+        else:
+            self.inbox.put(CLOSE)
+
+    def abort(self) -> None:
+        with contextlib.suppress(Exception):
+            self.writer.transport.abort()
+        if self.task:
+            self.task.cancel()
 
 
-def token_meta_items() -> List[Dict[str, Any]]:
-    items = []
-    meta = STATE.get("token_meta", {})
-    keys = sorted(set(ALLOWED_TOKENS) | set(meta.keys()))
-    for tk in keys:
-        m = meta.get(tk, {})
-        items.append({"token": tk, "last_ip": m.get("last_ip"), "last_at": m.get("last_at")})
-    return items
+class Pacer:
+    """작은 메시지가 큰 전송 뒤에서 기다리지 않게 하는 송신 순서 조절.
+
+    큰 데이터는 연결마다 한 덩어리씩만 내보내고 커널이 다 가져간 뒤 다음 것을 보낸다. 그사이 작은 메시지는 바로 나간다.
+    느린 회선에서는 덩어리를 줄여 기다리는 시간을 짧게 한다.
+    """
+    SMALL = 4096
+
+    def __init__(self, ws: Any):
+        self.ws, self.lock, self.size = ws, asyncio.Lock(), CHUNK
+        self.transport = getattr(getattr(ws, "_writer", None), "transport", None)
+        sock = ws.get_extra_info("socket")
+        if sock is not None and hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            with contextlib.suppress(OSError):  # 아직 보내지 못한 데이터가 커널에 많이 쌓이지 않게 한다
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 2 * CHUNK)
+        # TLS면 그 아래 소켓 쪽 버퍼도 함께 줄인다. 한도를 0으로 하면 TLS 계층이 빈 버퍼에서도 멈춘다
+        self.inner = getattr(getattr(self.transport, "_ssl_protocol", None), "_transport", None)
+        for transport in (self.transport, self.inner):
+            if transport is not None:
+                transport.set_write_buffer_limits(high=1, low=0)
+
+    async def send(self, head: bytes, payload: bytes) -> None:
+        if len(payload) <= self.SMALL or self.transport is None:
+            await self.ws.send_bytes(head + payload)
+            return
+        view, at, clock = memoryview(payload), 0, asyncio.get_running_loop().time
+        while at < len(view):
+            async with self.lock:
+                started, part = clock(), view[at:at + self.size]
+                await self.ws.send_bytes(b"".join((head, part)))
+                while self.pending() and not self.transport.is_closing():
+                    await self.drained()
+                took = clock() - started
+            at += len(part)
+            if took > 0.02:
+                self.size = max(self.SMALL, self.size // 2)
+            elif took < 0.005:
+                self.size = min(CHUNK, self.size * 2)
+
+    async def drained(self) -> None:
+        helper = getattr(self.transport.get_protocol(), "_drain_helper", None)
+        if helper is not None:
+            await helper()
+        if self.pending():
+            await asyncio.sleep(0.001)
+
+    def pending(self) -> int:
+        size = self.transport.get_write_buffer_size()
+        if self.inner is not None and self.size < CHUNK:  # 빠른 회선에서는 기다리지 않아야 속도가 나온다
+            size += self.inner.get_write_buffer_size()
+        return size
 
 
-def dashboard_snapshot_payload() -> Dict[str, Any]:
-    return {
-        "ok": True,
-        "range": f"TCP {TCP_START}-{TCP_END} / UDP {UDP_START}-{UDP_END}",
-        "admin_ip_allow": STATE.get("admin_ip_allow", []),
-        "access_schedules": STATE.get("access_schedules", []),
-        "bot_blocking": normalized_bot_blocking(STATE.get("bot_blocking")),
-        "tokens": sorted(ALLOWED_TOKENS),
-        "token_meta": token_meta_items(),
-        "registration_alerts": list(STATE.get("registration_alerts", [])[-REGISTRATION_ALERT_LIMIT:]),
-        "tunnel_ip_deny": sorted(STATE.get("tunnel_ip_deny", [])),
-        "server_time": datetime.datetime.now().replace(microsecond=0).isoformat(),
-        "tunnels": {
-            k: {
-                "tcp": {n: v["port"] for n, v in TUNNELS[k].get("tcp", {}).items()},
-                "udp": {n: v["port"] for n, v in TUNNELS[k].get("udp", {}).items()},
-                "tcp_items": sorted([
-                    {"name": n, "remote_port": v["port"], "managed": bool(v.get("managed"))}
-                    for n, v in TUNNELS[k].get("tcp", {}).items()
-                ], key=lambda item: item["name"]),
-                "udp_items": sorted([
-                    {"name": n, "remote_port": v["port"], "managed": bool(v.get("managed"))}
-                    for n, v in TUNNELS[k].get("udp", {}).items()
-                ], key=lambda item: item["name"]),
-                "tcp_streams": sum(len(v["streams"]) for v in TUNNELS[k].get("tcp", {}).values()),
-                "udp_flows": sum(len(v["flows"]) for v in TUNNELS[k].get("udp", {}).values()),
-                "current_ips": _current_ips_for(k),
-                "blocked_ips": sorted(((STATE.get("per_tunnel_ip_deny") or {}).get(k, []) or [])),
-                "connected_at": TUNNELS[k].get("connected_at"),
-                "peer_ip": TUNNELS[k].get("peer_ip"),
-                "managed_tcp": sorted([n for n, v in TUNNELS[k].get("tcp", {}).items() if v.get("managed")]),
-                "managed_udp": sorted([n for n, v in TUNNELS[k].get("udp", {}).items() if v.get("managed")]),
-                "suppressed_tcp": suppressed_mapping_bucket(k).get("tcp", []),
-                "suppressed_udp": suppressed_mapping_bucket(k).get("udp", []),
-            }
-            for k in TUNNELS.keys()
-        }
-    }
+class Link:
+    """클라이언트와 맺은 연결 하나. 터널은 여러 연결을 동시에 쓸 수 있다."""
+
+    def __init__(self, ws: Any, peer: str, window: int, info: Dict[str, Any]):
+        self.ws, self.peer = ws, peer
+        self.peer_window = max(CHUNK, min(64 * 1024 * 1024, window))
+        self.connected_at = now_iso()
+        self.info = info  # connector, index, hostname, private_ip, version, arch, transport
+        self.tunnel: Optional["Tunnel"] = None
+        self.load = 0
+        self.draining = False
+        # UDP는 콜백에서 바로 보낼 수 없으므로 순서를 지키는 송신 큐를 둔다. 밀리면 버린다.
+        self.pacer = Pacer(ws)
+        self._outbox: asyncio.Queue = asyncio.Queue(maxsize=4096)
+        self._sender = spawn(self._send_loop())
+
+    async def send_json(self, data: Dict[str, Any]) -> None:
+        await self.ws.send_str(json.dumps(data, separators=(",", ":")))
+
+    async def send_frame(self, kind: int, sid: bytes, payload: bytes = b"") -> None:
+        await self.pacer.send(bytes((kind,)) + sid, payload)
+
+    def post(self, item: Any) -> None:
+        with contextlib.suppress(asyncio.QueueFull):
+            self._outbox.put_nowait(item)
+
+    def post_json(self, data: Dict[str, Any]) -> None:
+        self.post(json.dumps(data, separators=(",", ":")))
+
+    async def _send_loop(self) -> None:
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            while True:
+                item = await self._outbox.get()
+                await (self.ws.send_bytes(item) if isinstance(item, bytes) else self.ws.send_str(item))
+
+    def stop(self) -> None:
+        self._sender.cancel()
 
 
-async def send_dashboard_snapshot(ws: web.WebSocketResponse):
-    await ws.send_json({"kind": "dashboard_snapshot", "snapshot": dashboard_snapshot_payload()})
+class Tunnel:
+    """대시보드에서 만든 터널. 클라이언트가 끊겨도 포트를 유지하고 여러 연결을 함께 쓴다."""
 
-def parse_bearer_token(request: web.Request) -> str:
-    auth = (request.headers.get("Authorization", "") or "").strip()
-    if not auth or not auth.lower().startswith("bearer "):
-        return ""
-    return auth.split(" ", 1)[1].strip()
+    def __init__(self, sub: str, record: Dict[str, Any]):
+        self.sub, self.record = sub, record
+        self.links: List[Link] = []
+        self.tcp: Dict[str, Mapping] = {}
+        self.udp: Dict[str, Mapping] = {}
+        self.streams: Dict[bytes, TcpStream] = {}
+        self.flows: Dict[bytes, UdpFlow] = {}
+        self.http: Dict[bytes, HttpExchange] = {}
+        self.ips: Dict[str, int] = {}
+        self.requests: Dict[int, int] = {}  # 상태 코드 백의 자리 -> 응답 수
+        self.total_tx = self.total_rx = self.total_connections = 0
+        self.arrived = asyncio.Event()
+        self.lost_at, self.waiting = float("-inf"), 0
+        self.port_errors: Dict[str, str] = {}
+        self.route_errors: Dict[str, Dict[str, str]] = {}
+        self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
+        self.tx = self.rx = 0
+        self.closed = False
+        self._policy = True
+        self._policy_at = 0.0
 
-def parse_basic_auth(request: web.Request) -> bool:
-    if not ADMIN_USER or not ADMIN_PASS: return False
-    auth = request.headers.get("Authorization","")
-    if not auth.startswith("Basic "): return False
-    try:
-        raw = base64.b64decode(auth.split(" ",1)[1].encode("ascii")).decode("utf-8")
-        user, pw = raw.split(":",1)
-    except Exception:
-        return False
-    return (user == ADMIN_USER and pw == ADMIN_PASS)
+    @property
+    def label(self) -> str:
+        return self.record["name"]
 
-def _prune_admin_sessions():
-    now = time.time()
-    expired = [token for token, expires_at in ADMIN_SESSIONS.items() if expires_at <= now]
-    for token in expired:
-        ADMIN_SESSIONS.pop(token, None)
+    # --- 연결 ---
+    def add_link(self, link: Link) -> None:
+        link.tunnel = self
+        self.links.append(link)
+        self.arrived.set()
 
-def create_admin_session() -> str:
-    _prune_admin_sessions()
-    token = uuid.uuid4().hex
-    ADMIN_SESSIONS[token] = time.time() + ADMIN_SESSION_TTL
-    return token
-
-def admin_session_valid(request: web.Request) -> bool:
-    _prune_admin_sessions()
-    token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
-    if not token:
-        return False
-    expires_at = ADMIN_SESSIONS.get(token)
-    if not expires_at:
-        return False
-    if expires_at <= time.time():
-        ADMIN_SESSIONS.pop(token, None)
-        return False
-    ADMIN_SESSIONS[token] = time.time() + ADMIN_SESSION_TTL
-    return True
-
-def admin_authenticated(request: web.Request) -> bool:
-    return admin_session_valid(request) or parse_basic_auth(request)
-
-def require_admin(handler):
-    async def wrapper(request: web.Request):
-        ip = client_ip(request)
-        if not ip_allowed(ip):
-            return web.Response(status=403, text="Forbidden by IP allowlist")
-        if admin_authenticated(request):
-            resp = await handler(request)
-            return resp
-        if request.path.startswith("/api/") or request.path == "/admin_ws":
-            return web.json_response({"ok":False, "reason":"unauthorized"}, status=401)
-        raise web.HTTPFound("/login")
-    return wrapper
-
-# ===== 포트 할당 =====
-async def alloc_port(start: int, end: int, inuse: set, type_=socket.SOCK_STREAM) -> Optional[int]:
-    for p in range(start, end+1):
-        if p in inuse: continue
-        with closing(socket.socket(socket.AF_INET, type_)) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try: s.bind(("0.0.0.0", p))
-            except OSError: continue
-        return p
-    return None
-
-async def choose_port(requested: int, start: int, end: int, inuse: set, type_: int) -> Optional[int]:
-    req = max(0, int(requested or 0))
-    if req:
-        if req in inuse:
-            return None
-        with closing(socket.socket(socket.AF_INET, type_)) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    async def ready_link(self, avoid: Optional[Link] = None) -> Optional[Link]:
+        """쓸 수 있는 연결. 클라이언트가 막 재시작하는 중이면 방문자에게 오류를 보이지 않고 잠깐 기다린다."""
+        link = self.pick(avoid)
+        deadline = self.lost_at + RESTART_GRACE
+        while link is None and time.monotonic() < deadline and self.waiting < 1000:
+            self.arrived.clear()
+            self.waiting += 1
             try:
-                s.bind(("0.0.0.0", req))
-            except OSError:
-                return None
-        return req
-    return await alloc_port(start, end, inuse, type_)
+                await asyncio.wait_for(self.arrived.wait(), deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                break
+            finally:
+                self.waiting -= 1
+            link = self.pick(avoid)
+        return link
 
-def managed_mapping_bucket(sub: str) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    store = STATE.setdefault("managed_mappings", {})
-    bucket = store.setdefault(sub, {})
-    bucket.setdefault("tcp", {})
-    bucket.setdefault("udp", {})
-    return bucket
+    def drop_link(self, link: Link) -> None:
+        """이 연결을 쓰던 스트림만 정리한다. 다른 연결의 통신은 계속된다."""
+        if link not in self.links:
+            return
+        self.links.remove(link)
+        self.lost_at = time.monotonic()
+        for stream in [s for s in self.streams.values() if s.link is link]:
+            stream.abort()
+        for flow in [f for f in self.flows.values() if f.link is link]:
+            self.close_flow(flow, notify=False)
+        for exchange in [e for e in self.http.values() if e.link is link]:
+            exchange.fail("connection lost", lost=True)
+        link.stop()
 
-def suppressed_mapping_bucket(sub: str) -> Dict[str, List[str]]:
-    store = STATE.setdefault("suppressed_client_mappings", {})
-    bucket = store.setdefault(sub, {})
-    bucket.setdefault("tcp", [])
-    bucket.setdefault("udp", [])
-    return bucket
+    def pick(self, avoid: Optional[Link] = None) -> Optional[Link]:
+        """가장 한가한 연결을 고른다. 종료 중인 연결에는 새 통신을 맡기지 않는다."""
+        ready = [k for k in self.links if not k.draining and k is not avoid]
+        return min(ready, key=lambda k: k.load) if ready else None
 
-def mapping_suppressed(sub: str, proto: str, name: str) -> bool:
-    return name in (suppressed_mapping_bucket(sub).get(proto, []) or [])
+    def event(self, kind: str, link: Optional[Link] = None, **data: Any) -> None:
+        """실시간 로그. 접속·요청 기록은 화면을 보고 있을 때만 만든다."""
+        if kind in ("tcp", "udp", "http") and self.sub not in WATCHED:
+            return
+        entry = {"at": now_iso(), "kind": kind, **data}
+        if link:
+            entry["replica"] = link.info.get("hostname") or link.peer
+        if kind not in ("tcp", "udp", "http"):
+            self.events.append(entry)
+        for feed in ADMIN_FEEDS:
+            if feed.watch == self.sub:
+                feed.put(json.dumps({"kind": "event", "tunnel": self.sub, "event": entry},
+                                    ensure_ascii=False, separators=(",", ":")))
 
-def suppress_mapping(sub: str, proto: str, name: str):
-    bucket = suppressed_mapping_bucket(sub)
-    names = [item for item in bucket.get(proto, []) if item != name]
-    names.append(name)
-    bucket[proto] = sorted(dict.fromkeys(names))
+    # --- 집계와 정책 ---
+    def count(self, tx: int = 0, rx: int = 0) -> None:
+        self.tx += tx
+        self.rx += rx
+        self.total_tx += tx
+        self.total_rx += rx
 
-def unsuppress_mapping(sub: str, proto: str, name: str):
-    bucket = suppressed_mapping_bucket(sub)
-    bucket[proto] = [item for item in (bucket.get(proto, []) or []) if item != name]
+    def ip_inc(self, ip: str) -> None:
+        self.ips[ip] = self.ips.get(ip, 0) + 1
 
-def iter_managed_configs(sub: str, proto: str) -> List[Dict[str, Any]]:
-    bucket = managed_mapping_bucket(sub).get(proto, {})
-    items: List[Dict[str, Any]] = []
-    for name, cfg in bucket.items():
-        host = (cfg or {}).get("host")
-        port = int((cfg or {}).get("port") or 0)
-        if not name or not host or port <= 0:
-            continue
-        items.append({
-            "name": name,
-            "host": host,
-            "port": port,
-            "remote_port": int((cfg or {}).get("remote_port") or 0),
-        })
-    items.sort(key=lambda item: item["name"])
-    return items
+    def ip_dec(self, ip: str) -> None:
+        left = self.ips.get(ip, 0) - 1
+        if left > 0:
+            self.ips[ip] = left
+        else:
+            self.ips.pop(ip, None)
 
-async def close_tcp_stream(sub: str, sid: str, stream: Dict[str, Any], ws: Optional[web.WebSocketResponse]=None, notify_client: bool=False):
-    rip = stream.get("rip", "")
-    if rip:
-        _ip_dec(sub, rip)
-    sess_key = stream.get("sess_key")
-    if sess_key:
-        _end_session(sess_key)
-    writer: Optional[asyncio.StreamWriter] = stream.get("writer")
-    if writer:
-        with contextlib.suppress(Exception):
-            writer.close()
-        with contextlib.suppress(Exception):
-            await writer.wait_closed()
-    if notify_client and ws and not ws.closed:
-        with contextlib.suppress(Exception):
-            await ws.send_json({"type":"tcp_close","stream_id":sid,"who":"server"})
+    def policy_ok(self, fresh: bool = False) -> bool:
+        now = time.monotonic()
+        if fresh or now - self._policy_at >= 1.0:
+            self._policy = access_allowed(self.sub) and within_limit(self.sub)
+            self._policy_at = now
+        return self._policy
 
-async def close_udp_flow(sub: str, flow_meta: Dict[str, Any], ws: Optional[web.WebSocketResponse]=None, notify_client: bool=False):
-    rip = flow_meta.get("rip", "")
-    if rip:
-        _ip_dec(sub, rip)
-    sess_key = flow_meta.get("sess_key")
-    if sess_key:
-        _end_session(sess_key)
-    if notify_client and ws and not ws.closed:
-        with contextlib.suppress(Exception):
-            await ws.send_json({"type":"udp_close","flow_id":flow_meta.get("flow_id"),"who":"server"})
+    def visitor_ok(self, ip: str, mapping: Mapping, proto: str) -> bool:
+        if bot_ip_blocked(ip) or tunnel_ip_blocked(ip, self.sub) or not self.policy_ok():
+            return False
+        if STATE["bot_blocking"]["enabled"]:
+            note_suspicious(ip, f"{proto}:{mapping.port}", PORT_SCAN_THRESHOLD)
+            return not bot_ip_blocked(ip)
+        return True
 
-async def disconnect_ip(sub: str, ip: str) -> int:
-    info = TUNNELS.get(sub)
-    if not info:
-        return 0
-    ws = info.get("ws")
-    closed = 0
-    for tcp in info.get("tcp", {}).values():
-        for sid, stream in list(tcp.get("streams", {}).items()):
-            if stream.get("rip") != ip:
+    # --- 포트 ---
+    async def open_port(self, proto: str, mapping: Mapping) -> str:
+        """포트를 연다. 실패하면 사유를 돌려준다."""
+        inuse, port = INUSE[proto], mapping.port
+        if port in inuse:
+            return "port_unavailable"
+        inuse.add(port)
+        try:
+            if proto == "tcp":
+                async def accept(reader, writer):
+                    await self._accept(mapping, reader, writer)
+                mapping.server = await asyncio.start_server(
+                    accept, "0.0.0.0", port, limit=256 * 1024, backlog=512)
+            else:
+                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: UdpListener(self, mapping), local_addr=("0.0.0.0", port))
+                mapping.transport = transport
+        except OSError:
+            inuse.discard(port)
+            return "port_unavailable"
+        if self.closed:
+            mapping.close()
+            inuse.discard(port)
+            return "tunnel_offline"
+        (self.tcp if proto == "tcp" else self.udp)[mapping.key] = mapping
+        return ""
+
+    async def apply_routes(self) -> None:
+        """대시보드에 등록된 포트 경로와 실제로 열린 포트를 맞춘다."""
+        wanted = {(r["type"], r["id"]): r for r in self.record["routes"] if r["type"] in ("tcp", "udp")}
+        for proto, table in (("tcp", self.tcp), ("udp", self.udp)):
+            for key, mapping in list(table.items()):
+                route = wanted.get((proto, key))
+                if route is None or route["port"] != mapping.port:
+                    self.detach(proto, key)
+        self.port_errors = {k: v for k, v in self.port_errors.items() if any(key == k for _, key in wanted)}
+        self.route_errors = {k: v for k, v in self.route_errors.items()
+                             if any(r["id"] == k for r in self.record["routes"])}
+        for (proto, key), route in wanted.items():
+            name = route["description"] or f"{proto}-{route['port']}"
+            mapping = (self.tcp if proto == "tcp" else self.udp).get(key)
+            if mapping:
+                mapping.name, mapping.target = name, route["service"]  # 이미 열린 연결은 그대로 둔다
                 continue
-            tcp["streams"].pop(sid, None)
-            await close_tcp_stream(sub, sid, stream, ws=ws, notify_client=True)
-            closed += 1
-    for udp in info.get("udp", {}).values():
-        for addr, flow_meta in list(udp.get("flows", {}).items()):
-            if flow_meta.get("rip") != ip:
-                continue
-            udp["flows"].pop(addr, None)
-            await close_udp_flow(sub, flow_meta, ws=ws, notify_client=True)
-            closed += 1
-    return closed
+            reason = await self.open_port(proto, Mapping(key, name, route["port"], route["service"]))
+            if reason:
+                self.port_errors[key] = reason
+            else:
+                self.port_errors.pop(key, None)
 
-async def disconnect_blocked_ips(sub: Optional[str]=None):
-    targets = [sub] if sub else list(TUNNELS.keys())
-    for tunnel_sub in targets:
-        for ip in list(_current_ips_for(tunnel_sub)):
-            if tunnel_ip_blocked(ip, tunnel_sub):
-                await disconnect_ip(tunnel_sub, ip)
-
-async def remove_runtime_mapping(sub: str, proto: str, name: str):
-    info = TUNNELS.get(sub)
-    if not info:
-        return
-    ws = info.get("ws")
-    if proto == "tcp":
-        mapping = info.get("tcp", {}).pop(name, None)
+    def detach(self, proto: str, name: str) -> None:
+        mapping = (self.tcp if proto == "tcp" else self.udp).pop(name, None)
         if not mapping:
             return
-        mapping["server"].close()
-        with contextlib.suppress(Exception):
-            await mapping["server"].wait_closed()
-        INUSE_TCP.discard(mapping["port"])
-        for sid, stream in list(mapping.get("streams", {}).items()):
-            await close_tcp_stream(sub, sid, stream, ws=ws, notify_client=True)
-    else:
-        mapping = info.get("udp", {}).pop(name, None)
-        if not mapping:
+        mapping.close()
+        INUSE[proto].discard(mapping.port)
+        for stream in [s for s in self.streams.values() if s.mapping is mapping]:
+            stream.abort()
+        for flow in list(mapping.flows.values()):
+            self.close_flow(flow, notify=True)
+
+    async def _accept(self, mapping: Mapping, reader, writer) -> None:
+        peer = writer.get_extra_info("peername")
+        ip = normalize_ip(peer[0] if peer else "") or "0.0.0.0"
+        if self.closed or not self.visitor_ok(ip, mapping, "tcp"):
+            writer.transport.abort()
             return
-        mapping["transport"].close()
-        INUSE_UDP.discard(mapping["port"])
-        for _, flow_meta in list(mapping.get("flows", {}).items()):
-            await close_udp_flow(sub, flow_meta, ws=ws, notify_client=True)
-
-async def send_control_and_wait(sub: str, action: str, payload: Optional[Dict[str, Any]]=None, timeout: float=8.0) -> Tuple[bool, str]:
-    info = TUNNELS.get(sub)
-    if not info:
-        return False, "tunnel_offline"
-    ws = info.get("ws")
-    if not ws or ws.closed:
-        return False, "tunnel_offline"
-    req_id = uuid.uuid4().hex
-    fut = asyncio.get_running_loop().create_future()
-    CONTROL_PENDING[req_id] = fut
-    message = {"type":"control", "id":req_id, "action":action}
-    if payload:
-        message.update(payload)
-    try:
-        await ws.send_json(message)
-    except Exception:
-        CONTROL_PENDING.pop(req_id, None)
-        return False, "send_failed"
-    try:
-        result = await asyncio.wait_for(fut, timeout=timeout)
-    except asyncio.TimeoutError:
-        CONTROL_PENDING.pop(req_id, None)
-        return False, "timeout"
-    except Exception:
-        CONTROL_PENDING.pop(req_id, None)
-        return False, "control_failed"
-    finally:
-        CONTROL_PENDING.pop(req_id, None)
-    return bool(result.get("ok")), str(result.get("reason") or "")
-
-def broadcast_refresh():
-    if ADMIN_WSS:
-        broadcast({"kind":"dashboard_snapshot", "snapshot": dashboard_snapshot_payload()})
-
-async def attach_tcp_mapping(subdomain: str, ws: web.WebSocketResponse, name: str, requested_port: int=0, managed: bool=False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    if name in TUNNELS[subdomain]["tcp"]:
-        return None, "duplicate_name"
-    port = await choose_port(requested_port, TCP_START, TCP_END, INUSE_TCP, socket.SOCK_STREAM)
-    if not port:
-        return None, "port_unavailable"
-
-    async def _tcp_handler(reader, writer, _name=name, _sub=subdomain):
-        pinfo = writer.get_extra_info("peername")
-        rip = (pinfo[0] if pinfo else "") or "0.0.0.0"
-        if protocol_blocked_as_bot(rip, f"tcp:{_sub}:{_name}", user_agent="-"):
-            with contextlib.suppress(Exception):
-                writer.close()
-                await writer.wait_closed()
-            return
-        if tunnel_ip_blocked(rip, _sub) or not access_allowed_for(_sub) or not allowed_by_limit(_sub):
-            with contextlib.suppress(Exception):
-                writer.close()
-                await writer.wait_closed()
-            return
-        sid = str(uuid.uuid4())
-        sess_key = _start_session(_sub, rip, proto="tcp", mapping_name=_name, remote_port=port)
-        TUNNELS[_sub]["tcp"][_name]["streams"][sid] = {"reader":reader,"writer":writer,"rip":rip,"sess_key":sess_key}
-        _ip_inc(_sub, rip)
-        _record_ip_seen(_sub, rip)
-
         sock = writer.get_extra_info("socket")
         if sock is not None:
-            import socket as pysock
-            with contextlib.suppress(Exception):
-                sock.setsockopt(pysock.IPPROTO_TCP, pysock.TCP_NODELAY, 1)
-        await ws.send_json({"type":"tcp_open","name":_name,"stream_id":sid})
-        ring_log(f"TCP OPEN {_sub}/{_name}/{sid} from {rip}")
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        link = self.pick()
+        if link is None:
+            writer.transport.abort()
+            return
+        await TcpStream(self, link, mapping, reader, writer, ip).run()
 
-        async def pump_up():
-            try:
-                while True:
-                    if not access_allowed_for(_sub) or not allowed_by_limit(_sub):
-                        break
-                    chunk = await reader.read(65536)
-                    if not chunk:
-                        break
-                    _bw_acc(_sub, "rx", len(chunk))
-                    _add_usage(_sub, tx=0, rx=len(chunk))
-                    await ws.send_json({"type":"tcp_data","stream_id":sid,"b64":b64e(chunk)})
-            except Exception:
-                pass
-            finally:
-                with contextlib.suppress(Exception):
-                    await ws.send_json({"type":"tcp_close","stream_id":sid,"who":"server"})
-        asyncio.create_task(pump_up())
-
-    try:
-        server_obj = await asyncio.start_server(_tcp_handler, "0.0.0.0", port)
-    except OSError:
-        return None, "port_unavailable"
-    INUSE_TCP.add(port)
-    TUNNELS[subdomain]["tcp"][name] = {"port":port,"server":server_obj,"streams":{}, "managed":managed}
-    return {"name":name, "remote_port":port}, None
-
-async def attach_udp_mapping(subdomain: str, ws: web.WebSocketResponse, name: str, requested_port: int=0, managed: bool=False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    if name in TUNNELS[subdomain]["udp"]:
-        return None, "duplicate_name"
-    port = await choose_port(requested_port, UDP_START, UDP_END, INUSE_UDP, socket.SOCK_DGRAM)
-    if not port:
-        return None, "port_unavailable"
-
-    loop = asyncio.get_running_loop()
-    flows: Dict[Any, Dict[str, Any]] = {}
-    flow_idle = 30.0
-
-    class UdpProto(asyncio.DatagramProtocol):
-        def connection_made(self, transport):
-            self.transport = transport
-
-        def datagram_received(self, data, addr):
-            rip = addr[0] if addr else "0.0.0.0"
-            if protocol_blocked_as_bot(rip, f"udp:{subdomain}:{name}", user_agent="-"):
+    # --- UDP ---
+    def udp_from_visitor(self, mapping: Mapping, data: bytes, addr: Any) -> None:
+        flow = mapping.flows.get(addr)
+        now = time.monotonic()
+        if flow is None:
+            ip = normalize_ip(addr[0]) or "0.0.0.0"
+            if self.closed or not self.visitor_ok(ip, mapping, "udp"):
                 return
-            if tunnel_ip_blocked(rip, subdomain) or not access_allowed_for(subdomain) or not allowed_by_limit(subdomain):
+            link = self.pick()
+            if link is None:
                 return
-            if addr not in flows:
-                fid = str(uuid.uuid4())
-                sess_key = _start_session(subdomain, rip, proto="udp", mapping_name=name, remote_port=port)
-                flows[addr] = {"flow_id":fid,"last":loop.time(),"rip":rip,"sess_key":sess_key}
-                _ip_inc(subdomain, rip)
-                _record_ip_seen(subdomain, rip)
-                asyncio.create_task(ws.send_json({"type":"udp_open","name":name,"flow_id":fid}))
-            flows[addr]["last"] = loop.time()
-            fid = flows[addr]["flow_id"]
-            _bw_acc(subdomain, "rx", len(data))
-            _add_usage(subdomain, tx=0, rx=len(data))
-            asyncio.create_task(ws.send_json({"type":"udp_data","flow_id":fid,"b64":b64e(data)}))
+            flow = UdpFlow(link, mapping, addr, ip,
+                           start_session(self.sub, ip, "udp", mapping.name, mapping.port), now)
+            link.load += 1
+            mapping.flows[addr] = self.flows[flow.id] = flow
+            self.ip_inc(ip)
+            record_ip_seen(self.sub, ip)
+            link.post_json({"type": "udp_open", "name": mapping.name, "flow_id": str(uuid.UUID(bytes=flow.id)),
+                            "target": mapping.target})
+            self.event("udp", ip=ip, name=mapping.name, port=mapping.port, link=link)
+        elif not self.policy_ok():
+            return
+        flow.last = now
+        self.count(rx=len(data))
+        flow.link.post(bytes((F_UDP_DATA,)) + flow.id + data)
 
+    def udp_to_visitor(self, fid: bytes, data: bytes) -> None:
+        flow = self.flows.get(fid)
+        if flow and self.policy_ok():
+            flow.last = time.monotonic()
+            self.count(tx=len(data))
+            flow.mapping.transport.sendto(data, flow.addr)
+
+    def close_flow(self, flow: UdpFlow, notify: bool) -> None:
+        if self.flows.pop(flow.id, None) is None:
+            return
+        flow.mapping.flows.pop(flow.addr, None)
+        flow.link.load -= 1
+        self.ip_dec(flow.ip)
+        end_session(flow.rec)
+        if notify:
+            flow.link.post_json({"type": "udp_close", "flow_id": str(uuid.UUID(bytes=flow.id)), "who": "server"})
+
+    # --- 정리 ---
+    def disconnect_ip(self, ip: str) -> int:
+        streams = [s for s in self.streams.values() if s.ip == ip]
+        flows = [f for f in self.flows.values() if f.ip == ip]
+        for stream in streams:
+            stream.abort()
+        for flow in flows:
+            self.close_flow(flow, notify=True)
+        return len(streams) + len(flows)
+
+    def drop_all(self) -> None:
+        for stream in list(self.streams.values()):
+            stream.abort()
+        for flow in list(self.flows.values()):
+            self.close_flow(flow, notify=True)
+
+    def tick(self) -> None:
+        """1초마다: 정책이 바뀌면 기존 연결도 끊고, 오래된 UDP 흐름을 정리한다."""
+        if (self.streams or self.flows) and not self.policy_ok(fresh=True):
+            self.drop_all()
+        deadline = time.monotonic() - UDP_IDLE
+        for flow in [f for f in self.flows.values() if f.last < deadline]:
+            self.close_flow(flow, notify=True)
+
+    def shutdown(self) -> None:
+        """포트를 즉시 반납한다."""
+        if self.closed:
+            return
+        for name in list(self.tcp):
+            self.detach("tcp", name)
+        for name in list(self.udp):
+            self.detach("udp", name)
+        for exchange in list(self.http.values()):
+            exchange.fail("tunnel closed")
+        self.closed = True
+        for link in self.links:
+            link.stop()
+        if TUNNELS.get(self.sub) is self:
+            del TUNNELS[self.sub]
+        if self.tx or self.rx:
+            add_usage(self.sub, self.tx, self.rx)
+            self.tx = self.rx = 0
+
+
+class UdpListener(asyncio.DatagramProtocol):
+    def __init__(self, tunnel: Tunnel, mapping: Mapping):
+        self.tunnel, self.mapping = tunnel, mapping
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:
+        self.tunnel.udp_from_visitor(self.mapping, data, addr)
+
+
+TUNNELS: Dict[str, Tunnel] = {}
+INUSE: Dict[str, Set[int]] = {"tcp": set(), "udp": set()}
+
+
+# ===== 포트 할당 =====
+def port_bindable(port: int, kind: int) -> bool:
+    with contextlib.closing(socket.socket(socket.AF_INET, kind)) as s:
+        if kind == socket.SOCK_STREAM:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_port(proto: str, requested: int) -> int:
+    """요청한 포트, 없으면 범위 안의 빈 포트. 쓸 수 없으면 0."""
+    start, end = (TCP_START, TCP_END) if proto == "tcp" else (UDP_START, UDP_END)
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    # 아직 열지 못한 경로가 쓰기로 한 포트도 피한다
+    taken = INUSE[proto] | {int(r["port"]) for record in STATE["managed_tunnels"].values()
+                            for r in record["routes"] if r["type"] == proto}
+    for port in [requested] if requested else range(start, end + 1):
+        if port not in taken and port_bindable(port, kind):
+            return port
+    return 0
+
+
+# ===== 등록 =====
+REGISTRATION_ALERT_THROTTLE: Dict[str, float] = {}
+REASONS = {
+    "bad_request": "등록 요청 형식이 올바르지 않습니다.",
+    "bad_tunnel_token": "터널 토큰이 올바르지 않습니다. 대시보드에서 토큰을 다시 복사하세요.",
+    "too_many_replicas": "이 터널에 연결할 수 있는 클라이언트 수를 넘었습니다.",
+}
+
+
+def record_registration_alert(peer: str, name: str, reason: str) -> None:
+    now = time.monotonic()
+    signature = f"{peer}|{name}|{reason}"
+    for key in [k for k, ts in REGISTRATION_ALERT_THROTTLE.items() if now - ts > REGISTRATION_ALERT_DEDUPE_SECONDS]:
+        del REGISTRATION_ALERT_THROTTLE[key]
+    if signature in REGISTRATION_ALERT_THROTTLE:
+        return
+    REGISTRATION_ALERT_THROTTLE[signature] = now
+    entry = {"id": uuid.uuid4().hex, "at": datetime.datetime.now().replace(microsecond=0).isoformat(),
+             "peer_ip": peer, "tunnel": name[:64], "reason": reason, "message": REASONS[reason]}
+    alerts = STATE["registration_alerts"]
+    alerts.append(entry)
+    del alerts[:-REGISTRATION_ALERT_LIMIT]
+    save_state(now=False)
+    ring_log(f"CONNECT FAIL tunnel={name[:64] or '-'} peer={peer} reason={reason}")
+    broadcast({"kind": "registration_alert", "alert": entry})
+
+
+def int_field(data: Dict[str, Any], key: str, default: int) -> int:
     try:
-        transport, _ = await loop.create_datagram_endpoint(lambda: UdpProto(), local_addr=("0.0.0.0", port))
-    except OSError:
-        return None, "port_unavailable"
-    INUSE_UDP.add(port)
+        return int(data.get(key) or default)
+    except (TypeError, ValueError):
+        return default
 
-    async def gc():
-        while True:
-            await asyncio.sleep(5)
-            if subdomain not in TUNNELS or name not in TUNNELS.get(subdomain, {}).get("udp", {}):
-                break
-            now = loop.time()
-            for addr, flow_meta in list(flows.items()):
-                if now - flow_meta["last"] <= flow_idle:
-                    continue
-                flows.pop(addr, None)
-                await close_udp_flow(subdomain, flow_meta, ws=ws, notify_client=True)
-
-    asyncio.create_task(gc())
-    TUNNELS[subdomain]["udp"][name] = {"port":port,"transport":transport,"flows":flows, "managed":managed}
-    return {"name":name, "remote_port":port}, None
 
 # ===== WS 핸들러 (클라이언트) =====
+OPEN_SOCKETS: Set[web.WebSocketResponse] = set()
+REGISTER_TIMEOUT = 15.0
+
+
+async def close_ws(ws: web.WebSocketResponse, message: bytes, code: int = WSCloseCode.GOING_AWAY) -> None:
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(ws.close(code=code, message=message), 3)
+
+
+def sid_bytes(value: Any) -> bytes:
+    try:
+        return uuid.UUID(str(value)).bytes
+    except ValueError:
+        return b""
+
+
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(heartbeat=20.0)
+    ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=WS_MAX_MSG, compress=False, timeout=3.0)
     await ws.prepare(request)
     peer = client_ip(request)
-    peer_label = request_ip_label(request)
-    logger.info("WS connected from %s", peer_label); ring_log(f"WS connected: {peer_label}")
-
-    subdomain: Optional[str] = None
+    link: Optional[Link] = None
+    failures = 0
+    OPEN_SOCKETS.add(ws)
+    deadline = asyncio.get_running_loop().call_later(
+        REGISTER_TIMEOUT, lambda: spawn(close_ws(ws, b"register_timeout")))
     try:
         async for msg in ws:
-            if msg.type == WSMsgType.TEXT:
-                try: data = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    await ws.close(message=b"invalid json"); break
-
-                mtype = data.get("type")
-
-                # ----- 등록 -----
-                if mtype == "register":
-                    candidate = str(data.get("subdomain") or "").strip()
-                    auth_token = str(data.get("auth_token","") or "").strip()
-                    raw_tcp_cfgs = [
-                        cfg for cfg in (data.get("tcp_configs",[]) or [])
-                        if cfg.get("name") and not mapping_suppressed(candidate or "", "tcp", cfg.get("name"))
-                    ]
-                    raw_udp_cfgs = [
-                        cfg for cfg in (data.get("udp_configs",[]) or [])
-                        if cfg.get("name") and not mapping_suppressed(candidate or "", "udp", cfg.get("name"))
-                    ]
-                    tcp_cfgs, tcp_issues = validate_registration_configs(raw_tcp_cfgs)
-                    udp_cfgs, udp_issues = validate_registration_configs(raw_udp_cfgs)
-                    managed_tcp_cfgs = []
-                    managed_udp_cfgs = []
-
-                    if not candidate or not candidate.isalnum():
-                        details = {"subdomain": candidate}
-                        alert = record_registration_alert(peer, auth_token, candidate, "bad_subdomain", details)
-                        await ws.send_json({
-                            "type":"register_result",
-                            "ok":False,
-                            "reason":"bad_subdomain",
-                            "message": (alert or {}).get("message") or registration_failure_message("bad_subdomain", details),
-                            "details": details,
-                        })
-                        continue
-                    if tcp_issues or udp_issues:
-                        details = {}
-                        if tcp_issues:
-                            details["tcp"] = tcp_issues
-                        if udp_issues:
-                            details["udp"] = udp_issues
-                        alert = record_registration_alert(peer, auth_token, candidate, "invalid_mapping_config", details)
-                        await ws.send_json({
-                            "type":"register_result",
-                            "ok":False,
-                            "reason":"invalid_mapping_config",
-                            "message": (alert or {}).get("message") or registration_failure_message("invalid_mapping_config", details),
-                            "details": details,
-                        })
-                        continue
-                    managed_tcp_cfgs = iter_managed_configs(candidate, "tcp")
-                    managed_udp_cfgs = iter_managed_configs(candidate, "udp")
-
-                    if not access_allowed_for(candidate):
-                        alert = record_registration_alert(peer, auth_token, candidate, "time_forbidden", {"subdomain": candidate})
-                        await ws.send_json({
-                            "type":"register_result",
-                            "ok":False,
-                            "reason":"time_forbidden",
-                            "message": (alert or {}).get("message") or registration_failure_message("time_forbidden"),
-                            "details": {"subdomain": candidate},
-                        })
-                        continue
-                    if not allowed_by_limit(candidate):
-                        alert = record_registration_alert(peer, auth_token, candidate, "quota_exceeded", {"subdomain": candidate})
-                        await ws.send_json({
-                            "type":"register_result",
-                            "ok":False,
-                            "reason":"quota_exceeded",
-                            "message": (alert or {}).get("message") or registration_failure_message("quota_exceeded"),
-                            "details": {"subdomain": candidate},
-                        })
-                        continue
-
-                    ok, reason = verify_auth(auth_token)
-                    if not ok:
-                        alert = record_registration_alert(peer, auth_token, candidate, reason, {"subdomain": candidate})
-                        await ws.send_json({
-                            "type":"register_result",
-                            "ok":False,
-                            "reason":reason,
-                            "message": (alert or {}).get("message") or registration_failure_message(reason),
-                            "details": {"subdomain": candidate},
-                        })
-                        continue
-
-                    touch_token_meta(auth_token, peer or "")
-
-                    if candidate in TUNNELS:
-                        with contextlib.suppress(Exception):
-                            await TUNNELS[candidate]["ws"].close(message=b"replaced")
-
-                    subdomain = candidate
-                    TUNNELS[subdomain] = {
-                        "ws": ws,
-                        "tcp": {},
-                        "udp": {},
-                        "connected_at": datetime.datetime.now().replace(microsecond=0).isoformat(),
-                        "peer_ip": peer,
-                        "auth_token": auth_token,
-                    }
-                    ring_log(f"REGISTER {subdomain} by {peer}")
-                    broadcast({"kind":"register","subdomain":subdomain})
-
-                    tcp_assigned = []
-                    seen_tcp = set()
-                    for cfg, is_managed in ([(cfg, False) for cfg in tcp_cfgs] + [(cfg, True) for cfg in managed_tcp_cfgs]):
-                        name = cfg.get("name")
-                        if not name or not name.isidentifier() or name in seen_tcp:
-                            continue
-                        seen_tcp.add(name)
-                        assigned, _ = await attach_tcp_mapping(
-                            subdomain,
-                            ws,
-                            name,
-                            requested_port=int(cfg.get("remote_port", 0) or 0),
-                            managed=is_managed,
-                        )
-                        if assigned:
-                            tcp_assigned.append(assigned)
-
-                    udp_assigned = []
-                    seen_udp = set()
-                    for cfg, is_managed in ([(cfg, False) for cfg in udp_cfgs] + [(cfg, True) for cfg in managed_udp_cfgs]):
-                        name = cfg.get("name")
-                        if not name or not name.isidentifier() or name in seen_udp:
-                            continue
-                        seen_udp.add(name)
-                        assigned, _ = await attach_udp_mapping(
-                            subdomain,
-                            ws,
-                            name,
-                            requested_port=int(cfg.get("remote_port", 0) or 0),
-                            managed=is_managed,
-                        )
-                        if assigned:
-                            udp_assigned.append(assigned)
-
-                    await ws.send_json({
-                        "type":"register_result",
-                        "ok":True,
-                        "tcp_assigned":tcp_assigned,
-                        "udp_assigned":udp_assigned,
-                        "managed_tcp_configs":managed_tcp_cfgs,
-                        "managed_udp_configs":managed_udp_cfgs,
-                    })
-                    ring_log(f"ASSIGNED {subdomain} TCP={tcp_assigned} UDP={udp_assigned}")
-                    broadcast({"kind":"assigned","subdomain":subdomain,"tcp":tcp_assigned,"udp":udp_assigned})
-                    broadcast_refresh()
-
-                elif mtype == "tcp_data":
-                    sid=data["stream_id"]; payload=b64d(data.get("b64"))
-                    if subdomain:
-                        for t in TUNNELS[subdomain]["tcp"].values():
-                            st=t["streams"].get(sid)
-                            if st:
-                                try:
-                                    if access_allowed_for(subdomain) and allowed_by_limit(subdomain):
-                                        _bw_acc(subdomain, "tx", len(payload)); _add_usage(subdomain, tx=len(payload), rx=0)
-                                        st["writer"].write(payload); await st["writer"].drain()
-                                except Exception: pass
-                                break
-
-                elif mtype == "tcp_close":
-                    sid=data["stream_id"]
-                    if subdomain:
-                        for t in TUNNELS[subdomain]["tcp"].values():
-                            st=t["streams"].pop(sid, None)
-                            if st:
-                                await close_tcp_stream(subdomain, sid, st)
-                                break
-
-                elif mtype == "udp_data":
-                    fid=data["flow_id"]; payload=b64d(data.get("b64"))
-                    if subdomain:
-                        for ud in TUNNELS[subdomain]["udp"].values():
-                            for addr,meta in ud["flows"].items():
-                                if meta["flow_id"]==fid:
-                                    if access_allowed_for(subdomain) and allowed_by_limit(subdomain):
-                                        _bw_acc(subdomain, "tx", len(payload)); _add_usage(subdomain, tx=len(payload), rx=0)
-                                        ud["transport"].sendto(payload, addr)
-                                        meta["last"]=asyncio.get_running_loop().time()
-                                    break
-
-                elif mtype == "udp_close":
-                    fid=data["flow_id"]
-                    if subdomain:
-                        for ud in TUNNELS[subdomain]["udp"].values():
-                            for addr,meta in list(ud["flows"].items()):
-                                if meta["flow_id"]==fid:
-                                    ud["flows"].pop(addr,None)
-                                    await close_udp_flow(subdomain, meta)
-                                    break
-
-                elif mtype == "control_ack":
-                    req_id = data.get("id")
-                    fut = CONTROL_PENDING.get(req_id)
-                    if fut and not fut.done():
-                        fut.set_result(data)
-
-                elif mtype == "proxy_response":
-                    rid=data.get("id")
-                    fut=PENDING.pop(rid, None)
-                    if fut and not fut.done(): fut.set_result(data)
-
-            elif msg.type == WSMsgType.ERROR:
-                logger.warning("WS error: %s", ws.exception()); ring_log(f"WS error: {ws.exception()}")
-
-    finally:
-        for sub, info in list(TUNNELS.items()):
-            if info.get("ws") is ws:
-                for t in info.get("tcp",{}).values():
-                    with contextlib.suppress(Exception):
-                        t["server"].close()
-                    INUSE_TCP.discard(t["port"])
-                    for sid, st in list(t.get("streams",{}).items()):
-                        with contextlib.suppress(Exception):
-                            await close_tcp_stream(sub, sid, st)
-                for u in info.get("udp",{}).values():
-                    with contextlib.suppress(Exception):
-                        u["transport"].close()
-                    INUSE_UDP.discard(u["port"])
-                    for meta in list(u.get("flows",{}).values()):
-                        with contextlib.suppress(Exception):
-                            await close_udp_flow(sub, meta)
-                TUNNELS.pop(sub, None)
-                ring_log(f"UNREGISTER {sub}")
-                broadcast({"kind":"unregister","subdomain":sub})
-                broadcast_refresh()
-                break
-    return ws
-
-# 공개 HTTP 프록시 + /_health
-async def public_http_handler(request: web.Request) -> web.StreamResponse:
-    if request.path == "/_health":
-        token = parse_bearer_token(request)
-        if not token:
-            return web.json_response({"ok": False, "reason": "bearer_token_required"}, status=401)
-        allowed, reason = verify_auth(token)
-        if not allowed:
-            return web.json_response({"ok": False, "reason": reason or "unauthorized"}, status=403)
-        return web.json_response({
-            "ok": True,
-            "token": token,
-            "tunnels": {
-                k:{
-                    "tcp":{n:v["port"] for n,v in TUNNELS[k].get("tcp",{}).items()},
-                    "udp":{n:v["port"] for n,v in TUNNELS[k].get("udp",{}).items()},
-                }
-                for k, info in TUNNELS.items()
-                if info.get("auth_token") == token
-            }
-        })
-
-    ip = client_ip(request)
-    if protocol_blocked_as_bot(
-        ip,
-        f"http:{request.headers.get('Host','')}:{request.path.split('/', 2)[1] if '/' in request.path else request.path}",
-        user_agent=request.headers.get("User-Agent", ""),
-    ):
-        ring_log(f"BOT BLOCK {ip} {request.method} {request.path} UA={request.headers.get('User-Agent','')[:160]}")
-        return web.Response(status=403, text="bot blocked")
-    host = request.headers.get("Host","")
-    sub = extract_subdomain(host) or request.rel_url.query.get("x-subdomain")
-    if not sub or sub not in TUNNELS:
-        return web.Response(status=404, text="No tunnel for this host")
-    if tunnel_ip_blocked(ip, sub) or not access_allowed_for(sub):
-        return web.Response(status=403, text="forbidden")
-    if not allowed_by_limit(sub):
-        return web.Response(status=429, text="quota exceeded")
-
-    _record_ip_seen(sub, ip)
-
-    ws: web.WebSocketResponse = TUNNELS[sub]["ws"]
-    rid=str(uuid.uuid4())
-    body=await request.read()
-    if body:
-        _bw_acc(sub, "rx", len(body)); _add_usage(sub, tx=0, rx=len(body))
-    headers_list=[]
-    for k,v in request.headers.items():
-        if k.lower() in HOP_BY_HOP_HEADERS: continue
-        headers_list.append([k,v])
-
-    msg={"type":"proxy_request","id":rid,"request":{
-        "method":request.method,
-        "path_qs":request.rel_url.raw_path_qs,
-        "headers":headers_list,
-        "body_b64":b64e(body),
-    }}
-    fut=asyncio.get_event_loop().create_future()
-    PENDING[rid]=fut
-    try: await ws.send_str(json.dumps(msg))
-    except Exception:
-        PENDING.pop(rid,None); return web.Response(status=502, text="Tunnel not available")
-
-    try:
-        resp: Dict[str,Any] = await asyncio.wait_for(fut, timeout=float(os.getenv("REQUEST_TIMEOUT","30")))
-    except asyncio.TimeoutError:
-        PENDING.pop(rid,None); return web.Response(status=504, text="Upstream timeout")
-
-    status=int(resp.get("status",502))
-    resp_headers=[(k,v) for k,v in resp.get("headers",[]) if k.lower() not in HOP_BY_HOP_HEADERS]
-    body_bytes=b64d(resp.get("body_b64",""))
-    if body_bytes:
-        _bw_acc(sub, "rx", len(body_bytes)); _add_usage(sub, tx=0, rx=len(body_bytes))
-    r=web.Response(status=status, body=body_bytes)
-    for k,v in resp_headers:
-        if k.lower() in ["host","content-length"]: continue
-        r.headers[k]=v
-    return r
-
-# ===== 관리자 대시보드 (HTML + WS) =====
-LOGIN_HTML = """<!doctype html>
-<html lang="ko">
-<head>
-<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Tunneler Login</title>
-<style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
-:root{
-  --bg:#102019;
-  --panel:#fffdf8;
-  --ink:#16231d;
-  --muted:#67756d;
-  --line:#d2dacd;
-  --brand:#1f6b47;
-  --danger:#b04034;
-}
-*{box-sizing:border-box}
-html,body{margin:0;min-height:100%}
-body{
-  font-family:"IBM Plex Sans","Noto Sans KR",sans-serif;
-  display:grid;place-items:center;padding:24px;color:#ecf6ef;
-  background:
-    radial-gradient(circle at top left, rgba(184,124,35,.18), transparent 22%),
-    radial-gradient(circle at bottom right, rgba(31,107,71,.22), transparent 28%),
-    linear-gradient(135deg, #0f1914 0%, #183126 48%, #102019 100%);
-}
-.shell{width:min(1120px,100%);display:grid;grid-template-columns:1.15fr .85fr;border-radius:34px;overflow:hidden;box-shadow:0 38px 90px rgba(0,0,0,.35)}
-.hero{padding:42px 38px;background:linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,.02));display:flex;flex-direction:column;justify-content:space-between}
-.hero .eyebrow{font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#b7c8be}
-.hero h1{margin:18px 0 14px;font-size:44px;line-height:1.02;letter-spacing:-.05em}
-.hero p{margin:0;color:#d4e3d7;line-height:1.7;max-width:540px}
-.hero-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:30px}
-.hero-card{padding:16px 18px;border-radius:22px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08)}
-.hero-card .label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#b7c8be}
-.hero-card .value{margin-top:8px;font-size:20px;font-weight:600}
-.panel{background:var(--panel);color:var(--ink);padding:40px 34px;display:flex;flex-direction:column;justify-content:center}
-.panel form{display:flex;flex-direction:column}
-.panel h2{margin:0 0 10px;font-size:30px;letter-spacing:-.04em}
-.panel p{margin:0 0 26px;color:var(--muted);line-height:1.6}
-.field{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}
-.field label{font-size:13px;color:var(--muted);font-weight:600}
-.field input{
-  width:100%;border:1px solid var(--line);border-radius:16px;padding:14px 15px;background:#fffdfa;color:var(--ink);
-}
-.submit{
-  margin-top:8px;margin-left:auto;display:block;border:none;border-radius:18px;background:var(--brand);color:#f0fbf4;padding:14px 16px;
-  font-weight:700;font-size:15px;cursor:pointer;box-shadow:0 16px 30px rgba(31,107,71,.18)
-}
-.error{min-height:22px;margin-top:14px;color:var(--danger);font-size:14px}
-.footer{margin-top:24px;font-size:12px;color:var(--muted)}
-@media (max-width: 920px){
-  .shell{grid-template-columns:1fr}
-  .hero{padding:30px}
-  .hero h1{font-size:34px}
-  .panel{padding:28px 24px}
-}
-</style>
-</head>
-<body>
-  <div class="shell">
-    <section class="hero">
-      <div>
-        <h1>Tunneler Server Admin Dashboard</h1>
-      </div>
-    </section>
-    <section class="panel">
-      <h2>관리자 로그인</h2>
-      <p>설치 시 설정한 관리자 계정으로 로그인합니다.</p>
-      <form id="loginForm">
-        <div class="field">
-          <label for="username">관리자 ID</label>
-          <input id="username" name="username" autocomplete="username" required/>
-        </div>
-        <div class="field">
-          <label for="password">비밀번호</label>
-          <input id="password" name="password" type="password" autocomplete="current-password" required/>
-        </div>
-        <button class="submit" type="submit">대시보드 열기</button>
-        <div class="error" id="loginError"></div>
-      </form>
-      <div class="footer">Tunneler Admin ERP Console</div>
-    </section>
-  </div>
-  <script>
-  const UI_LANG = ((navigator.language || navigator.userLanguage || 'en').toLowerCase().startsWith('ko')) ? 'ko' : 'en';
-  document.documentElement.lang = UI_LANG;
-  const LOGIN_TEXT_EN = {
-    '관리자 로그인': 'Admin Sign In',
-    '설치 시 설정한 관리자 계정으로 로그인합니다.': 'Sign in with the administrator account configured during installation.',
-    '관리자 ID': 'Admin ID',
-    '비밀번호': 'Password',
-    '대시보드 열기': 'Open Dashboard',
-    '계정 정보가 올바르지 않습니다.': 'Invalid administrator credentials.',
-    'Tunneler Admin ERP Console': 'Tunneler Admin ERP Console',
-  };
-  function translateLoginText(value){
-    if(UI_LANG === 'ko') return value;
-    const raw = String(value ?? '');
-    const trimmed = raw.trim();
-    if(!trimmed) return raw;
-    let next = LOGIN_TEXT_EN[trimmed] || trimmed;
-    const fail = next.match(/^로그인 실패: (.+)$/);
-    if(fail) next = `Login failed: ${fail[1]}`;
-    return raw.replace(trimmed, next);
-  }
-  function localizeLogin(){
-    if(UI_LANG === 'ko') return;
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    const nodes = [];
-    while(walker.nextNode()) nodes.push(walker.currentNode);
-    nodes.forEach(node=>{
-      if(!node.parentElement || ['SCRIPT','STYLE'].includes(node.parentElement.tagName)) return;
-      node.textContent = translateLoginText(node.textContent);
-    });
-  }
-  localizeLogin();
-  document.getElementById('loginForm').addEventListener('submit', async (event)=>{
-    event.preventDefault();
-    const username = document.getElementById('username').value.trim();
-    const password = document.getElementById('password').value;
-    const error = document.getElementById('loginError');
-    error.textContent = '';
-    try{
-      const resp = await fetch('/api/login', {
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({username, password}),
-      });
-      const payload = await resp.json();
-      if(!resp.ok || !payload.ok){
-        throw new Error(payload.reason || 'login_failed');
-      }
-      location.href = payload.redirect || '/dashboard';
-    }catch(err){
-      const message = err.message === 'invalid_credentials' ? '계정 정보가 올바르지 않습니다.' : `로그인 실패: ${err.message}`;
-      error.textContent = translateLoginText(message);
-    }
-  });
-  </script>
-</body>
-</html>
-"""
-
-DASH_HTML = """<!doctype html>
-<html lang="ko">
-<head>
-<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Tunneler Admin</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
-:root{
-  --bg:#eef3ea;
-  --bg-accent:#dde7d2;
-  --surface:#fffdf8;
-  --surface-soft:#f5f0e4;
-  --surface-dark:#13211b;
-  --ink:#16231d;
-  --muted:#66756d;
-  --line:#d6ddcf;
-  --brand:#1f6b47;
-  --brand-strong:#0f4f32;
-  --danger:#b04034;
-  --warning:#b87c23;
-  --shadow:0 20px 50px rgba(16, 26, 21, 0.12);
-}
-*{box-sizing:border-box}
-html,body{margin:0;min-height:100%}
-body{
-  font-family:"IBM Plex Sans","Noto Sans KR",sans-serif;
-  color:var(--ink);
-  background:
-    radial-gradient(circle at top left, rgba(31,107,71,.14), transparent 26%),
-    radial-gradient(circle at top right, rgba(184,124,35,.12), transparent 24%),
-    linear-gradient(180deg, var(--bg-accent) 0%, var(--bg) 160px, #edf2ea 100%);
-}
-a{color:inherit;text-decoration:none}
-button,input,select,textarea{font:inherit}
-#toast{position:fixed;top:18px;right:18px;z-index:9999;display:flex;flex-direction:column;gap:10px}
-.toast{background:#122018;color:#edf6ef;padding:11px 14px;border-radius:14px;box-shadow:var(--shadow);font-size:14px;border:1px solid rgba(255,255,255,.08)}
-#modalOverlay{position:fixed;inset:0;background:rgba(10,18,14,.54);display:none;align-items:center;justify-content:center;z-index:9998;padding:18px}
-.modal-card{width:min(1040px,100%);background:var(--surface);border-radius:28px;box-shadow:0 30px 80px rgba(17,30,24,.34);border:1px solid rgba(19,33,27,.08);overflow:hidden}
-.modal-head{padding:18px 22px;font-weight:700;font-size:18px;border-bottom:1px solid var(--line);background:linear-gradient(180deg, rgba(31,107,71,.08), transparent)}
-.modal-body{padding:20px 22px;max-height:72vh;overflow:auto;background:var(--surface)}
-.modal-foot{padding:16px 22px;display:flex;gap:10px;border-top:1px solid var(--line);background:var(--surface-soft)}
-.modal-foot .spacer{flex:1}
-.grid-auto{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
-.badge,.pill{
-  display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;
-  background:#f2f7f3;border:1px solid #cfe0d2;color:#1a3c2b;font-size:12px;font-weight:600
-}
-.badge{cursor:pointer}
-.badge:hover{background:#e4f0e7}
-.app-shell{display:grid;grid-template-columns:290px minmax(0,1fr);min-height:100vh}
-.rail{
-  position:sticky;top:0;height:100vh;padding:28px 22px;border-right:1px solid rgba(19,33,27,.09);
-  background:linear-gradient(180deg, rgba(19,33,27,.96), rgba(24,46,36,.96));
-  color:#eff7f1;display:flex;flex-direction:column;gap:24px
-}
-.brand-card{padding:18px;border-radius:24px;background:linear-gradient(145deg, rgba(255,255,255,.08), rgba(255,255,255,.02));border:1px solid rgba(255,255,255,.08)}
-.brand-eyebrow{font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#b7c8be}
-.brand-title{margin:8px 0 10px;font-size:28px;font-weight:700;letter-spacing:-.03em}
-.rail-copy{font-size:14px;line-height:1.6;color:#d5e2d8}
-.rail-nav{display:flex;flex-direction:column;gap:10px}
-.rail-link{
-  width:100%;padding:12px 14px;border-radius:16px;border:1px solid rgba(255,255,255,.08);
-  background:rgba(255,255,255,.04);color:#eff7f1;text-align:left;font-weight:600;cursor:pointer;transition:.18s ease
-}
-.rail-link:hover{background:rgba(255,255,255,.08);transform:translateX(2px)}
-.rail-link.active{background:#edf6ef;color:#112018;border-color:#edf6ef;box-shadow:0 12px 28px rgba(10,18,14,.18)}
-.rail-metric{padding:14px 16px;border-radius:20px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.06)}
-.rail-metric .label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#b7c8be}
-.rail-metric .value{margin-top:8px;font-size:18px;font-weight:600}
-.workspace{padding:28px 28px 34px}
-.hero{
-  display:flex;justify-content:space-between;gap:18px;align-items:flex-start;padding:24px;border-radius:30px;
-  background:linear-gradient(135deg, rgba(255,253,248,.95), rgba(247,242,231,.92));
-  border:1px solid rgba(19,33,27,.08);box-shadow:var(--shadow);margin-bottom:22px
-}
-.hero h1{margin:6px 0 10px;font-size:36px;line-height:1.05;letter-spacing:-.04em}
-.hero p{margin:0;color:var(--muted);max-width:760px;line-height:1.6}
-.hero-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}
-.top-strip{display:grid;grid-template-columns:minmax(520px,1.9fr) repeat(2,minmax(220px,1fr));gap:16px;margin-bottom:22px}
-.btn{
-  appearance:none;border:none;border-radius:16px;padding:12px 16px;font-weight:600;cursor:pointer;
-  display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:.18s ease;
-}
-.btn:hover{transform:translateY(-1px)}
-.btn-primary{background:var(--brand);color:#f4fbf7;box-shadow:0 12px 30px rgba(31,107,71,.22)}
-.btn-secondary{background:#e6ede1;color:var(--ink)}
-.btn-ghost{background:#f8faf6;color:var(--ink);border:1px solid var(--line)}
-.btn-danger{background:var(--danger);color:#fff2ee}
-.btn-warning{background:#fff6e4;color:#8b5b17;border:1px solid rgba(184,124,35,.24)}
-.btn-mini{padding:8px 11px;border-radius:12px;font-size:13px}
-.hero-meta{margin-top:14px;display:flex;flex-wrap:wrap;gap:10px}
-.stats-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px;margin-bottom:22px}
-.stat-card,.panel,.tunnel-card{background:var(--surface);border:1px solid rgba(19,33,27,.08);box-shadow:var(--shadow)}
-.stat-card{border-radius:24px;padding:18px}
-.stat-card .label{font-size:13px;color:var(--muted)}
-.stat-card .value{margin-top:8px;font-size:28px;font-weight:700;letter-spacing:-.04em}
-.range-card{min-width:0}
-#rangeInfo{
-  font-size:clamp(13px,.95vw,16px) !important;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis
-}
-.throughput-line{margin-top:10px;display:flex;flex-wrap:wrap;gap:16px;font-size:14px;color:var(--muted)}
-.throughput-line strong{display:inline-block;margin-left:6px;font-size:20px;color:var(--ink);letter-spacing:-.03em}
-.panel{border-radius:28px;padding:20px}
-.panel-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:16px}
-.panel-head h2,.panel-head h3{margin:0;font-size:22px;letter-spacing:-.03em}
-.panel-head p{margin:4px 0 0;color:var(--muted);font-size:14px}
-.panel-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}
-.tunnel-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
-.tunnel-card{border-radius:26px;padding:18px;display:flex;flex-direction:column;gap:16px;background:linear-gradient(180deg,#fffdf8,#f5f0e4)}
-.tunnel-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}
-.tunnel-head h3{margin:0;font-size:23px;letter-spacing:-.03em}
-.tunnel-meta{display:flex;gap:8px;flex-wrap:wrap}
-.tunnel-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
-.info-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.info-cell{padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.68);border:1px solid rgba(19,33,27,.06)}
-.info-cell .label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
-.info-cell .value{margin-top:6px;font-size:16px;font-weight:600}
-.mapping-block{padding:14px 16px;border-radius:18px;background:rgba(255,255,255,.72);border:1px solid rgba(19,33,27,.06)}
-.mapping-block h4{margin:0 0 10px;font-size:15px}
-.chip-row{display:flex;flex-wrap:wrap;gap:8px}
-.chip{
-  display:inline-flex;align-items:center;gap:6px;padding:8px 10px;border-radius:14px;background:#f7fbf7;
-  border:1px solid #dbe8dc;font-size:13px
-}
-.chip strong{font-weight:700}
-.ops-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:22px 0}
-.field{display:flex;flex-direction:column;gap:8px}
-.field label{font-size:13px;color:var(--muted);font-weight:600}
-.field input,.field select,.field textarea{
-  width:100%;border:1px solid var(--line);border-radius:16px;padding:12px 14px;background:#fffdfa;color:var(--ink)
-}
-.field textarea{min-height:140px;resize:vertical}
-.field-help{font-size:13px;color:var(--muted);line-height:1.5}
-.schedule-row{display:flex;flex-wrap:wrap;gap:8px}
-.token-table,.log-table,.bw-table{width:100%;border-collapse:separate;border-spacing:0;font-size:14px}
-.token-table th,.token-table td,.bw-table th,.bw-table td{padding:12px 10px;border-bottom:1px solid var(--line);text-align:left}
-.token-table th,.bw-table th{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
-#logs{
-  margin:0;background:#08100d;color:#8de0a9;border-radius:22px;padding:18px;
-  min-height:300px;max-height:420px;overflow:auto;border:1px solid rgba(255,255,255,.06);
-  font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.6
-}
-.section-stack{display:flex;flex-direction:column;gap:16px}
-.content-section{display:block}
-.content-section.hidden{display:none}
-.empty-state{padding:28px;border-radius:22px;border:1px dashed #c4d2c6;background:rgba(255,255,255,.46);text-align:center;color:var(--muted)}
-.border-top{border-top:1px solid var(--line)}
-.ip-actions{display:flex;flex-wrap:wrap;gap:8px}
-.ip-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
-.ip-row:last-child{border-bottom:none}
-.subtle{color:var(--muted)}
-.modal-stack{display:flex;flex-direction:column;gap:16px}
-.meta-row{display:flex;flex-wrap:wrap;gap:10px}
-.manage-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.action-tile{
-  appearance:none;
-  padding:16px 18px;border-radius:20px;border:1px solid rgba(19,33,27,.08);background:linear-gradient(180deg,#fffdf8,#f6f0e4);
-  display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;transition:.18s ease
-}
-.action-tile:hover{transform:translateY(-1px);box-shadow:0 16px 28px rgba(19,33,27,.1)}
-.action-copy strong{display:block;font-size:16px}
-.action-copy{flex:1;text-align:left}
-.action-copy span{display:block;margin-top:4px;font-size:13px;color:var(--muted)}
-.mapping-list{display:flex;flex-direction:column;gap:10px}
-.search-inline{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.search-inline input{
-  min-width:0;flex:1;border:1px solid var(--line);border-radius:14px;padding:10px 12px;background:#fffdfa;color:var(--ink)
-}
-.calendar-shell{display:flex;flex-direction:column;gap:12px}
-.calendar-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
-.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}
-.calendar-weekday{
-  text-align:center;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;padding-bottom:4px
-}
-.calendar-cell,.calendar-empty{
-  min-height:88px;border-radius:18px;border:1px solid rgba(19,33,27,.08);background:rgba(255,255,255,.72);padding:10px
-}
-.calendar-empty{background:rgba(255,255,255,.42);border-style:dashed}
-.calendar-day{
-  width:100%;height:100%;border:none;background:transparent;padding:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;
-  color:var(--ink);cursor:pointer
-}
-.calendar-day.disabled{cursor:default;color:var(--muted)}
-.calendar-day.has-data{font-weight:700}
-.calendar-day .count{
-  display:inline-flex;align-items:center;padding:4px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#edf6ef;color:#0f4f32
-}
-.list-stack{display:flex;flex-direction:column;gap:10px}
-.pager{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px}
-.pager-controls{display:flex;gap:8px}
-.pager-info{font-size:13px;color:var(--muted)}
-.session-meta{display:flex;flex-wrap:wrap;gap:8px}
-.mapping-row{
-  display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;border-radius:18px;
-  border:1px solid rgba(19,33,27,.08);background:rgba(255,255,255,.76)
-}
-.mapping-meta strong{display:block;font-size:15px}
-.mapping-meta span{display:block;margin-top:4px;font-size:13px;color:var(--muted)}
-.source-tag{
-  display:inline-flex;align-items:center;padding:4px 8px;border-radius:999px;font-size:11px;font-weight:700;
-  text-transform:uppercase;letter-spacing:.06em;background:#e6ede1;color:#204130
-}
-.source-tag.server{background:#dce9df;color:#0f4f32}
-.source-tag.client{background:#f1efe5;color:#6a5422}
-.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
-.footer-note{display:flex;justify-content:space-between;gap:12px;align-items:center;padding-top:16px;margin-top:24px;border-top:1px solid rgba(19,33,27,.08);color:var(--muted);font-size:13px}
-@media (max-width: 1180px){
-  .app-shell{grid-template-columns:1fr}
-  .rail{position:relative;height:auto;border-right:none;border-bottom:1px solid rgba(255,255,255,.08)}
-  .top-strip,.stats-grid,.tunnel-grid,.ops-grid,.manage-actions,.form-grid{grid-template-columns:1fr}
-  .hero{flex-direction:column}
-  .hero-actions{justify-content:flex-start}
-}
-@media (max-width: 720px){
-  .workspace{padding:18px}
-  .hero{padding:20px}
-  .hero h1{font-size:28px}
-  .panel,.stat-card,.tunnel-card{padding:16px}
-}
-</style>
-</head>
-<body>
-<div id="toast"></div>
-<div id="modalOverlay"><div class="modal-card">
-  <div class="modal-head" id="modalTitle">Modal</div>
-  <div class="modal-body" id="modalBody"></div>
-  <div class="modal-foot">
-    <div class="spacer"></div>
-    <button id="modalCancel" class="btn btn-secondary btn-mini">취소</button>
-    <button id="modalOk" class="btn btn-primary btn-mini">확인</button>
-  </div>
-</div></div>
-
-<div class="app-shell">
-  <aside class="rail">
-    <div class="brand-card">
-      <div class="brand-eyebrow">Server Console</div>
-      <div class="brand-title">Tunneler</div>
-      <div class="rail-copy">관리 항목을 왼쪽에서 선택하고, 활성 터널은 메인 대시보드에서 관리합니다.</div>
-    </div>
-    <nav class="rail-nav">
-      <button class="rail-link active" data-section="overviewSection">메인 대시보드</button>
-      <button class="rail-link" data-section="accessSection">대시보드 접근 제한</button>
-      <button class="rail-link" data-section="tokensSection">클라이언트 토큰</button>
-      <button class="rail-link" data-section="scheduleSection">접속 허용 시간대</button>
-      <button class="rail-link" data-section="denySection">전역 접근 차단</button>
-      <button class="rail-link" data-section="botSection">봇 / 크롤러 차단</button>
-      <button class="rail-link" data-section="bandwidthSection">실시간 대역폭</button>
-      <button class="rail-link" data-section="logsSection">로그 아카이브</button>
-    </nav>
-  </aside>
-
-  <main class="workspace">
-    <section class="hero">
-      <div>
-        <h1>Tunneler Server Admin Dashboard</h1>
-        <div class="hero-meta">
-          <span class="pill">활성 서브도메인 <strong id="statSubs">-</strong></span>
-          <span class="pill">실시간 터널 <strong id="bwSubs">0</strong></span>
-        </div>
-      </div>
-      <div class="hero-actions">
-        <button id="openAgg" class="btn btn-primary">집계 / 제한</button>
-        <button id="prevLogsBtn" class="btn btn-secondary">이전 로그 보기</button>
-        <button id="refreshBtn" class="btn btn-ghost">수동 새로고침</button>
-        <a href="/logout" class="btn btn-secondary">로그아웃</a>
-      </div>
-    </section>
-
-    <section class="top-strip">
-      <div class="stat-card range-card">
-        <div class="label">Port Range</div>
-        <div class="value" id="rangeInfo">-</div>
-      </div>
-      <div class="stat-card">
-        <div class="label">Server Clock</div>
-        <div class="value" id="serverClock">-</div>
-      </div>
-      <div class="stat-card">
-        <div class="label">Live Throughput</div>
-        <div class="throughput-line">
-          <span>In <strong id="totalIn">0 B/s</strong></span>
-          <span>Out <strong id="totalOut">0 B/s</strong></span>
-        </div>
-      </div>
-    </section>
-
-    <section id="overviewSection" class="content-section">
-      <section class="stats-grid" id="stats">
-        <div class="stat-card"><div class="label">TCP 포트 수</div><div class="value" id="statTCP">-</div></div>
-        <div class="stat-card"><div class="label">UDP 포트 수</div><div class="value" id="statUDP">-</div></div>
-        <div class="stat-card"><div class="label">현재 접속 IP</div><div class="value" id="statLiveIps">0</div></div>
-        <div class="stat-card"><div class="label">운영 토큰 수</div><div class="value" id="statTokens">0</div></div>
-        <div class="stat-card"><div class="label">전역 차단 규칙</div><div class="value" id="statGlobalDeny">0</div></div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h2>활성 터널</h2>
-          </div>
-        </div>
-        <div id="list" class="tunnel-grid"></div>
-      </section>
-    </section>
-
-    <section id="accessSection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>대시보드 접근 제한</h3>
-            <p>허용할 IP 또는 CIDR만 입력합니다. 비워두면 제한이 없습니다.</p>
-          </div>
-        </div>
-        <div class="field">
-          <label for="ipAllow">허용 목록</label>
-          <input id="ipAllow" placeholder="예: 1.2.3.4, 10.0.0.0/24"/>
-        </div>
-        <div class="panel-actions" style="margin-top:14px">
-          <button id="saveIp" class="btn btn-primary btn-mini">저장</button>
-        </div>
-      </section>
-    </section>
-
-    <section id="tokensSection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>클라이언트 토큰</h3>
-            <p>화이트리스트를 저장하고 즉시 무효화할 수 있습니다.</p>
-          </div>
-        </div>
-        <div class="field">
-          <label for="tokens">토큰 목록</label>
-          <input id="tokens" placeholder="예: AAA, BBB, TEAM-ALPHA"/>
-        </div>
-        <div class="panel-actions" style="margin-top:14px">
-          <button id="saveTok" class="btn btn-primary btn-mini">토큰 저장</button>
-        </div>
-        <div style="margin-top:16px">
-          <div class="subtle" style="margin-bottom:10px;font-size:13px">마지막 사용 내역 / 빠른 무효화</div>
-          <div id="tokMeta"></div>
-        </div>
-      </section>
-    </section>
-
-    <section id="scheduleSection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>접속 허용 시간대</h3>
-            <p>전역 정책입니다. 비워두면 24시간 허용됩니다.</p>
-          </div>
-        </div>
-        <div id="schList" class="schedule-row"></div>
-        <div class="panel-actions" style="margin-top:14px">
-          <button id="saveSch" class="btn btn-secondary btn-mini">시간대 편집</button>
-        </div>
-      </section>
-    </section>
-
-    <section id="denySection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>전역 접근 차단</h3>
-            <p>모든 터널에 공통 적용되는 외부 접근 IP/CIDR 차단 규칙입니다.</p>
-          </div>
-        </div>
-        <div class="form-grid">
-          <div class="field">
-            <label for="denyRuleInput">새 차단 규칙</label>
-            <input id="denyRuleInput" placeholder="예: 203.0.113.5, 10.0.0.0/8"/>
-          </div>
-          <div class="field">
-            <label for="denySearchInput">등록 규칙 검색</label>
-            <input id="denySearchInput" placeholder="IP 또는 CIDR 검색"/>
-          </div>
-        </div>
-        <div class="panel-actions" style="margin-top:14px">
-          <button id="addDenyBtn" class="btn btn-danger btn-mini">전역 차단 추가</button>
-          <button id="denySearchBtn" class="btn btn-ghost btn-mini">검색</button>
-        </div>
-        <div id="globalDenyList" style="margin-top:16px"></div>
-      </section>
-    </section>
-
-    <section id="botSection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>봇 / 크롤러 차단</h3>
-            <p>HTTP User-Agent와 다중 포트/경로 스캔 패턴을 기준으로 HTTP, TCP, UDP 모두 차단합니다.</p>
-          </div>
-        </div>
-        <div class="field" style="margin-bottom:10px">
-          <label><input id="botBlockEnabled" type="checkbox" style="width:auto;margin-right:8px"> 봇 차단 활성화</label>
-        </div>
-        <div class="field">
-          <label><input id="botBlockEmptyUa" type="checkbox" style="width:auto;margin-right:8px"> 빈 User-Agent 즉시 차단(HTTP)</label>
-        </div>
-        <div class="field">
-          <label for="botRules">차단 키워드</label>
-          <textarea id="botRules" placeholder="한 줄에 하나씩 입력"></textarea>
-        </div>
-        <div class="panel-actions" style="margin-top:14px">
-          <button id="saveBot" class="btn btn-secondary btn-mini">봇 차단 저장</button>
-        </div>
-      </section>
-    </section>
-
-    <section id="bandwidthSection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>실시간 대역폭</h3>
-            <p>초당 In / Out 트래픽을 터널별로 집계합니다.</p>
-          </div>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="bw-table">
-            <thead>
-              <tr><th>Subdomain</th><th>In</th><th>Out</th></tr>
-            </thead>
-            <tbody id="bwBody"></tbody>
-          </table>
-        </div>
-      </section>
-    </section>
-
-    <section id="logsSection" class="content-section hidden">
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>로그 아카이브</h3>
-            <p>기본은 tail 미리보기만 빠르게 로드하고, 필요할 때 전체 로그를 다시 읽습니다.</p>
-          </div>
-          <div class="panel-actions">
-            <select id="logSel" class="field" style="min-width:220px;padding:0">
-              <option value="">로그 선택</option>
-            </select>
-            <button id="loadSel" class="btn btn-secondary btn-mini">선택 로그 보기</button>
-            <button id="clearLog" class="btn btn-ghost btn-mini">실시간 로그 지우기</button>
-          </div>
-        </div>
-        <pre id="logs"></pre>
-      </section>
-    </section>
-
-    <div class="footer-note">
-      <div>rhkr8521 Tunneler Admin ERP Console</div>
-      <div>© rhkr8521</div>
-    </div>
-  </main>
-</div>
-
-<script>
-const UI_LANG = ((navigator.language || navigator.userLanguage || 'en').toLowerCase().startsWith('ko')) ? 'ko' : 'en';
-document.documentElement.lang = UI_LANG;
-let ws;
-let lastSnapshot = null;
-let lastBandwidth = {items:{}, total:{tx:0, rx:0}};
-let snapshotWaiters = [];
-let globalDenyState = {page:1, query:''};
-let registrationAlertQueue = [];
-let registrationAlertActive = false;
-let activeRegistrationAlertId = '';
-let modalReturnStack = [];
-let modalJumping = false;
-const UI_TEXT_EN = {
-  '관리 항목을 왼쪽에서 선택하고, 활성 터널은 메인 대시보드에서 관리합니다.': 'Choose a section on the left and manage active tunnels from the main dashboard.',
-  '메인 대시보드': 'Main Dashboard',
-  '대시보드 접근 제한': 'Dashboard Access Control',
-  '클라이언트 토큰': 'Client Tokens',
-  '접속 허용 시간대': 'Allowed Access Schedule',
-  '전역 접근 차단': 'Global Access Blocks',
-  '봇 / 크롤러 차단': 'Bot / Crawler Blocking',
-  '실시간 대역폭': 'Live Throughput',
-  '로그 아카이브': 'Log Archive',
-  '활성 서브도메인': 'Active Subdomains',
-  '실시간 터널': 'Live Tunnels',
-  '집계 / 제한': 'Stats / Limits',
-  '이전 로그 보기': 'Load Logs',
-  '수동 새로고침': 'Refresh',
-  '로그아웃': 'Logout',
-  'TCP 포트 수': 'TCP Ports',
-  'UDP 포트 수': 'UDP Ports',
-  '현재 접속 IP': 'Active IPs',
-  '운영 토큰 수': 'Active Tokens',
-  '전역 차단 규칙': 'Global Block Rules',
-  '활성 터널': 'Active Tunnels',
-  '현재 연결된 클라이언트가 없습니다. 클라이언트가 다시 연결되면 여기서 포트와 IP를 바로 제어할 수 있습니다.': 'No connected clients right now. When a client reconnects, you can manage its ports and IPs here.',
-  '허용할 IP 또는 CIDR만 입력합니다. 비워두면 제한이 없습니다.': 'Enter allowed IPs or CIDR ranges only. Leave empty for no restriction.',
-  '허용 목록': 'Allow List',
-  '저장': 'Save',
-  '화이트리스트를 저장하고 즉시 무효화할 수 있습니다.': 'Save the whitelist and revoke tokens immediately.',
-  '토큰 목록': 'Token List',
-  '마지막 사용 내역 / 빠른 무효화': 'Last Seen / Quick Revoke',
-  '전역 정책입니다. 비워두면 24시간 허용됩니다.': 'Global policy. Leave empty to allow access 24/7.',
-  '시간대 편집': 'Edit Schedule',
-  '모든 터널에 공통 적용되는 외부 접근 IP/CIDR 차단 규칙입니다.': 'Global external IP/CIDR block rules applied to every tunnel.',
-  '새 차단 규칙': 'New Block Rule',
-  '등록 규칙 검색': 'Search Rules',
-  '전역 차단 추가': 'Add Global Block',
-  '검색': 'Search',
-  'HTTP User-Agent와 다중 포트/경로 스캔 패턴을 기준으로 HTTP, TCP, UDP 모두 차단합니다.': 'Blocks HTTP, TCP, and UDP traffic using HTTP User-Agent and multi-port/path scan patterns.',
-  '봇 차단 활성화': 'Enable Bot Blocking',
-  '빈 User-Agent 즉시 차단(HTTP)': 'Immediately Block Empty User-Agent (HTTP)',
-  '차단 키워드': 'Block Keywords',
-  '봇 차단 저장': 'Save Bot Rules',
-  '초당 In / Out 트래픽을 터널별로 집계합니다.': 'Shows per-tunnel In / Out traffic per second.',
-  '기본은 tail 미리보기만 빠르게 로드하고, 필요할 때 전체 로그를 다시 읽습니다.': 'Loads a fast tail preview by default and only reads the full log when needed.',
-  '로그 선택': 'Select Log',
-  '선택 로그 보기': 'Open Selected Log',
-  '실시간 로그 지우기': 'Clear Live Logs',
-  '연결 상태와 제어 기능을 한 곳에서 관리합니다.': 'Manage connection state and controls in one place.',
-  '제어 작업': 'Actions',
-  '버튼을 분리해두지 않고 이 모달에서 일괄 제어합니다.': 'All controls are grouped in this modal.',
-  '제한': 'Limits',
-  '대역폭 제한 저장': 'Save Bandwidth Limits',
-  '시간대': 'Schedule',
-  '허용 시간대 설정': 'Configure Access Schedule',
-  '포트 관리': 'Port Management',
-  '추가 / 삭제 즉시 반영': 'Add or Remove Immediately',
-  '접속 IP': 'Connected IPs',
-  '실시간 차단 / 해제': 'Block or Unblock Immediately',
-  '재연결': 'Restart',
-  '클라이언트 프로그램 재시작': 'Restart the Client Program',
-  '현재 세션만 대기 상태 전환': 'Put Only the Current Session on Hold',
-  '현재 포트': 'Current Ports',
-  '포트 관리에서 추가/삭제하면 연결 중인 클라이언트에도 즉시 전달됩니다.': 'Port changes are sent to the connected client immediately.',
-  '등록된 TCP 포트가 없습니다.': 'No TCP ports registered.',
-  '등록된 UDP 포트가 없습니다.': 'No UDP ports registered.',
-  '실시간 포트 관리': 'Live Port Management',
-  '추가 또는 삭제하면 연결 중인 클라이언트에 즉시 전달되고, 재연결 이후에도 서버 상태가 유지됩니다.': 'Changes are sent to the connected client immediately and remain after reconnect.',
-  '삭제 후 숨김 유지 중인 클라이언트 포트:': 'Client-defined ports kept hidden after removal:',
-  '서버 등록 포트': 'Server-managed Port',
-  '클라이언트 등록 포트': 'Client-managed Port',
-  '새 포트 추가': 'Add New Port',
-  '클라이언트 내부 대상과 서버 공개 포트를 함께 등록합니다.': 'Register the client target and public server port together.',
-  '프로토콜': 'Protocol',
-  '매핑 이름': 'Mapping Name',
-  '클라이언트 내부 호스트': 'Client Internal Host',
-  '클라이언트 내부 포트': 'Client Internal Port',
-  '서버 공개 포트(선택)': 'Public Server Port (Optional)',
-  '비워두면 자동 할당': 'Leave empty to auto-assign',
-  '안내': 'Note',
-  '삭제는 현재 클라이언트에도 제거 명령을 보내고, 추가는 즉시 새 리스너를 연결합니다.': 'Deleting sends a removal command to the client, and adding attaches a new listener immediately.',
-  '포트 추가': 'Add Port',
-  '현재 접속 중 IP': 'Current Connected IPs',
-  '차단하면 해당 IP의 현재 TCP/UDP 연결을 즉시 종료합니다.': 'Blocking immediately closes current TCP/UDP sessions for that IP.',
-  '최근 접속 히스토리': 'Recent Access History',
-  '날짜를 선택하면 해당 날짜의 접속 IP 목록을 별도 모달에서 페이지 단위로 확인합니다.': "Select a date to view that day's IP list in a paginated modal.",
-  '최근 접속 IP 검색': 'Search Recent IPs',
-  '현재 차단 목록': 'Current Block List',
-  '검색과 페이지 이동으로 길어진 차단 목록을 정리해서 확인합니다.': 'Use search and pagination to manage long block lists.',
-  '현재 이 터널에 연결 중인 IP': 'Currently connected to this tunnel',
-  '세션 상세': 'Session Details',
-  '즉시 차단': 'Block Now',
-  '차단 해제': 'Unblock',
-  '전역 차단': 'Global Block',
-  '전역 해제': 'Global Unblock',
-  '기록 없음': 'No History',
-  '기록 일수': 'Days with History',
-  '이전 달': 'Previous Month',
-  '다음 달': 'Next Month',
-  '차단 IP 검색': 'Search Blocked IPs',
-  '이 터널 전용 차단 규칙': 'Tunnel-only Block Rule',
-  '검색할 IP를 입력하세요.': 'Enter an IP to search.',
-  '최근 접속 검색 결과': 'Recent Access Search Results',
-  '선택한 날짜의 접속 IP를 페이지 단위로 확인합니다.': 'Review IPs for the selected date with pagination.',
-  '최근 접속 기록에서 IP를 검색합니다.': 'Search IPs in recent access history.',
-  '조건에 맞는 접속 기록이 없습니다.': 'No access records match the current filter.',
-  '집계를 볼 활성 터널이 없습니다.': 'No active tunnel is available for stats.',
-  '대상 서브도메인': 'Target Subdomain',
-  '단축 버튼 / 보기': 'Shortcuts / View',
-  '집계 보기': 'View Stats',
-  '제한 설정': 'Set Limits',
-  '그래프': 'Charts',
-  '표(숫자)': 'Table',
-  '일간(최근 30)': 'Daily (Last 30)',
-  '주간(최근 20)': 'Weekly (Last 20)',
-  '월간(최근 12)': 'Monthly (Last 12)',
-  '기간': 'Period',
-  '단위: 숫자+접미사(B/KB/MB/GB/TB). 비워두면 제한 없음.': 'Use number+unit (B/KB/MB/GB/TB). Leave empty for no limit.',
-  '일간': 'Daily',
-  '주간': 'Weekly',
-  '월간': 'Monthly',
-  '설정 없음 (24시간 허용)': 'No Schedule Configured (24h Allowed)',
-  '등록된 전역 차단 규칙이 없습니다.': 'No global block rules registered.',
-  '모든 터널에 공통 적용되는 전역 차단 규칙': 'Global block rule applied to all tunnels',
-  '해제': 'Remove',
-  '확인': 'Confirm',
-  '취소': 'Cancel',
-  '닫기': 'Close',
-  '선택된 로그가 없습니다.': 'No log is selected.',
-  '로그 로드 완료': 'Log loaded.',
-  '표시할 로그가 없습니다.': 'No logs to display.',
-  '시간대 정책을 저장했습니다.': 'Schedule saved.',
-  '집계 로드 완료': 'Stats loaded.',
-  '제한이 저장되었습니다.': 'Limits saved.',
-  '접근 허용 목록을 저장했습니다.': 'Allow list saved.',
-  '토큰 목록을 저장했습니다.': 'Token list saved.',
-  '전역 차단 규칙을 저장했습니다.': 'Global block rules saved.',
-  '전역 차단 규칙을 해제했습니다.': 'Global block rule removed.',
-  '봇 차단 정책을 저장했습니다.': 'Bot blocking rules saved.',
-  '실시간 로그를 비웠습니다.': 'Live logs cleared.',
-  'WS 스냅샷을 다시 요청했습니다.': 'Requested a fresh WS snapshot.',
-  '클라이언트 재시작을 요청했습니다.': 'Client restart requested.',
-  '클라이언트를 연결 해제 상태로 전환했습니다.': 'Client switched to disconnected hold mode.',
-  '클라이언트 등록 오류': 'Client Registration Error',
-  '등록이 거부되어 현재 대시보드에 터널이 생성되지 않았습니다.': 'Registration was rejected, so no tunnel was created on the dashboard.',
-  '입력한 서브도메인': 'Submitted Subdomain',
-  '사유 코드:': 'Reason Code:',
-  '(비어 있음)': '(empty)',
-  '서브도메인': 'Subdomain',
-  '시간': 'Time',
-};
-const UI_REGEX_EN = [
-  [/^로그인 실패: (.+)$/u, (_, detail) => `Login failed: ${detail}`],
-  [/^(.+) [/] (\d+) 페이지$/u, (_, page, total) => `Page ${page} / ${total}`],
-  [/^터널 관리 \((.+)\)$/u, (_, value) => `Tunnel Management (${value})`],
-  [/^포트 관리 \((.+)\)$/u, (_, value) => `Port Management (${value})`],
-  [/^접속 IP \((.+)\)$/u, (_, value) => `Connected IPs (${value})`],
-  [/^세션 상세 \((.+)\)$/u, (_, value) => `Session Details (${value})`],
-  [/^접속 기록 \((.+)\)$/u, (_, value) => `Access History (${value})`],
-  [/^접속 기록 검색 \((.+)\)$/u, (_, value) => `Access History Search (${value})`],
-  [/^대역폭 제한 \((.+)\)$/u, (_, value) => `Bandwidth Limits (${value})`],
-  [/^시간대 설정 \((.+)\)$/u, (_, value) => `Schedule Settings (${value})`],
-  [/^대역폭 집계[/]제한$/u, () => 'Bandwidth Stats / Limits'],
-  [/^(.+) 전역 차단 규칙을 해제할까요\?$/u, (_, rule) => `Remove global block rule ${rule}?`],
-  [/^(.+) 클라이언트를 재시작할까요\?$/u, (_, sub) => `Restart client ${sub}?`],
-  [/^(.+) 클라이언트를 현재 세션에서 대기 상태로 전환할까요\?$/u, (_, sub) => `Put client ${sub} into hold mode for the current session?`],
-  [/^다시 붙이려면 클라이언트 재부팅 또는 재연결 버튼 사용이 필요합니다\.$/u, () => 'To reconnect, reboot the client or use the restart button.'],
-  [/^(.+) 를 차단하고 현재 연결을 즉시 종료할까요\?$/u, (_, ip) => `Block ${ip} and close its current connections immediately?`],
-  [/^(.+) 를 전역 차단할까요\?$/u, (_, ip) => `Globally block ${ip}?`],
-  [/^모든 터널에서 즉시 연결이 차단됩니다\.$/u, () => 'Connections will be blocked immediately across all tunnels.'],
-  [/^(.+) (TCP|UDP) 포트를 삭제할까요\?$/u, (_, name, proto) => `Delete ${name} ${proto} port?`],
-  [/^현재 연결된 클라이언트에도 즉시 제거 명령을 보냅니다\.$/u, () => 'A remove command will also be sent to the connected client immediately.'],
-  [/^해당 토큰을 즉시 무효화할까요\?$/u, () => 'Revoke this token immediately?'],
-  [/^(.+) 를 차단했습니다\.$/u, (_, ip) => `Blocked ${ip}.`],
-  [/^(.+) 차단을 해제했습니다\.$/u, (_, ip) => `Unblocked ${ip}.`],
-  [/^(.+) 를 전역 차단했습니다\.$/u, (_, ip) => `Globally blocked ${ip}.`],
-  [/^(.+) 전역 차단을 해제했습니다\.$/u, (_, ip) => `Removed global block for ${ip}.`],
-  [/^IP 차단 실패: (.+)$/u, (_, reason) => `IP block failed: ${reason}`],
-  [/^차단 해제 실패: (.+)$/u, (_, reason) => `Unblock failed: ${reason}`],
-  [/^전역 차단 실패: (.+)$/u, (_, reason) => `Global block failed: ${reason}`],
-  [/^전역 차단 해제 실패: (.+)$/u, (_, reason) => `Global unblock failed: ${reason}`],
-  [/^포트 삭제 실패: (.+)$/u, (_, reason) => `Port removal failed: ${reason}`],
-  [/^포트 추가 실패: (.+)$/u, (_, reason) => `Port add failed: ${reason}`],
-  [/^(TCP|UDP) 포트 (\d+) 추가 완료$/u, (_, proto, port) => `${proto} port ${port} added.`],
-  [/^재연결 실패: (.+)$/u, (_, reason) => `Restart failed: ${reason}`],
-  [/^Disconnect 실패: (.+)$/u, (_, reason) => `Disconnect failed: ${reason}`],
-  [/^시간대 저장 실패: (.+)$/u, (_, reason) => `Schedule save failed: ${reason}`],
-  [/^전역 시간대 저장 실패: (.+)$/u, (_, reason) => `Global schedule save failed: ${reason}`],
-  [/^제한 저장 실패: (.+)$/u, (_, reason) => `Limit save failed: ${reason}`],
-  [/^허용 목록 저장 실패: (.+)$/u, (_, reason) => `Allow list save failed: ${reason}`],
-  [/^토큰 저장 실패: (.+)$/u, (_, reason) => `Token save failed: ${reason}`],
-  [/^전역 차단 저장 실패: (.+)$/u, (_, reason) => `Global block save failed: ${reason}`],
-  [/^전역 차단 해제 실패: (.+)$/u, (_, reason) => `Global unblock failed: ${reason}`],
-  [/^봇 차단 저장 실패: (.+)$/u, (_, reason) => `Bot blocking save failed: ${reason}`],
-  [/^로그 초기화 실패: (.+)$/u, (_, reason) => `Failed to clear live logs: ${reason}`],
-  [/^로그 로드 실패: (.+)$/u, (_, reason) => `Log load failed: ${reason}`],
-  [/^클라이언트 등록 오류가 감지되었습니다\.$/u, () => 'A client registration error was detected.'],
-  [/^토큰을 무효화했습니다\.$/u, () => 'Token revoked.'],
-  [/^토큰을 무효화했습니다\. 연결 (\d+)건을 종료했습니다\.$/u, (_, count) => `Token revoked. Closed ${count} connection(s).`],
-];
-function translateUiText(value){
-  if(UI_LANG === 'ko') return String(value ?? '');
-  const raw = String(value ?? '');
-  const trimmed = raw.trim();
-  if(!trimmed) return raw;
-  let next = UI_TEXT_EN[trimmed] || trimmed;
-  for(const [pattern, replacer] of UI_REGEX_EN){
-    if(pattern.test(next)){
-      next = next.replace(pattern, replacer);
-      break;
-    }
-  }
-  return raw.replace(trimmed, next);
-}
-function localizeElement(root){
-  if(UI_LANG === 'ko' || !root) return;
-  const base = root.nodeType === Node.ELEMENT_NODE ? root : root.parentElement;
-  if(base && base.nodeType === Node.ELEMENT_NODE && !['SCRIPT','STYLE','PRE','CODE','TEXTAREA'].includes(base.tagName)){
-    if(base.hasAttribute('placeholder')){
-      base.setAttribute('placeholder', translateUiText(base.getAttribute('placeholder')));
-    }
-    if(base.hasAttribute('title')){
-      base.setAttribute('title', translateUiText(base.getAttribute('title')));
-    }
-  }
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const nodes = [];
-  while(walker.nextNode()) nodes.push(walker.currentNode);
-  nodes.forEach(node=>{
-    const parent = node.parentElement;
-    if(!parent || ['SCRIPT','STYLE','PRE','CODE','TEXTAREA'].includes(parent.tagName)) return;
-    node.textContent = translateUiText(node.textContent);
-  });
-  if(root.querySelectorAll){
-    root.querySelectorAll('[placeholder],[title]').forEach(el=>{
-      if(el.hasAttribute('placeholder')){
-        el.setAttribute('placeholder', translateUiText(el.getAttribute('placeholder')));
-      }
-      if(el.hasAttribute('title')){
-        el.setAttribute('title', translateUiText(el.getAttribute('title')));
-      }
-    });
-  }
-}
-function startLocalizationObserver(){
-  if(UI_LANG === 'ko' || !document.body || window.__tunnelerLocalizationObserver) return;
-  const observer = new MutationObserver(records=>{
-    records.forEach(record=>{
-      record.addedNodes.forEach(node=>{
-        if(node.nodeType === Node.TEXT_NODE){
-          if(node.parentElement && !['SCRIPT','STYLE','PRE','CODE','TEXTAREA'].includes(node.parentElement.tagName)){
-            node.textContent = translateUiText(node.textContent);
-          }
-          return;
-        }
-        if(node.nodeType === Node.ELEMENT_NODE){
-          localizeElement(node);
-        }
-      });
-    });
-  });
-  observer.observe(document.body, {childList:true, subtree:true});
-  window.__tunnelerLocalizationObserver = observer;
-}
-const seenRegistrationAlerts = new Set((()=>{
-  try{
-    const raw = JSON.parse(sessionStorage.getItem('tunneler_seen_registration_alerts') || '[]');
-    return Array.isArray(raw) ? raw : [];
-  }catch(err){
-    return [];
-  }
-})());
-
-/* ===== 토스트/모달 유틸 ===== */
-function showToast(msg, type='info', ms=2200){
-  const t = document.createElement('div');
-  t.className = 'toast';
-  if(type==='ok'){ t.style.background='#065f46'; t.style.color='#ecfdf5'; }
-  if(type==='warn'){ t.style.background='#78350f'; t.style.color='#fef3c7'; }
-  if(type==='err'){ t.style.background='#7f1d1d'; t.style.color='#fee2e2'; }
-  t.textContent = translateUiText(msg);
-  document.getElementById('toast').appendChild(t);
-  setTimeout(()=>{ t.remove(); }, ms);
-}
-function settleModalTransition(result){
-  if(modalJumping) return;
-  const reopen = modalReturnStack.pop();
-  if(result === false && typeof reopen === 'function'){
-    setTimeout(reopen, 40);
-  }
-}
-function confirmAsync(message){
-  return new Promise((resolve)=>{
-    const ov = document.getElementById('modalOverlay');
-    document.getElementById('modalTitle').textContent = translateUiText('확인');
-    document.getElementById('modalBody').innerHTML = `<div class="text-slate-700">${message}</div>`;
-    const ok = document.getElementById('modalOk');
-    const no = document.getElementById('modalCancel');
-    ok.textContent = translateUiText('확인');
-    no.textContent = translateUiText('취소');
-    const close = (result) => { ov.style.display='none'; ok.onclick=null; no.onclick=null; settleModalTransition(result); }
-    ok.onclick = ()=>{ resolve(true); close(true); }
-    no.onclick = ()=>{ resolve(false); close(false); }
-    ov.style.display='flex';
-    localizeElement(ov);
-  });
-}
-function openCustomModal(title, html, okLabel='저장'){
-  return new Promise((resolve)=>{
-    const ov = document.getElementById('modalOverlay');
-    document.getElementById('modalTitle').textContent = translateUiText(title);
-    document.getElementById('modalBody').innerHTML = html;
-    const ok = document.getElementById('modalOk'); ok.textContent = translateUiText(okLabel);
-    const no = document.getElementById('modalCancel');
-    no.textContent = translateUiText('취소');
-    const close = (result) => { ov.style.display='none'; ok.onclick=null; no.onclick=null; settleModalTransition(result); }
-    ok.onclick = ()=>{ resolve(true); close(true); }
-    no.onclick = ()=>{ resolve(false); close(false); }
-    ov.style.display='flex';
-    localizeElement(ov);
-  });
-}
-function openNoticeModal(title, html, okLabel='확인'){
-  return new Promise((resolve)=>{
-    const ov = document.getElementById('modalOverlay');
-    document.getElementById('modalTitle').textContent = translateUiText(title);
-    document.getElementById('modalBody').innerHTML = html;
-    const ok = document.getElementById('modalOk');
-    const no = document.getElementById('modalCancel');
-    ok.textContent = translateUiText(okLabel);
-    no.style.display = 'none';
-    const close = (result)=>{
-      ov.style.display='none';
-      ok.onclick=null;
-      no.onclick=null;
-      no.style.display = '';
-      settleModalTransition(result);
-    };
-    ok.onclick = ()=>{ resolve(true); close(true); };
-    no.onclick = ()=>{ resolve(false); close(false); };
-    ov.style.display='flex';
-    localizeElement(ov);
-  });
-}
-function closeActiveModal(){
-  const cancelBtn = document.getElementById('modalCancel');
-  if(cancelBtn && typeof cancelBtn.onclick === 'function'){
-    cancelBtn.onclick();
-    return;
-  }
-  document.getElementById('modalOverlay').style.display = 'none';
-}
-function jumpFromModal(next, returnTo){
-  if(typeof returnTo === 'function'){
-    modalReturnStack.push(returnTo);
-  }
-  modalJumping = true;
-  closeActiveModal();
-  setTimeout(async ()=>{
-    modalJumping = false;
-    try{
-      await next();
-    }catch(err){
-      const reopen = modalReturnStack.pop();
-      if(typeof reopen === 'function'){
-        setTimeout(reopen, 40);
-      }
-      showToast(err && err.message ? err.message : 'request_failed', 'err', 2800);
-    }
-  }, 40);
-}
-function switchSection(sectionId){
-  document.querySelectorAll('.content-section').forEach(section=>{
-    section.classList.toggle('hidden', section.id !== sectionId);
-  });
-  document.querySelectorAll('.rail-link').forEach(link=>{
-    link.classList.toggle('active', link.dataset.section === sectionId);
-  });
-}
-
-/* ===== API 헬퍼 ===== */
-async function api(path, opts={}){
-  const r = await fetch(path, opts);
-  if(r.status === 401){
-    location.href = '/login';
-    throw new Error('unauthorized');
-  }
-  const ct = r.headers.get('content-type') || '';
-  const payload = ct.includes('application/json') ? await r.json() : await r.text();
-  if(!r.ok){
-    const reason = typeof payload === 'string' ? payload : (payload.reason || payload.message || 'request_failed');
-    throw new Error(reason);
-  }
-  return payload;
-}
-
-/* ===== 포맷 ===== */
-function escapeHtml(value){
-  return String(value ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-function formatRate(bytesPerSec){
-  const b = Number(bytesPerSec||0);
-  if(b < 1024) return `${b.toFixed(0)} B/s`;
-  const kb = b / 1024;
-  if(kb < 1024) return `${kb.toFixed(2)} KB/s`;
-  const mb = kb / 1024;
-  return `${mb.toFixed(2)} MB/s`;
-}
-function formatBytes(b){
-  b = Number(b||0);
-  const units = ['B','KB','MB','GB','TB'];
-  let i=0;
-  while(b>=1024 && i<units.length-1){ b/=1024; i++; }
-  return `${b.toFixed(i?2:0)} ${units[i]}`;
-}
-function maskToken(token){
-  const value = String(token || '');
-  if(!value) return '-';
-  if(value.length <= 10) return value;
-  return `${value.slice(0,4)}...${value.slice(-4)}`;
-}
-function registrationIssueLabel(issue){
-  const labels = {
-    missing_name: '이름이 비어 있습니다.',
-    invalid_name: '이름은 영문/숫자/밑줄만 사용할 수 있고 숫자로 시작할 수 없습니다.',
-    duplicate_name: '같은 이름이 중복되어 있습니다.',
-  };
-  return labels[issue] || issue || '알 수 없는 오류';
-}
-function renderRegistrationAlert(alert){
-  const details = alert.details || {};
-  const blocks = [];
-  if(Object.prototype.hasOwnProperty.call(details, 'subdomain')){
-    blocks.push(`
-      <div class="mapping-row">
-        <div class="mapping-meta">
-          <strong>입력한 서브도메인</strong>
-          <span>${escapeHtml(details.subdomain || '(비어 있음)')}</span>
-        </div>
-      </div>`);
-  }
-  ['tcp','udp'].forEach(proto=>{
-    const items = Array.isArray(details[proto]) ? details[proto] : [];
-    if(!items.length) return;
-    blocks.push(`
-      <div class="mapping-block">
-        <h4>${proto.toUpperCase()} 매핑 오류</h4>
-        <div class="mapping-list">
-          ${items.map(item=>`
-            <div class="mapping-row">
-              <div class="mapping-meta">
-                <strong>${escapeHtml(item.name || '(비어 있음)')}</strong>
-                <span>${escapeHtml(registrationIssueLabel(item.issue))}</span>
-              </div>
-            </div>
-          `).join('')}
-        </div>
-      </div>`);
-  });
-  return `
-    <div class="modal-stack">
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>${escapeHtml(alert.message || '클라이언트 등록 오류')}</h3>
-            <p>등록이 거부되어 현재 대시보드에 터널이 생성되지 않았습니다.</p>
-          </div>
-        </div>
-        <div class="meta-row">
-          <span class="pill">서브도메인 ${escapeHtml(alert.subdomain || '-')}</span>
-          <span class="pill">IP ${escapeHtml(alert.peer_ip || '-')}</span>
-          <span class="pill">토큰 ${escapeHtml(maskToken(alert.token))}</span>
-          <span class="pill">시간 ${escapeHtml(String(alert.at || '').replace('T',' '))}</span>
-        </div>
-        <div class="field-help" style="margin-top:14px">사유 코드: ${escapeHtml(alert.reason || '-')}</div>
-      </section>
-      ${blocks.join('')}
-    </div>`;
-}
-function persistSeenRegistrationAlerts(){
-  try{
-    const items = Array.from(seenRegistrationAlerts).slice(-120);
-    sessionStorage.setItem('tunneler_seen_registration_alerts', JSON.stringify(items));
-  }catch(err){}
-}
-function enqueueRegistrationAlerts(alerts){
-  const now = Date.now();
-  (alerts || []).forEach(alert=>{
-    if(!alert || !alert.id) return;
-    if(seenRegistrationAlerts.has(alert.id)) return;
-    if(activeRegistrationAlertId === alert.id) return;
-    if(registrationAlertQueue.some(item => item.id === alert.id)) return;
-    const at = Date.parse(alert.at || '');
-    if(Number.isFinite(at) && now - at > 15 * 60 * 1000) return;
-    registrationAlertQueue.push(alert);
-  });
-  registrationAlertQueue.sort((a,b)=> String(a.at || '').localeCompare(String(b.at || '')));
-  flushRegistrationAlertQueue();
-}
-async function flushRegistrationAlertQueue(){
-  if(registrationAlertActive || !registrationAlertQueue.length) return;
-  const overlay = document.getElementById('modalOverlay');
-  if(overlay && overlay.style.display === 'flex'){
-    setTimeout(flushRegistrationAlertQueue, 1200);
-    return;
-  }
-  registrationAlertActive = true;
-  const alert = registrationAlertQueue.shift();
-  activeRegistrationAlertId = alert && alert.id ? alert.id : '';
-  try{
-    await openNoticeModal('클라이언트 등록 오류', renderRegistrationAlert(alert), '확인');
-  }finally{
-    if(alert && alert.id){
-      seenRegistrationAlerts.add(alert.id);
-      persistSeenRegistrationAlerts();
-    }
-    activeRegistrationAlertId = '';
-    registrationAlertActive = false;
-    if(registrationAlertQueue.length){
-      setTimeout(flushRegistrationAlertQueue, 80);
-    }
-  }
-}
-function formatAxisBytes(b){
-  b = Number(b||0);
-  if(b === 0) return '0 B';
-  if(Math.abs(b) < 1024) return `${b.toFixed(0)} B`;
-  const units = ['KB','MB','GB','TB'];
-  let val = b / 1024;
-  let idx = 0;
-  while(Math.abs(val) >= 1024 && idx < units.length - 1){ val /= 1024; idx++; }
-  return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[idx]}`;
-}
-function formatLogMeta(meta){
-  if(!meta) return '';
-  const size = meta.size != null ? formatBytes(meta.size) : '';
-  const modified = meta.modified_at ? meta.modified_at.replace('T',' ') : '';
-  return [size, modified].filter(Boolean).join(' · ');
-}
-function currentGlobalDenyRules(){
-  return ((lastSnapshot && lastSnapshot.tunnel_ip_deny) || []).slice();
-}
-function isGlobalBlocked(ip){
-  return currentGlobalDenyRules().includes(ip);
-}
-function syncInputValue(id, value){
-  const el = document.getElementById(id);
-  if(!el || document.activeElement === el) return;
-  el.value = value;
-}
-function syncCheckboxValue(id, checked){
-  const el = document.getElementById(id);
-  if(!el || document.activeElement === el) return;
-  el.checked = Boolean(checked);
-}
-function formatMonthLabel(key){
-  const [year, month] = String(key || '').split('-').map(Number);
-  if(!year || !month) return key || '';
-  return `${year}.${String(month).padStart(2,'0')}`;
-}
-function monthKeyFromDate(date){
-  return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}`;
-}
-function parseMonthKey(key){
-  const [year, month] = String(key || '').split('-').map(Number);
-  return new Date(year || new Date().getFullYear(), (month || 1) - 1, 1);
-}
-function shiftMonth(key, diff){
-  const date = parseMonthKey(key);
-  date.setMonth(date.getMonth() + diff, 1);
-  return monthKeyFromDate(date);
-}
-function pagerPages(page, pages){
-  const nums = [];
-  if(pages <= 7){
-    for(let i=1;i<=pages;i+=1) nums.push(i);
-    return nums;
-  }
-  nums.push(1);
-  const start = Math.max(2, page - 1);
-  const end = Math.min(pages - 1, page + 1);
-  if(start > 2) nums.push('...');
-  for(let i=start;i<=end;i+=1) nums.push(i);
-  if(end < pages - 1) nums.push('...');
-  nums.push(pages);
-  return nums;
-}
-function renderPager(page, pages, group='default'){
-  return `
-    <div class="pager">
-      <div class="pager-info">${page} / ${pages} 페이지</div>
-      <div class="pager-controls">
-        ${pagerPages(page, pages).map(item=>{
-          if(item === '...'){
-            return `<span class="pill">...</span>`;
-          }
-          const active = item === page;
-          return `<button class="btn ${active ? 'btn-primary' : 'btn-ghost'} btn-mini" data-page-group="${group}" data-page-number="${item}">${item}</button>`;
-        }).join('')}
-      </div>
-    </div>`;
-}
-function renderBandwidthTable(payload = lastBandwidth){
-  const tbody = document.getElementById('bwBody');
-  if(!tbody) return;
-  const snapshotTunnels = (lastSnapshot && lastSnapshot.tunnels) || {};
-  const items = (payload && payload.items) || {};
-  const total = (payload && payload.total) || {tx:0, rx:0};
-  document.getElementById('totalIn').textContent = formatRate(total.rx || 0);
-  document.getElementById('totalOut').textContent = formatRate(total.tx || 0);
-  const subs = Array.from(new Set([...Object.keys(snapshotTunnels), ...Object.keys(items)])).sort();
-  tbody.innerHTML = '';
-  if(!subs.length){
-    tbody.innerHTML = `<tr><td colspan="3"><span class="subtle">표시할 터널이 없습니다.</span></td></tr>`;
-    return;
-  }
-  subs.forEach(sub=>{
-    const v = items[sub] || {tx:0, rx:0};
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${escapeHtml(sub)}</td><td>${formatRate(v.rx||0)}</td><td>${formatRate(v.tx||0)}</td>`;
-    tbody.appendChild(tr);
-  });
-}
-function resolveSnapshotWaiters(snapshot){
-  const waiters = snapshotWaiters.slice();
-  snapshotWaiters = [];
-  waiters.forEach(entry=>{
-    clearTimeout(entry.timer);
-    entry.resolve(snapshot);
-  });
-}
-function waitForSnapshot(timeout=2500){
-  return new Promise((resolve)=>{
-    const timer = setTimeout(()=> resolve(lastSnapshot), timeout);
-    snapshotWaiters.push({resolve, timer});
-  });
-}
-
-/* ===== 로그 목록 ===== */
-async function loadLogList(){
-  const d = await api('/api/logs/list');
-  const sel = document.getElementById('logSel'); sel.innerHTML='';
-  (d.files||[]).forEach(file=>{
-    const o=document.createElement('option');
-    o.value=file.name;
-    o.textContent=`${file.name} (${formatLogMeta(file)})`;
-    sel.appendChild(o);
-  });
-}
-async function loadLogListAndOpenFirst(){
-  const d = await api('/api/logs/list');
-  const sel = document.getElementById('logSel'); sel.innerHTML='';
-  (d.files||[]).forEach(file=>{
-    const o=document.createElement('option');
-    o.value=file.name;
-    o.textContent=`${file.name} (${formatLogMeta(file)})`;
-    sel.appendChild(o);
-  });
-  if ((d.files||[]).length > 0) {
-    sel.selectedIndex = 0;
-    const result = await api('/api/logs/get?fmt=json&mode=tail&lines=900&name='+encodeURIComponent(sel.value));
-    const pre=document.getElementById('logs');
-    pre.textContent = (result.truncated ? `[tail preview] ${formatLogMeta(result.meta)}\n\n` : '') + (result.text || '');
-    pre.scrollTop = pre.scrollHeight;
-    showToast('로그 로드 완료','ok');
-  } else {
-    showToast('표시할 로그가 없습니다.','warn');
-  }
-}
-
-/* ===== 스냅샷 ===== */
-function renderGlobalDenyList(){
-  const box = document.getElementById('globalDenyList');
-  if(!box) return;
-  syncInputValue('denySearchInput', globalDenyState.query);
-  const rules = currentGlobalDenyRules().slice().sort();
-  const filtered = rules.filter(rule => !globalDenyState.query || rule.toLowerCase().includes(globalDenyState.query.toLowerCase()));
-  const pageSize = 8;
-  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const page = Math.max(1, Math.min(pages, globalDenyState.page));
-  globalDenyState.page = page;
-  const pageItems = filtered.slice((page - 1) * pageSize, page * pageSize);
-  box.innerHTML = `
-    <div class="list-stack">
-      ${pageItems.length ? pageItems.map(rule=>`
-        <div class="mapping-row">
-          <div class="mapping-meta">
-            <strong>${escapeHtml(rule)}</strong>
-            <span>모든 터널에 공통 적용되는 전역 차단 규칙</span>
-          </div>
-          <div class="ip-actions">
-            <button class="btn btn-secondary btn-mini remove-global-deny-btn" data-rule="${escapeHtml(rule)}">해제</button>
-          </div>
-        </div>
-      `).join('') : '<div class="empty-state">등록된 전역 차단 규칙이 없습니다.</div>'}
-    </div>
-    ${renderPager(page, pages, 'global-deny')}`;
-  box.querySelectorAll('.remove-global-deny-btn').forEach(btn=>{
-    btn.onclick = async ()=>{
-      const rule = btn.getAttribute('data-rule');
-      const ok = await confirmAsync(`${escapeHtml(rule)} 전역 차단 규칙을 해제할까요?`);
-      if(!ok) return;
-      try{
-        await api('/api/admin/tunnel-ip-deny', {
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({deny: currentGlobalDenyRules().filter(item=> item !== rule)}),
-        });
-        showToast('전역 차단 규칙을 해제했습니다.','ok');
-      }catch(err){
-        showToast(`전역 차단 해제 실패: ${err.message}`,'err',2800);
-      }
-    };
-  });
-  box.querySelectorAll('[data-page-group="global-deny"]').forEach(btn=>{
-    btn.onclick = ()=>{
-      globalDenyState.page = Number(btn.getAttribute('data-page-number') || '1');
-      renderGlobalDenyList();
-    };
-  });
-}
-
-function applyDashboardSnapshot(d){
-  if(!d) return;
-  lastSnapshot = d;
-  const t=d.tunnels||{}; const keys=Object.keys(t).sort();
-  const liveIps = keys.reduce((acc, key)=> acc + ((t[key].current_ips||[]).length), 0);
-  const rangeInfo = document.getElementById('rangeInfo');
-  rangeInfo.textContent = d.range || '';
-  rangeInfo.title = d.range || '';
-  document.getElementById('serverClock').textContent = (d.server_time || '-').replace('T',' ');
-  document.getElementById('statSubs').textContent = keys.length;
-  document.getElementById('statTCP').textContent = keys.reduce((a,k)=>a+Object.keys(t[k].tcp||{}).length,0);
-  document.getElementById('statUDP').textContent = keys.reduce((a,k)=>a+Object.keys(t[k].udp||{}).length,0);
-  document.getElementById('bwSubs').textContent = keys.length;
-  document.getElementById('statLiveIps').textContent = liveIps;
-  document.getElementById('statTokens').textContent = (d.tokens||[]).length;
-  document.getElementById('statGlobalDeny').textContent = (d.tunnel_ip_deny||[]).length;
-
-  const list=document.getElementById('list'); list.innerHTML="";
-  if(!keys.length){
-    list.innerHTML = `<div class="empty-state">현재 연결된 클라이언트가 없습니다. 클라이언트가 다시 연결되면 여기서 포트와 IP를 바로 제어할 수 있습니다.</div>`;
-  }
-  keys.forEach(sub=>{
-    const o=t[sub]||{};
-    const tcpItems=o.tcp_items||[];
-    const udpItems=o.udp_items||[];
-    const tcpList=tcpItems.map(item=>
-      `<span class="chip">${item.managed ? 'S' : 'C'} <strong>${escapeHtml(item.name)}</strong> ${escapeHtml(item.remote_port)}</span>`
-    ).join("");
-    const udpList=udpItems.map(item=>
-      `<span class="chip">${item.managed ? 'S' : 'C'} <strong>${escapeHtml(item.name)}</strong> ${escapeHtml(item.remote_port)}</span>`
-    ).join("");
-    const card=document.createElement('div');
-    card.className='tunnel-card';
-
-    const h=document.createElement('div'); h.className='tunnel-head';
-    const title=document.createElement('div');
-    title.innerHTML = `<h3>${escapeHtml(sub)}</h3>`;
-    h.appendChild(title);
-
-    const btnWrap=document.createElement('div'); btnWrap.className='tunnel-actions';
-    const manageBtn=document.createElement('button');
-    manageBtn.className='btn btn-primary btn-mini';
-    manageBtn.textContent='터널 관리';
-    manageBtn.onclick=()=> openTunnelManageModal(sub);
-    btnWrap.appendChild(manageBtn);
-
-    h.appendChild(btnWrap);
-    card.appendChild(h);
-
-    const info=document.createElement('div'); info.className='info-grid';
-    info.innerHTML = `
-      <div class="info-cell"><div class="label">Current IP</div><div class="value">${escapeHtml((o.current_ips||[]).length)}</div></div>
-      <div class="info-cell"><div class="label">TCP Streams</div><div class="value">${escapeHtml(o.tcp_streams||0)}</div></div>
-      <div class="info-cell"><div class="label">UDP Flows</div><div class="value">${escapeHtml(o.udp_flows||0)}</div></div>
-      <div class="info-cell"><div class="label">Managed Ports</div><div class="value">${escapeHtml((o.managed_tcp||[]).length + (o.managed_udp||[]).length)}</div></div>`;
-    card.appendChild(info);
-
-    const sec1=document.createElement('div'); sec1.className='mapping-block';
-    sec1.innerHTML='<h4>TCP 포트</h4><div class="chip-row">'+(tcpList||'<span class="subtle">등록된 TCP 포트가 없습니다.</span>')+'</div>';
-    const sec2=document.createElement('div'); sec2.className='mapping-block';
-    sec2.innerHTML='<h4>UDP 포트</h4><div class="chip-row">'+(udpList||'<span class="subtle">등록된 UDP 포트가 없습니다.</span>')+'</div>';
-
-    card.appendChild(sec1);
-    card.appendChild(sec2);
-    list.appendChild(card);
-  });
-
-  syncInputValue('ipAllow', (d.admin_ip_allow||[]).join(', '));
-  syncInputValue('tokens', (d.tokens||[]).join(', '));
-  syncCheckboxValue('botBlockEnabled', (d.bot_blocking||{}).enabled);
-  syncCheckboxValue('botBlockEmptyUa', (d.bot_blocking||{}).block_empty_ua);
-  syncInputValue('botRules', ((d.bot_blocking||{}).rules || []).join('\\n'));
-  renderGlobalDenyList();
-  renderBandwidthTable();
-  renderGlobalScheduleList(d);
-  loadTokenMeta();
-  enqueueRegistrationAlerts(d.registration_alerts || []);
-  localizeElement(document.body);
-}
-
-async function requestDashboardSnapshot(timeout=2500){
-  if(ws && ws.readyState === WebSocket.OPEN){
-    try{
-      ws.send(JSON.stringify({type:'request_snapshot'}));
-      return await waitForSnapshot(timeout);
-    }catch(err){}
-  }
-  const d = await api('/api/tunnels');
-  applyDashboardSnapshot(d);
-  return d;
-}
-
-async function loadSnapshot(){
-  return requestDashboardSnapshot();
-}
-
-async function editTunnelSchedule(sub){
-  try{
-    const cur = await api(`/api/admin/schedule/${encodeURIComponent(sub)}`);
-    const items = await openScheduleModal(sub, cur.items||[]);
-    if(items===null) return;
-    await api(`/api/admin/schedule/${encodeURIComponent(sub)}`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(items)
-    });
-    await loadSnapshot();
-    await renderGlobalScheduleList();
-    showToast('시간대 정책을 저장했습니다.','ok');
-  }catch(err){
-    showToast(`시간대 저장 실패: ${err.message}`,'err',2800);
-  }
-}
-
-function renderMappingSummary(items, proto){
-  if(!items.length) return `<span class="subtle">등록된 ${proto.toUpperCase()} 포트가 없습니다.</span>`;
-  return `<div class="chip-row">${items.map(item=>
-    `<span class="chip">${item.managed ? 'S' : 'C'} <strong>${escapeHtml(item.name)}</strong> ${escapeHtml(item.remote_port)}</span>`
-  ).join('')}</div>`;
-}
-
-async function openTunnelManageModal(sub){
-  const tunnel = ((lastSnapshot&&lastSnapshot.tunnels)||{})[sub];
-  if(!tunnel){
-    showToast('선택한 터널이 더 이상 연결되어 있지 않습니다.','warn');
-    await loadSnapshot();
-    return;
-  }
-  const html = `
-    <div class="modal-stack">
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>${escapeHtml(sub)}</h3>
-            <p>연결 상태와 제어 기능을 한 곳에서 관리합니다.</p>
-          </div>
-        </div>
-        <div class="meta-row">
-          <span class="pill">WS ${escapeHtml(tunnel.peer_ip || '-')}</span>
-          <span class="pill">연결 ${escapeHtml((tunnel.connected_at || '-').replace('T',' '))}</span>
-          <span class="pill">차단 ${escapeHtml((tunnel.blocked_ips||[]).length)}</span>
-        </div>
-        <div class="info-grid" style="margin-top:16px">
-          <div class="info-cell"><div class="label">Current IP</div><div class="value">${escapeHtml((tunnel.current_ips||[]).length)}</div></div>
-          <div class="info-cell"><div class="label">TCP Streams</div><div class="value">${escapeHtml(tunnel.tcp_streams||0)}</div></div>
-          <div class="info-cell"><div class="label">UDP Flows</div><div class="value">${escapeHtml(tunnel.udp_flows||0)}</div></div>
-          <div class="info-cell"><div class="label">Managed Ports</div><div class="value">${escapeHtml((tunnel.managed_tcp||[]).length + (tunnel.managed_udp||[]).length)}</div></div>
-        </div>
-      </section>
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>제어 작업</h3>
-            <p>버튼을 분리해두지 않고 이 모달에서 일괄 제어합니다.</p>
-          </div>
-        </div>
-        <div class="manage-actions">
-          <button class="action-tile" data-action="limit"><span class="action-copy"><strong>제한</strong><span>대역폭 제한 저장</span></span><span class="source-tag server">관리</span></button>
-          <button class="action-tile" data-action="schedule"><span class="action-copy"><strong>시간대</strong><span>허용 시간대 설정</span></span><span class="source-tag server">정책</span></button>
-          <button class="action-tile" data-action="ports"><span class="action-copy"><strong>포트 관리</strong><span>추가 / 삭제 즉시 반영</span></span><span class="source-tag server">ports</span></button>
-          <button class="action-tile" data-action="clients"><span class="action-copy"><strong>접속 IP</strong><span>실시간 차단 / 해제</span></span><span class="source-tag client">ip</span></button>
-          <button class="action-tile" data-action="restart"><span class="action-copy"><strong>재연결</strong><span>클라이언트 프로그램 재시작</span></span><span class="source-tag client">restart</span></button>
-          <button class="action-tile" data-action="disconnect"><span class="action-copy"><strong>Disconnect</strong><span>현재 세션만 대기 상태 전환</span></span><span class="source-tag client">stop</span></button>
-        </div>
-      </section>
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>현재 포트</h3>
-            <p>포트 관리에서 추가/삭제하면 연결 중인 클라이언트에도 즉시 전달됩니다.</p>
-          </div>
-        </div>
-        <div class="mapping-block">
-          <h4>TCP 포트</h4>
-          ${renderMappingSummary(tunnel.tcp_items||[], 'tcp')}
-        </div>
-        <div class="mapping-block" style="margin-top:12px">
-          <h4>UDP 포트</h4>
-          ${renderMappingSummary(tunnel.udp_items||[], 'udp')}
-        </div>
-      </section>
-    </div>`;
-  const p = openCustomModal(`터널 관리 (${sub})`, html, '닫기');
-  const body = document.getElementById('modalBody');
-  const reopen = ()=> openTunnelManageModal(sub);
-  body.querySelector('[data-action="limit"]').onclick = ()=> jumpFromModal(()=> openLimitModal(sub), reopen);
-  body.querySelector('[data-action="schedule"]').onclick = ()=> jumpFromModal(()=> editTunnelSchedule(sub), reopen);
-  body.querySelector('[data-action="ports"]').onclick = ()=> jumpFromModal(()=> openPortManageModal(sub), reopen);
-  body.querySelector('[data-action="clients"]').onclick = ()=> jumpFromModal(()=> openClientsModal(sub), reopen);
-  body.querySelector('[data-action="restart"]').onclick = ()=> jumpFromModal(async ()=>{
-    const ok = await confirmAsync(`${escapeHtml(sub)} 클라이언트를 재시작할까요?`);
-    if(!ok) return;
-    try{
-      await api(`/api/tunnels/${encodeURIComponent(sub)}/reconnect`, {method:'POST'});
-      await loadSnapshot();
-      showToast('클라이언트 재시작을 요청했습니다.','ok');
-    }catch(err){
-      showToast(`재연결 실패: ${err.message}`,'err',2800);
-    }
-  }, reopen);
-  body.querySelector('[data-action="disconnect"]').onclick = ()=> jumpFromModal(async ()=>{
-    const ok = await confirmAsync(`${escapeHtml(sub)} 클라이언트를 현재 세션에서 대기 상태로 전환할까요?<br><br>다시 붙이려면 클라이언트 재부팅 또는 재연결 버튼 사용이 필요합니다.`);
-    if(!ok) return;
-    try{
-      await api(`/api/tunnels/${encodeURIComponent(sub)}/disconnect`, {method:'POST'});
-      await loadSnapshot();
-      showToast('클라이언트를 연결 해제 상태로 전환했습니다.','ok');
-    }catch(err){
-      showToast(`Disconnect 실패: ${err.message}`,'err',2800);
-    }
-  }, reopen);
-  await p;
-}
-
-async function renderGlobalScheduleList(snapshot=null){
-  const d = snapshot || lastSnapshot || await requestDashboardSnapshot();
-  const gl = (d && d.access_schedules) || [];
-  const box = document.getElementById('schList');
-  box.innerHTML = gl.length ? 
-    gl.map(x=>`<span class="pill">${escapeHtml(x.days||'all')} ${escapeHtml(x.start||'00:00')}~${escapeHtml(x.end||'23:59')}</span>`).join('') :
-    '<span class="subtle">설정 없음 (24시간 허용)</span>';
-}
-
-/* ===== 토큰 메타 ===== */
-async function loadTokenMeta(){
-  const tm = {items: ((lastSnapshot && lastSnapshot.token_meta) || [])};
-  const box = document.getElementById('tokMeta'); box.innerHTML='';
-  const tbl = document.createElement('table'); tbl.className='token-table';
-  tbl.innerHTML = `<thead>
-      <tr>
-        <th>Token</th><th>Last IP</th><th>Last At(UTC)</th><th></th>
-      </tr></thead><tbody></tbody>`;
-  const tb = tbl.querySelector('tbody');
-  (tm.items||[]).forEach(r=>{
-    const tr = document.createElement('tr'); tr.className='border-top';
-    tr.innerHTML = `
-      <td>${escapeHtml(r.token)}</td>
-      <td>${escapeHtml(r.last_ip||'')}</td>
-      <td>${escapeHtml(r.last_at||'')}</td>
-      <td>
-        <button class="btn btn-danger btn-mini" data-token="${escapeHtml(r.token)}">무효화</button>
-      </td>`;
-    tr.querySelector('button').onclick=async(e)=>{
-      const ok = await confirmAsync('해당 토큰을 즉시 무효화할까요?');
-      if(!ok) return;
-      const tok = e.target.getAttribute('data-token');
-      try{
-        const result = await api('/api/admin/token/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:tok})});
-        await loadSnapshot();
-        await loadTokenMeta();
-        showToast(`토큰을 무효화했습니다.${(result.disconnected||[]).length ? ` 연결 ${result.disconnected.length}건을 종료했습니다.` : ''}`,'ok');
-      }catch(err){
-        showToast(`토큰 무효화 실패: ${err.message}`,'err',2800);
-      }
-    };
-    tb.appendChild(tr);
-  });
-  box.appendChild(tbl);
-}
-
-/* ===== 실시간 WS ===== */
-function connectWS(){
-  if(ws) try{ ws.close(); }catch(e){}
-  ws = new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/admin_ws');
-  ws.onmessage = (ev)=>{
-    try{
-      const msg = JSON.parse(ev.data);
-      if(msg.kind==='log'){
-        const pre=document.getElementById('logs');
-        pre.textContent += msg.line + "\\n"; pre.scrollTop = pre.scrollHeight;
-      }else if(msg.kind==='dashboard_snapshot'){
-        applyDashboardSnapshot(msg.snapshot);
-        resolveSnapshotWaiters(msg.snapshot);
-      }else if(msg.kind==='bandwidth'){
-        lastBandwidth = {
-          items: msg.items || {},
-          total: msg.total || {tx:0, rx:0},
-        };
-        renderBandwidthTable(lastBandwidth);
-      }else if(msg.kind==='registration_alert'){
-        enqueueRegistrationAlerts([msg.alert]);
-        showToast('클라이언트 등록 오류가 감지되었습니다.','err',3200);
-      }else if(['register','unregister','assigned','refresh'].includes(msg.kind)){
-        requestDashboardSnapshot().catch(()=>{});
-      }else if(msg.kind==='snapshot_logs'){
-        const pre=document.getElementById('logs'); pre.textContent = (msg.lines||[]).join("\\n");
-        pre.scrollTop = pre.scrollHeight;
-      }
-    }catch(e){}
-  };
-  ws.onopen = ()=> { requestDashboardSnapshot().catch(()=>{}); };
-  ws.onclose = ()=> setTimeout(connectWS, 2000);
-}
-
-/* ===== 집계/제한 모달 ===== */
-let chartD=null, chartW=null, chartM=null;
-
-async function openAggModal(initialSub=''){
-  const subs = Object.keys((lastSnapshot&&lastSnapshot.tunnels)||{}).sort();
-  if(!subs.length){
-    showToast('집계를 볼 활성 터널이 없습니다.','warn');
-    return;
-  }
-  const html = `
-    <div class="space-y-3">
-      <div class="grid-auto">
-        <div class="bg-slate-50 p-3 rounded-lg">
-          <div class="text-sm text-slate-600 mb-1">대상 서브도메인</div>
-          <select id="aggSub" class="w-full border rounded p-2">${subs.map(s=>`<option>${s}</option>`).join('')}</select>
-        </div>
-        <div class="bg-slate-50 p-3 rounded-lg">
-          <div class="text-sm text-slate-600 mb-1">단축 버튼 / 보기</div>
-          <div class="flex gap-2 flex-wrap">
-            <button id="btnLoadAgg" class="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white">집계 보기</button>
-            <button id="btnSetLimit" class="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-700 text-white">제한 설정</button>
-            <button id="btnViewGraph" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-900 text-white">그래프</button>
-            <button id="btnViewTable" class="px-3 py-1.5 rounded bg-slate-600 hover:bg-slate-700 text-white">표(숫자)</button>
-          </div>
-        </div>
-      </div>
-
-      <div id="aggGraphs" class="grid md:grid-cols-1 gap-4">
-        <div class="bg-white p-3 rounded-lg shadow">
-          <div class="font-semibold mb-2">일간(최근 30)</div>
-          <div style="height:220px"><canvas id="chartDaily"></canvas></div>
-        </div>
-        <div class="bg-white p-3 rounded-lg shadow">
-          <div class="font-semibold mb-2">주간(최근 20)</div>
-          <div style="height:220px"><canvas id="chartWeekly"></canvas></div>
-        </div>
-        <div class="bg-white p-3 rounded-lg shadow">
-          <div class="font-semibold mb-2">월간(최근 12)</div>
-          <div style="height:220px"><canvas id="chartMonthly"></canvas></div>
-        </div>
-      </div>
-
-      <div id="aggTables" class="hidden space-y-4">
-        <div class="bg-white p-3 rounded-lg shadow">
-          <div class="font-semibold mb-2">일간(최근 30)</div>
-          <div id="tblDaily" class="overflow-x-auto"></div>
-        </div>
-        <div class="bg-white p-3 rounded-lg shadow">
-          <div class="font-semibold mb-2">주간(최근 20)</div>
-          <div id="tblWeekly" class="overflow-x-auto"></div>
-        </div>
-        <div class="bg-white p-3 rounded-lg shadow">
-          <div class="font-semibold mb-2">월간(최근 12)</div>
-          <div id="tblMonthly" class="overflow-x-auto"></div>
-        </div>
-      </div>
-    </div>`;
-  const p = openCustomModal('대역폭 집계/제한', html, '닫기');
-  document.getElementById('btnLoadAgg').onclick = ()=> renderAggCharts(document.getElementById('aggSub').value);
-  document.getElementById('aggSub').value = subs.includes(initialSub) ? initialSub : subs[0];
-  document.getElementById('btnSetLimit').onclick = ()=> {
-    const currentSub = document.getElementById('aggSub').value;
-    jumpFromModal(()=> openLimitModal(currentSub), ()=> openAggModal(currentSub));
-  };
-  document.getElementById('btnViewGraph').onclick = ()=> { document.getElementById('aggGraphs').classList.remove('hidden'); document.getElementById('aggTables').classList.add('hidden'); };
-  document.getElementById('btnViewTable').onclick = ()=> { document.getElementById('aggGraphs').classList.add('hidden'); document.getElementById('aggTables').classList.remove('hidden'); };
-  if(subs.length>0) renderAggCharts(document.getElementById('aggSub').value);
-  await p;
-}
-
-function makeTableHtml(rows){
-  const th = `<thead class="bg-slate-100"><tr><th class="text-left p-2">기간</th><th class="text-right p-2">TX</th><th class="text-right p-2">RX</th><th class="text-right p-2">TOTAL</th></tr></thead>`;
-  const tb = rows.map(r=>`<tr><td class="p-2">${escapeHtml(r.key)}</td><td class="p-2 text-right">${formatBytes(r.tx)}</td><td class="p-2 text-right">${formatBytes(r.rx)}</td><td class="p-2 text-right">${formatBytes(r.total)}</td></tr>`).join('');
-  return `<table class="min-w-full text-sm border rounded">${th}<tbody>${tb}</tbody></table>`;
-}
-
-async function renderAggCharts(sub){
-  const daily = await api(`/api/stats/usage?sub=${encodeURIComponent(sub)}&period=daily&limit=30`);
-  const weekly= await api(`/api/stats/usage?sub=${encodeURIComponent(sub)}&period=weekly&limit=20`);
-  const monthly=await api(`/api/stats/usage?sub=${encodeURIComponent(sub)}&period=monthly&limit=12`);
-  const mk = (arr)=>({
-    labels: arr.map(x=>x.key),
-    tx: arr.map(x=>x.tx),
-    rx: arr.map(x=>x.rx),
-    total: arr.map(x=>x.total)
-  });
-  const d=mk((daily.items||[])), w=mk((weekly.items||[])), m=mk((monthly.items||[]));
-  const axisOptions = {
-    beginAtZero:true,
-    ticks:{ callback:(value)=> formatAxisBytes(value) },
-    title:{ display:true, text:'Traffic' },
-  };
-  const tooltipOptions = {
-    callbacks:{
-      label:(ctx)=> `${ctx.dataset.label}: ${formatBytes(ctx.parsed.y ?? ctx.raw ?? 0)}`
-    }
-  };
-  const makeCfg=(lbls, tx, rx)=>({
-    type:'line',
-    data:{ labels: lbls, datasets:[
-      {label:'TX', data: tx, tension:.25, borderColor:'#1f6b47', backgroundColor:'rgba(31,107,71,.12)', fill:true, pointRadius:3, pointHoverRadius:4},
-      {label:'RX', data: rx, tension:.25, borderColor:'#b87c23', backgroundColor:'rgba(184,124,35,.14)', fill:true, pointRadius:3, pointHoverRadius:4}
-    ]},
-    options:{
-      responsive:true,
-      maintainAspectRatio:false,
-      interaction:{ mode:'index', intersect:false },
-      plugins:{legend:{display:true}, tooltip: tooltipOptions},
-      scales:{ y: axisOptions }
-    }
-  });
-  const makeCfg2=(lbls, tot)=>({
-    type:'bar',
-    data:{ labels: lbls, datasets:[{label:'TOTAL', data: tot, backgroundColor:'rgba(15,79,50,.75)', borderRadius:10}]},
-    options:{
-      responsive:true,
-      maintainAspectRatio:false,
-      plugins:{legend:{display:true}, tooltip: tooltipOptions},
-      scales:{ y: axisOptions }
-    }
-  });
-
-  if(chartD) chartD.destroy(); if(chartW) chartW.destroy(); if(chartM) chartM.destroy();
-  const ctxD=document.getElementById('chartDaily').getContext('2d');
-  const ctxW=document.getElementById('chartWeekly').getContext('2d');
-  const ctxM=document.getElementById('chartMonthly').getContext('2d');
-  chartD=new Chart(ctxD, makeCfg(d.labels, d.tx, d.rx));
-  chartW=new Chart(ctxW, makeCfg(w.labels, w.tx, w.rx));
-  chartM=new Chart(ctxM, makeCfg2(m.labels, m.total));
-
-  document.getElementById('tblDaily').innerHTML = makeTableHtml(daily.items||[]);
-  document.getElementById('tblWeekly').innerHTML = makeTableHtml(weekly.items||[]);
-  document.getElementById('tblMonthly').innerHTML = makeTableHtml(monthly.items||[]);
-  showToast('집계 로드 완료','ok');
-}
-
-/* 제한 모달 */
-async function openLimitModal(sub){
-  try{
-    const cur = await api(`/api/admin/limits/${encodeURIComponent(sub)}`);
-    const L = (cur&&cur.limits)||{};
-    const html = `
-      <div class="space-y-2">
-        <div class="field-help">단위: 숫자+접미사(B/KB/MB/GB/TB). 비워두면 제한 없음.</div>
-        <div class="grid-auto">
-          <div class="field">
-            <label for="limDaily">일간</label>
-            <input id="limDaily" placeholder="예: 10GB" value="${L.daily?formatBytes(L.daily):''}">
-          </div>
-          <div class="field">
-            <label for="limWeekly">주간</label>
-            <input id="limWeekly" placeholder="예: 50GB" value="${L.weekly?formatBytes(L.weekly):''}">
-          </div>
-          <div class="field">
-            <label for="limMonthly">월간</label>
-            <input id="limMonthly" placeholder="예: 200GB" value="${L.monthly?formatBytes(L.monthly):''}">
-          </div>
-        </div>
-      </div>`;
-    const ok = await openCustomModal(`대역폭 제한 (${sub})`, html, '저장');
-    if(!ok) return;
-    const parseHuman = (s)=>{
-      s=(s||'').trim(); if(!s) return 0;
-      const m=s.match(/^(\\d+(?:\\.\\d+)?)\\s*(B|KB|MB|GB|TB)?$/i);
-      if(!m) return 0;
-      let v=parseFloat(m[1]); const u=(m[2]||'B').toUpperCase();
-      const mul = {B:1,KB:1024,MB:1048576,GB:1073741824,TB:1099511627776}[u]||1;
-      return Math.round(v*mul);
-    };
-    const payload = {
-      daily: parseHuman(document.getElementById('limDaily').value),
-      weekly: parseHuman(document.getElementById('limWeekly').value),
-      monthly: parseHuman(document.getElementById('limMonthly').value),
-    };
-    await api(`/api/admin/limits/${encodeURIComponent(sub)}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-    showToast('제한이 저장되었습니다.','ok');
-  }catch(err){
-    showToast(`제한 저장 실패: ${err.message}`,'err',2800);
-  }
-}
-
-/* 전역 스케줄 모달(기존 편집기 재사용) */
-function openScheduleModal(sub, currentItems){
-  return new Promise((resolve)=>{
-    const ov = document.getElementById('modalOverlay');
-    document.getElementById('modalTitle').textContent = translateUiText(`시간대 설정 (${sub})`);
-    const seed = (currentItems||[]).map(x=>`${x.days||'all'} ${x.start||'00:00'}~${x.end||'23:59'}`).join('\\n');
-    document.getElementById('modalBody').innerHTML = `
-      <div class="space-y-2">
-        <p class="text-sm text-slate-500">한 줄에 하나씩 <b>days start~end</b> 형식으로 입력하세요.<br>예) <code>mon-fri 09:00~18:00</code></p>
-        <textarea id="schEdit" class="w-full border rounded-lg p-2 h-48" placeholder="all 00:00~23:59">${seed}</textarea>
-      </div>`;
-    const ok = document.getElementById('modalOk');
-    const no = document.getElementById('modalCancel');
-    const close = (result) => { ov.style.display='none'; ok.onclick=null; no.onclick=null; settleModalTransition(result); }
-    ok.onclick = ()=>{
-      const raw = document.getElementById('schEdit').value.trim();
-      const items = raw? raw.split(/\\n+/).map(s=>s.trim()).filter(Boolean).map(s=>{
-        const m = s.match(/^(\\S+)\\s+(\\d{2}:\\d{2})~(\\d{2}:\\d{2})$/);
-        if(!m) return null; return {days:m[1], start:m[2], end:m[3]};
-      }).filter(Boolean) : [];
-      resolve(items); close(true);
-    };
-    no.onclick = ()=>{ resolve(null); close(false); }
-    ov.style.display='flex';
-    localizeElement(ov);
-  });
-}
-
-/* 접속 IP 모달 */
-async function setTunnelIpBlockState(sub, ip, blocked){
-  const path = blocked ? 'block-ip' : 'unblock-ip';
-  return api(`/api/admin/clients/${encodeURIComponent(sub)}/${path}`, {
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({ip}),
-  });
-}
-async function setGlobalIpBlockState(ip, blocked){
-  const rules = currentGlobalDenyRules();
-  const next = blocked ? Array.from(new Set([...rules, ip])).sort() : rules.filter(rule => rule !== ip);
-  return api('/api/admin/tunnel-ip-deny', {
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({deny: next}),
-  });
-}
-function renderGlobalIpToggle(ip, scope){
-  return isGlobalBlocked(ip)
-    ? `<button class="btn btn-secondary btn-mini ${scope}-global-unblock-btn" data-ip="${escapeHtml(ip)}">전역 해제</button>`
-    : `<button class="btn btn-warning btn-mini ${scope}-global-block-btn" data-ip="${escapeHtml(ip)}">전역 차단</button>`;
-}
-
-function fmtDuration(ms){
-  if(ms == null) return '-';
-  const s = Math.max(0, Math.floor(ms/1000));
-  const hh = Math.floor(s/3600), mm = Math.floor((s%3600)/60), ss = s%60;
-  const pad = (n)=> n.toString().padStart(2,'0');
-  if(hh>0) return `${pad(hh)}:${pad(mm)}:${pad(ss)}`;
-  return `${pad(mm)}:${pad(ss)}`;
-}
-
-async function openHistoryDetailModal(sub, opts={}){
-  const state = {
-    date: opts.date || '',
-    search: opts.search || '',
-    page: 1,
-    pageSize: 8,
-    days: opts.days || 90,
-  };
-  const fetchData = async ()=>{
-    const qs = new URLSearchParams({
-      days: String(state.days),
-      page: String(state.page),
-      page_size: String(state.pageSize),
-    });
-    if(state.date) qs.set('date', state.date);
-    if(state.search) qs.set('search', state.search);
-    return api(`/api/admin/clients/${encodeURIComponent(sub)}/history?${qs.toString()}`);
-  };
-  let data = await fetchData();
-
-  const renderModal = (d)=>{
-    const items = d.items || [];
-    return `
-      <div class="modal-stack">
-        <section class="panel" style="box-shadow:none">
-          <div class="panel-head">
-            <div>
-              <h3>${state.date ? escapeHtml(state.date) : '최근 접속 검색 결과'}</h3>
-              <p>${state.date ? '선택한 날짜의 접속 IP를 페이지 단위로 확인합니다.' : '최근 접속 기록에서 IP를 검색합니다.'}</p>
-            </div>
-          </div>
-          <div class="search-inline">
-            <input id="historyDetailSearch" placeholder="IP 검색" value="${escapeHtml(state.search)}"/>
-            <button class="btn btn-secondary btn-mini" id="historyDetailSearchBtn">검색</button>
-          </div>
-          <div class="list-stack" style="margin-top:14px">
-            ${items.length ? items.map(item=>`
-              <div class="mapping-row">
-                <div class="mapping-meta">
-                  <strong>${escapeHtml(item.ip)}</strong>
-                  <span>${escapeHtml(item.date)} · 기록 ${escapeHtml(item.count||0)}회 · 최근 ${escapeHtml(item.last_seen || '-')}</span>
-                </div>
-                <div class="ip-actions">
-                  <button class="btn btn-ghost btn-mini history-session-btn" data-ip="${escapeHtml(item.ip)}">세션 상세</button>
-                  ${renderGlobalIpToggle(item.ip, 'history')}
-                  <button class="btn ${(lastSnapshot && lastSnapshot.tunnels && lastSnapshot.tunnels[sub] && (lastSnapshot.tunnels[sub].blocked_ips||[]).includes(item.ip)) ? 'btn-secondary history-unblock-btn' : 'btn-danger history-block-btn'} btn-mini" data-ip="${escapeHtml(item.ip)}">
-                    ${(lastSnapshot && lastSnapshot.tunnels && lastSnapshot.tunnels[sub] && (lastSnapshot.tunnels[sub].blocked_ips||[]).includes(item.ip)) ? '차단 해제' : '즉시 차단'}
-                  </button>
-                </div>
-              </div>
-            `).join('') : '<div class="empty-state">조건에 맞는 접속 기록이 없습니다.</div>'}
-          </div>
-          ${renderPager(d.page || 1, d.pages || 1, 'history-detail')}
-        </section>
-      </div>`;
-  };
-
-  const bindActions = ()=>{
-    const body = document.getElementById('modalBody');
-    const searchBtn = body.querySelector('#historyDetailSearchBtn');
-    const searchInput = body.querySelector('#historyDetailSearch');
-    if(searchBtn){
-      searchBtn.onclick = async ()=>{
-        state.search = (searchInput.value || '').trim();
-        state.page = 1;
-        data = await fetchData();
-        body.innerHTML = renderModal(data);
-        bindActions();
-      };
-    }
-    body.querySelectorAll('[data-page-group="history-detail"]').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const nextPage = Number(btn.getAttribute('data-page-number') || state.page);
-        if(nextPage === state.page) return;
-        state.page = nextPage;
-        data = await fetchData();
-        body.innerHTML = renderModal(data);
-        bindActions();
-      };
-    });
-    body.querySelectorAll('.history-session-btn').forEach(btn=>{
-      btn.onclick = ()=> jumpFromModal(()=> openIpSessions(sub, btn.getAttribute('data-ip')));
-    });
-    body.querySelectorAll('.history-block-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        const ok = await confirmAsync(`${escapeHtml(ip)} 를 차단하고 현재 연결을 즉시 종료할까요?`);
-        if(!ok) return;
-        try{
-          await setTunnelIpBlockState(sub, ip, true);
-          await loadSnapshot();
-          data = await fetchData();
-          body.innerHTML = renderModal(data);
-          bindActions();
-          showToast(`${ip} 를 차단했습니다.`,'ok');
-        }catch(err){
-          showToast(`IP 차단 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.history-unblock-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        try{
-          await setTunnelIpBlockState(sub, ip, false);
-          await loadSnapshot();
-          data = await fetchData();
-          body.innerHTML = renderModal(data);
-          bindActions();
-          showToast(`${ip} 차단을 해제했습니다.`,'ok');
-        }catch(err){
-          showToast(`차단 해제 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.history-global-block-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        const ok = await confirmAsync(`${escapeHtml(ip)} 를 전역 차단할까요?<br><br>모든 터널에서 즉시 연결이 차단됩니다.`);
-        if(!ok) return;
-        try{
-          await setGlobalIpBlockState(ip, true);
-          await loadSnapshot();
-          data = await fetchData();
-          body.innerHTML = renderModal(data);
-          bindActions();
-          showToast(`${ip} 를 전역 차단했습니다.`,'ok');
-        }catch(err){
-          showToast(`전역 차단 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.history-global-unblock-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        try{
-          await setGlobalIpBlockState(ip, false);
-          await loadSnapshot();
-          data = await fetchData();
-          body.innerHTML = renderModal(data);
-          bindActions();
-          showToast(`${ip} 전역 차단을 해제했습니다.`,'ok');
-        }catch(err){
-          showToast(`전역 차단 해제 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-  };
-
-  const title = state.date ? `접속 기록 (${sub} / ${state.date})` : `접속 기록 검색 (${sub})`;
-  const p = openCustomModal(title, renderModal(data), '닫기');
-  bindActions();
-  await p;
-}
-
-async function openClientsModal(sub){
-  const fetchData = ()=> api(`/api/admin/clients/${encodeURIComponent(sub)}?days=90`);
-  let data = await fetchData();
-  const state = {blockedPage:1, blockedQuery:''};
-
-  const monthKeys = ()=>{
-    const keys = Array.from(new Set((data.history_dates||[]).map(item=> String(item.date || '').slice(0, 7)).filter(Boolean))).sort().reverse();
-    return keys.length ? keys : [monthKeyFromDate(new Date())];
-  };
-  let currentMonth = monthKeys()[0];
-
-  const renderCurrentRow = (ip, blocked)=>`
-    <div class="mapping-row">
-      <div class="mapping-meta">
-        <strong>${escapeHtml(ip)}</strong>
-        <span>현재 이 터널에 연결 중인 IP</span>
-      </div>
-      <div class="ip-actions">
-        <button class="btn btn-ghost btn-mini current-session-btn" data-ip="${escapeHtml(ip)}">세션 상세</button>
-        ${renderGlobalIpToggle(ip, 'current')}
-        ${blocked
-          ? `<button class="btn btn-secondary btn-mini current-unblock-btn" data-ip="${escapeHtml(ip)}">차단 해제</button>`
-          : `<button class="btn btn-danger btn-mini current-block-btn" data-ip="${escapeHtml(ip)}">즉시 차단</button>`
-        }
-      </div>
-    </div>`;
-
-  const renderCalendar = ()=>{
-    const entries = (data.history_dates || []).slice().sort((a,b)=> String(b.date).localeCompare(String(a.date)));
-    const availableMonths = monthKeys();
-    if(!availableMonths.includes(currentMonth)){
-      currentMonth = availableMonths[0];
-    }
-    const dayMap = Object.fromEntries(entries.map(item=> [item.date, item.count || 0]));
-    const base = parseMonthKey(currentMonth);
-    const year = base.getFullYear();
-    const month = base.getMonth();
-    const firstDay = new Date(year, month, 1);
-    const totalDays = new Date(year, month + 1, 0).getDate();
-    const cells = [];
-    for(let idx=0; idx<firstDay.getDay(); idx+=1){
-      cells.push('<div class="calendar-empty"></div>');
-    }
-    for(let day=1; day<=totalDays; day+=1){
-      const dateKey = `${year}-${String(month+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-      const count = Number(dayMap[dateKey] || 0);
-      if(count > 0){
-        cells.push(`
-          <div class="calendar-cell">
-            <button class="calendar-day has-data history-date-btn" data-date="${dateKey}">
-              <span>${day}</span>
-              <span class="count">${count} IP</span>
-            </button>
-          </div>`);
-      }else{
-        cells.push(`
-          <div class="calendar-cell">
-            <div class="calendar-day disabled">
-              <span>${day}</span>
-              <span class="subtle">기록 없음</span>
-            </div>
-          </div>`);
-      }
-    }
-    while(cells.length % 7){
-      cells.push('<div class="calendar-empty"></div>');
-    }
-    const monthIndex = availableMonths.indexOf(currentMonth);
-    return `
-      <div class="calendar-shell">
-        <div class="calendar-head">
-          <div class="session-meta">
-            <span class="pill">${formatMonthLabel(currentMonth)}</span>
-            <span class="pill">기록 일수 ${(data.history_dates||[]).length}</span>
-          </div>
-          <div class="ip-actions">
-            <button class="btn btn-ghost btn-mini month-nav-btn" data-month-nav="prev" ${monthIndex >= availableMonths.length - 1 ? 'disabled' : ''}>이전 달</button>
-            <button class="btn btn-ghost btn-mini month-nav-btn" data-month-nav="next" ${monthIndex <= 0 ? 'disabled' : ''}>다음 달</button>
-          </div>
-        </div>
-        <div class="calendar-grid">
-          <div class="calendar-weekday">Sun</div>
-          <div class="calendar-weekday">Mon</div>
-          <div class="calendar-weekday">Tue</div>
-          <div class="calendar-weekday">Wed</div>
-          <div class="calendar-weekday">Thu</div>
-          <div class="calendar-weekday">Fri</div>
-          <div class="calendar-weekday">Sat</div>
-          ${cells.join('')}
-        </div>
-      </div>`;
-  };
-
-  const renderBlockedList = ()=>{
-    const blocked = (data.blocked_ips || []).slice().sort();
-    const filtered = blocked.filter(ip=> !state.blockedQuery || ip.toLowerCase().includes(state.blockedQuery.toLowerCase()));
-    const pageSize = 6;
-    const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
-    const page = Math.max(1, Math.min(pages, state.blockedPage));
-    state.blockedPage = page;
-    const pageItems = filtered.slice((page - 1) * pageSize, page * pageSize);
-    return `
-      <div class="search-inline" style="margin-bottom:14px">
-        <input id="blockedSearch" placeholder="차단 IP 검색" value="${escapeHtml(state.blockedQuery)}"/>
-        <button class="btn btn-secondary btn-mini" id="blockedSearchBtn">검색</button>
-      </div>
-      <div class="list-stack">
-        ${pageItems.length ? pageItems.map(ip=>`
-          <div class="mapping-row">
-            <div class="mapping-meta">
-              <strong>${escapeHtml(ip)}</strong>
-              <span>이 터널 전용 차단 규칙</span>
-            </div>
-            <div class="ip-actions">
-              <button class="btn btn-ghost btn-mini blocked-session-btn" data-ip="${escapeHtml(ip)}">세션 상세</button>
-              ${renderGlobalIpToggle(ip, 'blocked')}
-              <button class="btn btn-secondary btn-mini blocked-unblock-btn" data-ip="${escapeHtml(ip)}">차단 해제</button>
-            </div>
-          </div>
-        `).join('') : '<div class="empty-state">차단된 IP가 없습니다.</div>'}
-      </div>
-      ${renderPager(page, pages, 'blocked-list')}`;
-  };
-
-  const renderModal = ()=>{
-    const currentIps = data.current_ips || [];
-    const blockedIps = new Set(data.blocked_ips || []);
-    return `<div class="section-stack">
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>현재 접속 중 IP</h3>
-            <p>차단하면 해당 IP의 현재 TCP/UDP 연결을 즉시 종료합니다.</p>
-          </div>
-        </div>
-        <div class="list-stack">${currentIps.length ? currentIps.map(ip=> renderCurrentRow(ip, blockedIps.has(ip))).join('') : '<div class="empty-state">현재 접속 중인 IP가 없습니다.</div>'}</div>
-      </section>
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>최근 접속 히스토리</h3>
-            <p>날짜를 선택하면 해당 날짜의 접속 IP 목록을 별도 모달에서 페이지 단위로 확인합니다.</p>
-          </div>
-        </div>
-        <div class="search-inline" style="margin-bottom:14px">
-          <input id="historySearch" placeholder="최근 접속 IP 검색" value=""/>
-          <button class="btn btn-secondary btn-mini" id="historySearchBtn">검색</button>
-        </div>
-        ${(data.history_dates||[]).length ? renderCalendar() : '<div class="empty-state">최근 접속 히스토리가 없습니다.</div>'}
-      </section>
-      <section class="panel" style="box-shadow:none">
-        <div class="panel-head">
-          <div>
-            <h3>현재 차단 목록</h3>
-            <p>검색과 페이지 이동으로 길어진 차단 목록을 정리해서 확인합니다.</p>
-          </div>
-        </div>
-        ${renderBlockedList()}
-      </section>
-    </div>`;
-  };
-
-  const rerender = ()=>{
-    document.getElementById('modalBody').innerHTML = renderModal();
-    bindActions();
-  };
-
-  const bindActions = ()=>{
-    const body = document.getElementById('modalBody');
-    body.querySelectorAll('.current-session-btn,.blocked-session-btn').forEach(btn=>{
-      btn.onclick = ()=> jumpFromModal(()=> openIpSessions(sub, btn.getAttribute('data-ip')));
-    });
-    body.querySelectorAll('.current-block-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        const ok = await confirmAsync(`${escapeHtml(ip)} 를 차단하고 현재 연결을 즉시 종료할까요?`);
-        if(!ok) return;
-        try{
-          await setTunnelIpBlockState(sub, ip, true);
-          await loadSnapshot();
-          data = await fetchData();
-          rerender();
-          showToast(`${ip} 를 차단했습니다.`,'ok');
-        }catch(err){
-          showToast(`IP 차단 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.current-global-block-btn,.blocked-global-block-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        const ok = await confirmAsync(`${escapeHtml(ip)} 를 전역 차단할까요?<br><br>모든 터널에서 즉시 연결이 차단됩니다.`);
-        if(!ok) return;
-        try{
-          await setGlobalIpBlockState(ip, true);
-          await loadSnapshot();
-          data = await fetchData();
-          rerender();
-          showToast(`${ip} 를 전역 차단했습니다.`,'ok');
-        }catch(err){
-          showToast(`전역 차단 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.current-global-unblock-btn,.blocked-global-unblock-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        try{
-          await setGlobalIpBlockState(ip, false);
-          await loadSnapshot();
-          data = await fetchData();
-          rerender();
-          showToast(`${ip} 전역 차단을 해제했습니다.`,'ok');
-        }catch(err){
-          showToast(`전역 차단 해제 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.current-unblock-btn,.blocked-unblock-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const ip = btn.getAttribute('data-ip');
-        try{
-          await setTunnelIpBlockState(sub, ip, false);
-          await loadSnapshot();
-          data = await fetchData();
-          rerender();
-          showToast(`${ip} 차단을 해제했습니다.`,'ok');
-        }catch(err){
-          showToast(`차단 해제 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    body.querySelectorAll('.history-date-btn').forEach(btn=>{
-      btn.onclick = ()=> jumpFromModal(()=> openHistoryDetailModal(sub, {date: btn.getAttribute('data-date')}));
-    });
-    body.querySelectorAll('.month-nav-btn').forEach(btn=>{
-      btn.onclick = ()=>{
-        const months = monthKeys();
-        const idx = months.indexOf(currentMonth);
-        if(btn.getAttribute('data-month-nav') === 'prev'){
-          currentMonth = months[Math.min(months.length - 1, idx + 1)] || currentMonth;
-        }else{
-          currentMonth = months[Math.max(0, idx - 1)] || currentMonth;
-        }
-        rerender();
-      };
-    });
-    const historySearchBtn = body.querySelector('#historySearchBtn');
-    if(historySearchBtn){
-      historySearchBtn.onclick = ()=>{
-        const value = (body.querySelector('#historySearch').value || '').trim();
-        if(!value){
-          showToast('검색할 IP를 입력하세요.','warn');
-          return;
-        }
-        jumpFromModal(()=> openHistoryDetailModal(sub, {search:value}));
-      };
-    }
-    const blockedSearchBtn = body.querySelector('#blockedSearchBtn');
-    if(blockedSearchBtn){
-      blockedSearchBtn.onclick = ()=>{
-        state.blockedQuery = (body.querySelector('#blockedSearch').value || '').trim();
-        state.blockedPage = 1;
-        rerender();
-      };
-    }
-    body.querySelectorAll('[data-page-group="blocked-list"]').forEach(btn=>{
-      btn.onclick = ()=>{
-        state.blockedPage = Number(btn.getAttribute('data-page-number') || state.blockedPage);
-        rerender();
-      };
-    });
-  };
-
-  const p = openCustomModal(`접속 IP (${sub})`, renderModal(), '닫기');
-  bindActions();
-  await p;
-}
-
-async function openIpSessions(sub, ip){
-  const days = 90;
-  const d = await api(`/api/admin/clients/${encodeURIComponent(sub)}/sessions?ip=${encodeURIComponent(ip)}&days=${days}`);
-  const rows = [];
-  (d.sessions||[]).forEach(day=>{
-    (day.items||[]).forEach(sess=>{
-      rows.push({
-        date: day.date,
-        start: sess.start || '',
-        end: sess.end || '',
-        proto: String(sess.proto || '').toUpperCase(),
-        mapping: sess.mapping || '',
-        remotePort: sess.remote_port || '',
-      });
-    });
-  });
-  rows.sort((a,b)=> (b.date+b.start).localeCompare(a.date+a.start));
-
-  const now = new Date();
-  const tr = rows.map(r=>{
-    const st = r.start ? new Date(r.start) : null;
-    const en = r.end ? new Date(r.end) : null;
-    const dur = (st && en) ? (en - st) : (st ? (now - st) : null);
-    const td = (x, align='left')=> `<td style="padding:10px 12px;text-align:${align}">${x || '-'}</td>`;
-    const mapping = [r.proto, r.mapping].filter(Boolean).join(' / ') || '-';
-    return `<tr>
-      ${td(r.date)}
-      ${td(r.start ? r.start.replace('T',' ').replace('Z',' UTC') : '')}
-      ${td(r.end ? r.end.replace('T',' ').replace('Z',' UTC') : '')}
-      ${td(mapping)}
-      ${td(r.remotePort ? String(r.remotePort) : '-')}
-      ${td(fmtDuration(dur), 'right')}
-    </tr>`;
-  }).join('');
-
-  const html = `<div class="space-y-2">
-    <div class="field-help">IP: <b>${escapeHtml(ip)}</b> · 최근 ${days}일</div>
-    <div class="overflow-x-auto">
-      <table class="bw-table">
-        <thead>
-          <tr><th>날짜(UTC)</th><th>접속시간</th><th>나간시간</th><th>포트 매핑</th><th>원격 포트</th><th style="text-align:right">지속</th></tr>
-        </thead>
-        <tbody>${tr || `<tr><td colspan="6" style="padding:10px 12px"><span class="subtle">세션이 없습니다.</span></td></tr>`}</tbody>
-      </table>
-    </div>
-  </div>`;
-  await openCustomModal(`세션 상세 (${sub} / ${ip})`, html, '닫기');
-}
-
-async function openPortManageModal(sub){
-  const renderItems = (items, proto)=>{
-    if(!items.length) return `<div class="empty-state">${proto.toUpperCase()} 포트가 없습니다.</div>`;
-    return `<div class="mapping-list">${items.map(item=>`
-      <div class="mapping-row">
-        <div class="mapping-meta">
-          <strong>${escapeHtml(item.name)}</strong>
-          <span>${proto.toUpperCase()} ${escapeHtml(item.remote_port)} · ${item.managed ? '서버 등록 포트' : '클라이언트 등록 포트'}</span>
-        </div>
-        <div class="ip-actions">
-          <span class="source-tag ${item.managed ? 'server' : 'client'}">${item.managed ? 'server' : 'client'}</span>
-          <button class="btn btn-danger btn-mini delete-map-btn" data-proto="${proto}" data-name="${escapeHtml(item.name)}">삭제</button>
-        </div>
-      </div>
-    `).join('')}</div>`;
-  };
-
-  const renderModal = ()=>{
-    const tunnel = ((lastSnapshot&&lastSnapshot.tunnels)||{})[sub];
-    if(!tunnel){
-      return `<div class="empty-state">클라이언트 연결이 끊어져 포트 관리를 계속할 수 없습니다.</div>`;
-    }
-    const suppressed = [
-      ...(tunnel.suppressed_tcp||[]).map(name=>`TCP ${name}`),
-      ...(tunnel.suppressed_udp||[]).map(name=>`UDP ${name}`),
-    ];
-    return `
-      <div class="modal-stack">
-        <section class="panel" style="box-shadow:none">
-          <div class="panel-head">
-            <div>
-              <h3>실시간 포트 관리</h3>
-              <p>추가 또는 삭제하면 연결 중인 클라이언트에 즉시 전달되고, 재연결 이후에도 서버 상태가 유지됩니다.</p>
-            </div>
-          </div>
-          ${suppressed.length ? `<div class="field-help" style="margin-bottom:14px">삭제 후 숨김 유지 중인 클라이언트 포트: ${escapeHtml(suppressed.join(', '))}</div>` : ''}
-          <div class="grid-auto">
-            <div class="mapping-block">
-              <h4>TCP 포트</h4>
-              ${renderItems(tunnel.tcp_items||[], 'tcp')}
-            </div>
-            <div class="mapping-block">
-              <h4>UDP 포트</h4>
-              ${renderItems(tunnel.udp_items||[], 'udp')}
-            </div>
-          </div>
-        </section>
-        <section class="panel" style="box-shadow:none">
-          <div class="panel-head">
-            <div>
-              <h3>새 포트 추가</h3>
-              <p>클라이언트 내부 대상과 서버 공개 포트를 함께 등록합니다.</p>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div class="field">
-              <label for="mapProto">프로토콜</label>
-              <select id="mapProto">
-                <option value="tcp">TCP</option>
-                <option value="udp">UDP</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="mapName">매핑 이름</label>
-              <input id="mapName" placeholder="예: ssh2"/>
-            </div>
-            <div class="field">
-              <label for="mapHost">클라이언트 내부 호스트</label>
-              <input id="mapHost" placeholder="예: 127.0.0.1"/>
-            </div>
-            <div class="field">
-              <label for="mapPort">클라이언트 내부 포트</label>
-              <input id="mapPort" type="number" min="1" max="65535" placeholder="예: 22"/>
-            </div>
-            <div class="field">
-              <label for="mapRemotePort">서버 공개 포트(선택)</label>
-              <input id="mapRemotePort" type="number" min="0" max="65535" placeholder="비워두면 자동 할당"/>
-            </div>
-            <div class="field">
-              <label>안내</label>
-              <div class="field-help">삭제는 현재 클라이언트에도 제거 명령을 보내고, 추가는 즉시 새 리스너를 연결합니다.</div>
-            </div>
-          </div>
-          <div class="panel-actions" style="margin-top:14px">
-            <button id="addPortBtn" class="btn btn-primary btn-mini">포트 추가</button>
-          </div>
-        </section>
-      </div>`;
-  };
-
-  const bindActions = ()=>{
-    const body = document.getElementById('modalBody');
-    body.querySelectorAll('.delete-map-btn').forEach(btn=>{
-      btn.onclick = async ()=>{
-        const proto = btn.getAttribute('data-proto');
-        const name = btn.getAttribute('data-name');
-        const ok = await confirmAsync(`${escapeHtml(name)} ${proto.toUpperCase()} 포트를 삭제할까요?<br><br>현재 연결된 클라이언트에도 즉시 제거 명령을 보냅니다.`);
-        if(!ok) return;
-        try{
-          const result = await api(`/api/tunnels/${encodeURIComponent(sub)}/mappings/${encodeURIComponent(proto)}/${encodeURIComponent(name)}`, {
-            method:'DELETE',
-          });
-          await loadSnapshot();
-          document.getElementById('modalBody').innerHTML = renderModal();
-          bindActions();
-          showToast(`${proto.toUpperCase()} 포트를 삭제했습니다.${result.client_notified ? ' 클라이언트에도 반영했습니다.' : ''}`,'ok');
-        }catch(err){
-          showToast(`포트 삭제 실패: ${err.message}`,'err',2800);
-        }
-      };
-    });
-    const addBtn = document.getElementById('addPortBtn');
-    if(addBtn){
-      addBtn.onclick = async ()=>{
-        const payload = {
-          proto: document.getElementById('mapProto').value,
-          name: document.getElementById('mapName').value.trim(),
-          host: document.getElementById('mapHost').value.trim(),
-          port: Number(document.getElementById('mapPort').value || 0),
-          remote_port: Number(document.getElementById('mapRemotePort').value || 0),
-        };
-        try{
-          const res = await api(`/api/tunnels/${encodeURIComponent(sub)}/mappings`, {
-            method:'POST',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify(payload),
-          });
-          await loadSnapshot();
-          document.getElementById('modalBody').innerHTML = renderModal();
-          bindActions();
-          showToast(`${payload.proto.toUpperCase()} 포트 ${res.mapping.remote_port} 추가 완료`,'ok');
-        }catch(err){
-          showToast(`포트 추가 실패: ${err.message}`,'err',2800);
-        }
-      };
-    }
-  };
-
-  const p = openCustomModal(`포트 관리 (${sub})`, renderModal(), '닫기');
-  bindActions();
-  await p;
-}
-
-/* ===== 전역 스케줄 저장 버튼 동작 ===== */
-document.getElementById('saveSch').onclick = async ()=>{
-  try{
-    const snap = lastSnapshot || await loadSnapshot();
-    const cur = (snap && snap.access_schedules) || [];
-    const items = await openScheduleModal('GLOBAL', cur);
-    if(items===null) return;
-    await api('/api/admin/schedule', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(items)});
-    await loadSnapshot();
-    showToast('전역 시간대가 저장되었습니다.','ok');
-  }catch(err){
-    showToast(`전역 시간대 저장 실패: ${err.message}`,'err',2800);
-  }
-};
-
-/* 초기/기타 액션 */
-document.getElementById('prevLogsBtn').onclick = loadLogListAndOpenFirst;
-document.getElementById('openAgg').onclick = openAggModal;
-document.querySelectorAll('.rail-link').forEach(link=>{
-  link.onclick = ()=> switchSection(link.dataset.section || 'overviewSection');
-});
-
-document.getElementById('loadSel').onclick = async ()=>{
-  const name = document.getElementById('logSel').value;
-  if(!name) return showToast('선택된 로그가 없습니다.','warn');
-  try{
-    const result = await api('/api/logs/get?fmt=json&mode=tail&lines=900&name='+encodeURIComponent(name));
-    const pre=document.getElementById('logs');
-    pre.textContent = (result.truncated ? `[tail preview] ${formatLogMeta(result.meta)}\n\n` : '') + (result.text || '');
-    pre.scrollTop = pre.scrollHeight;
-    showToast('로그 로드 완료','ok');
-  }catch(err){
-    showToast(`로그 로드 실패: ${err.message}`,'err',2800);
-  }
-};
-document.getElementById('saveIp').onclick = async ()=>{
-  const raw=document.getElementById('ipAllow').value.trim();
-  const arr = raw ? raw.split(',').map(s=>s.trim()).filter(Boolean) : [];
-  try{
-    await api('/api/admin/ip-allow', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({allow:arr})});
-    await loadSnapshot();
-    showToast('접근 허용 목록을 저장했습니다.','ok');
-  }catch(err){
-    showToast(`허용 목록 저장 실패: ${err.message}`,'err',2800);
-  }
-};
-document.getElementById('saveTok').onclick = async ()=>{
-  const raw=document.getElementById('tokens').value.trim();
-  const arr = raw ? raw.split(',').map(s=>s.trim()).filter(Boolean) : [];
-  try{
-    await api('/api/admin/tokens', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tokens:arr})});
-    await loadSnapshot();
-    showToast('토큰 목록을 저장했습니다.','ok');
-  }catch(err){
-    showToast(`토큰 저장 실패: ${err.message}`,'err',2800);
-  }
-};
-document.getElementById('addDenyBtn').onclick = async ()=>{
-  const raw=document.getElementById('denyRuleInput').value.trim();
-  const arr = raw ? raw.split(',').map(s=>s.trim()).filter(Boolean) : [];
-  if(!arr.length){
-    showToast('추가할 차단 규칙을 입력하세요.','warn');
-    return;
-  }
-  try{
-    const next = Array.from(new Set([...currentGlobalDenyRules(), ...arr])).sort();
-    await api('/api/admin/tunnel-ip-deny', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({deny:next})});
-    await loadSnapshot();
-    document.getElementById('denyRuleInput').value = '';
-    showToast('전역 차단 규칙을 저장했습니다.','ok');
-  }catch(err){
-    showToast(`전역 차단 저장 실패: ${err.message}`,'err',2800);
-  }
-};
-document.getElementById('denySearchBtn').onclick = ()=>{
-  globalDenyState.query = document.getElementById('denySearchInput').value.trim();
-  globalDenyState.page = 1;
-  renderGlobalDenyList();
-};
-document.getElementById('saveBot').onclick = async ()=>{
-  const payload = {
-    enabled: document.getElementById('botBlockEnabled').checked,
-    block_empty_ua: document.getElementById('botBlockEmptyUa').checked,
-    rules: document.getElementById('botRules').value.split(/\\n+/).map(s=>s.trim()).filter(Boolean),
-  };
-  try{
-    await api('/api/admin/bot-blocking', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-    await loadSnapshot();
-    showToast('봇 차단 정책을 저장했습니다.','ok');
-  }catch(err){
-    showToast(`봇 차단 저장 실패: ${err.message}`,'err',2800);
-  }
-};
-document.getElementById('clearLog').onclick = async ()=>{
-  try{
-    await api('/api/admin/logs/clear', {method:'POST'});
-    document.getElementById('logs').textContent = '';
-    showToast('실시간 로그를 비웠습니다.','ok');
-  }catch(err){
-    showToast(`로그 초기화 실패: ${err.message}`,'err',2800);
-  }
-};
-document.getElementById('refreshBtn').onclick = async ()=>{
-  await requestDashboardSnapshot();
-  showToast('WS 스냅샷을 다시 요청했습니다.','ok');
-};
-
-/* 초기 로드 */
-switchSection('overviewSection');
-renderBandwidthTable();
-loadLogList();
-localizeElement(document.body);
-startLocalizationObserver();
-connectWS();
-</script>
-</body></html>
-"""
-
-@web.middleware
-async def admin_ip_mw(request, handler):
-    if request.path.startswith("/dashboard") or request.path.startswith("/api/") or request.path=="/admin_ws":
-        ring_log(f"ADMIN access {request_ip_label(request)} {request.method} {request.path}")
-    return await handler(request)
-
-# ----- 로그인/로그아웃 -----
-async def logout(request: web.Request) -> web.Response:
-    token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
-    if token:
-        ADMIN_SESSIONS.pop(token, None)
-    resp = web.HTTPFound("/login")
-    resp.del_cookie(ADMIN_SESSION_COOKIE, path="/")
-    return resp
-
-async def login(request: web.Request) -> web.Response:
-    if not ip_allowed(client_ip(request)):
-        return web.Response(status=403, text="Forbidden by IP allowlist")
-    if admin_authenticated(request):
-        raise web.HTTPFound("/dashboard")
-    return web.Response(text=LOGIN_HTML, content_type="text/html")
-
-async def api_login(request: web.Request) -> web.Response:
-    if not ip_allowed(client_ip(request)):
-        return web.json_response({"ok":False, "reason":"forbidden_by_ip"}, status=403)
-    if not ADMIN_USER or not ADMIN_PASS:
-        return web.json_response({"ok":False, "reason":"admin_not_configured"}, status=500)
-    body = await request.json()
-    username = (body.get("username") or "").strip()
-    password = body.get("password") or ""
-    if username != ADMIN_USER or password != ADMIN_PASS:
-        return web.json_response({"ok":False, "reason":"invalid_credentials"}, status=401)
-    token = create_admin_session()
-    resp = web.json_response({"ok":True, "redirect":"/dashboard"})
-    resp.set_cookie(
-        ADMIN_SESSION_COOKIE,
-        token,
-        max_age=ADMIN_SESSION_TTL,
-        httponly=True,
-        samesite="Lax",
-        secure=request.secure,
-        path="/",
-    )
-    return resp
-
-@require_admin
-async def dashboard_page(request: web.Request) -> web.Response:
-    return web.Response(text=DASH_HTML, content_type="text/html")
-
-@require_admin
-async def admin_ws(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(heartbeat=15.0)
-    await ws.prepare(request)
-    ADMIN_WSS.append(ws)
-    await ws.send_json({"kind":"snapshot_logs","lines": list(LOG_RING)})
-    await send_dashboard_snapshot(ws)
-    try:
-        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                if link:
+                    await on_frame(link.tunnel, msg.data)
+                continue
             if msg.type != WSMsgType.TEXT:
                 continue
             try:
                 data = json.loads(msg.data)
-            except Exception:
+            except ValueError:
+                await close_ws(ws, b"invalid json", WSCloseCode.PROTOCOL_ERROR)
+                break
+            if not isinstance(data, dict):
                 continue
-            if data.get("type") == "request_snapshot":
-                await send_dashboard_snapshot(ws)
+            if data.get("type") in ("register", "connect"):
+                if link:
+                    continue
+                link = await connect_managed(ws, data, peer)
+                if link:
+                    deadline.cancel()
+                    continue
+                failures += 1
+                if failures >= 3:
+                    await close_ws(ws, b"register_failed", WSCloseCode.POLICY_VIOLATION)
+                    break
+            elif link:
+                await on_message(link, data)
     finally:
-        with contextlib.suppress(ValueError):
-            ADMIN_WSS.remove(ws)
+        deadline.cancel()
+        OPEN_SOCKETS.discard(ws)
+        if link and link in link.tunnel.links:
+            link.tunnel.drop_link(link)
+            note_link(link, "disconnected")
+            broadcast_refresh()
     return ws
 
-# ====== 관리 API ======
-@require_admin
-async def api_tunnels(request: web.Request) -> web.Response:
-    return web.json_response(dashboard_snapshot_payload())
+
+async def on_frame(tunnel: Tunnel, frame: bytes) -> None:
+    if len(frame) < 17:
+        return
+    kind, sid, payload = frame[0], frame[1:17], frame[17:]
+    if kind in (F_TCP_DATA, F_TCP_EOF):
+        stream = tunnel.streams.get(sid)
+        if stream:
+            try:
+                if kind == F_TCP_DATA:
+                    tunnel.count(tx=len(payload))
+                    stream.inbox.put(payload)
+                else:
+                    stream.inbox.put(EOF)
+            except StreamClosed:
+                stream.abort()
+    elif kind == F_UDP_DATA:
+        tunnel.udp_to_visitor(sid, payload)
+    elif kind == F_WINDOW:
+        target = tunnel.streams.get(sid) or tunnel.http.get(sid)
+        if target:
+            target.window.credit(int.from_bytes(payload[:4], "big"))
+    elif kind in (F_HTTP_RES, F_HTTP_RES_END):
+        exchange = tunnel.http.get(sid)
+        if exchange:
+            try:
+                exchange.inbox.put(payload if kind == F_HTTP_RES else EOF)
+            except StreamClosed:
+                exchange.fail("receive window exceeded")
+
+
+async def on_message(link: Link, data: Dict[str, Any]) -> None:
+    tunnel, mtype = link.tunnel, data.get("type")
+    if mtype == "tcp_close":
+        stream = tunnel.streams.get(sid_bytes(data.get("stream_id")))
+        if stream:
+            stream.close_from_client()
+    elif mtype == "udp_close":
+        flow = tunnel.flows.get(sid_bytes(data.get("flow_id")))
+        if flow:
+            tunnel.close_flow(flow, notify=False)
+    elif mtype == "http_head":
+        exchange = tunnel.http.get(sid_bytes(data.get("id")))
+        if exchange and not exchange.head.done():
+            exchange.head.set_result(data)
+    elif mtype == "http_error":
+        exchange = tunnel.http.get(sid_bytes(data.get("id")))
+        if exchange:
+            exchange.fail(str(data.get("reason") or "upstream error"))
+    elif mtype == "drain":
+        link.draining = True
+    elif mtype == "log":
+        tunnel.event("warning", link=link, message=str(data.get("message") or "")[:300])
+
+
+# ===== 공개 HTTP 프록시 =====
+ERROR_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{code} {title}</title><style>:root{{color-scheme:light dark}}body{{margin:0;min-height:100vh;display:grid;
+place-items:center;font:16px/1.6 system-ui,sans-serif;background:light-dark(#f3f5f2,#0f1512);
+color:light-dark(#18231d,#e3ebe5)}}main{{max-width:30rem;padding:2rem}}b{{font-size:.85rem;opacity:.65}}
+h1{{font-size:1.4rem;margin:.3rem 0 .6rem}}p{{margin:0;opacity:.8}}</style>
+<main><b>{code}</b><h1>{title}</h1><p>{text}</p></main>"""
+
+ERRORS = {
+    "no_route": (404, "페이지를 찾을 수 없습니다", "이 주소에 맞는 경로가 등록되어 있지 않습니다.",
+                 "Not found", "No route matches this address."),
+    "tunnel_down": (502, "터널이 연결되어 있지 않습니다", "이 주소를 제공하는 클라이언트가 꺼져 있거나 네트워크에 문제가 있습니다.",
+                    "Tunnel offline", "The client that serves this address is offline or unreachable."),
+    "forbidden": (403, "접근할 수 없습니다", "이 터널의 접근 정책에 따라 차단되었습니다.",
+                  "Access denied", "Blocked by this tunnel's access policy."),
+    "quota": (429, "사용량을 초과했습니다", "이 터널에 설정된 대역폭 한도를 모두 사용했습니다.",
+              "Quota exceeded", "This tunnel has used up its bandwidth limit."),
+    "bad_gateway": (502, "앱에 연결할 수 없습니다", "터널은 연결되어 있지만 뒤에 있는 앱이 응답하지 않습니다.",
+                    "App unreachable", "The tunnel is up, but the app behind it did not respond."),
+    "timeout": (504, "응답 시간이 초과되었습니다", "앱이 제한 시간 안에 응답하지 않았습니다.",
+                "Timed out", "The app did not respond in time."),
+}
+
+
+def error_response(request: web.Request, key: str) -> web.Response:
+    code, title, text, title_en, text_en = ERRORS[key]
+    if not request.headers.get("Accept-Language", "").lower().startswith("ko"):
+        title, text = title_en, text_en
+    if "text/html" in request.headers.get("Accept", ""):
+        return web.Response(status=code, content_type="text/html",
+                            text=ERROR_PAGE.format(code=code, title=title, text=text))
+    return web.Response(status=code, text=title)
+
+
+def strip_admin_cookie(value: str) -> str:
+    return "; ".join(p for p in (c.strip() for c in value.split(";"))
+                     if p and p.split("=", 1)[0].strip() not in (ADMIN_SESSION_COOKIE, access.COOKIE))
+
+
+def outgoing_headers(request: web.Request, ip: str) -> List[List[str]]:
+    drop = HOP_BY_HOP_HEADERS | FORWARDING_HEADERS | access.PRIVATE_HEADERS | {
+        h.strip().lower() for h in request.headers.get("Connection", "").split(",") if h.strip()}
+    headers = []
+    for key, value in request.headers.items():
+        low = key.lower()
+        if low in drop:
+            continue
+        if low == "cookie":
+            value = strip_admin_cookie(value)
+            if not value:
+                continue
+        headers.append([key, value])
+    headers += [["X-Forwarded-For", ip], ["X-Real-IP", ip], ["X-Forwarded-Host", request.host],
+                ["X-Forwarded-Proto", "https" if request_is_https(request) else "http"]]
+    if request.get("access_user"):
+        headers.append([access.USER_HEADER, request["access_user"]])
+    return headers
+
+
+def visitor_headers(raw: Any) -> List[Tuple[str, str]]:
+    pairs = [(str(k), str(v)) for k, v in raw or []]
+    drop = HOP_BY_HOP_HEADERS | {h.strip().lower() for k, v in pairs if k.lower() == "connection"
+                                 for h in v.split(",")}
+    out = []
+    for key, value in pairs:
+        low = key.lower()
+        if low in drop or "\n" in value or "\r" in value:
+            continue
+        # 터널 뒤의 앱이 상위 도메인 쿠키로 관리자 세션을 덮어쓰지 못하게 한다
+        if low == "set-cookie" and value.split("=", 1)[0].strip() in (ADMIN_SESSION_COOKIE, access.COOKIE):
+            continue
+        out.append((key, value))
+    return out
+
+
+def wants_websocket(request: web.Request) -> bool:
+    return (request.method == "GET" and request.headers.get("Upgrade", "").lower() == "websocket"
+            and "upgrade" in request.headers.get("Connection", "").lower())
+
+
+async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
+                              route: Optional[Dict[str, Any]]) -> web.StreamResponse:
+    ip, started = client_ip(request), time.monotonic()
+    if bot_ip_blocked(ip):
+        return error_response(request, "forbidden")
+    user_agent = request.headers.get("User-Agent", "")
+    if ua_blocked(user_agent):
+        note_suspicious(ip, f"ua:{request.path}", SCAN_THRESHOLD)
+        ring_log(f"BOT BLOCK {ip} {request.method} {request.path[:120]} UA={user_agent[:120]}")
+        return error_response(request, "forbidden")
+    if tunnel is None:
+        note_suspicious(ip, f"host:{request.host}{request.path}", SCAN_THRESHOLD)
+        return error_response(request, "no_route")
+    if tunnel_ip_blocked(ip, tunnel.sub) or not access_allowed(tunnel.sub):
+        return error_response(request, "forbidden")
+    if not tunnel.policy_ok():
+        return error_response(request, "quota")
+    gate = check_access(request, tunnel, route, ip)
+    if gate is not None:
+        tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
+                     status=gate.status, ms=0)
+        return gate
+    record_ip_seen(tunnel.sub, ip)
+    response, why = None, ""
+    try:
+        response = await serve_route(request, tunnel, route, ip)
+    except asyncio.TimeoutError:
+        response, why = error_response(request, "timeout"), "timeout"
+    except (StreamClosed, ConnectionError, RuntimeError) as exc:
+        response, why = error_response(request, "bad_gateway"), str(exc)
+        logger.debug("proxy %s failed: %s", tunnel.label, exc)
+    if route and why:
+        tunnel.route_errors[route["id"]] = {"at": now_iso(), "reason": why[:200]}
+    elif route:
+        tunnel.route_errors.pop(route["id"], None)
+    tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
+                 status=response.status, ms=int((time.monotonic() - started) * 1000), **({"error": why} if why else {}))
+    tunnel.requests[response.status // 100] = tunnel.requests.get(response.status // 100, 0) + 1
+    if response.status == 404:
+        note_suspicious(ip, f"404:{request.path}", SCAN_THRESHOLD)
+    return response
+
+
+HELLO_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tunneler</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;
+place-items:center;font:16px/1.6 system-ui,sans-serif}</style><main><h1>Hello from Tunneler</h1>
+<p>이 주소의 경로가 정상으로 연결되었습니다.<br>This route works.</p></main>"""
+
+
+async def serve_route(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str
+                      ) -> web.StreamResponse:
+    if route is None:
+        return error_response(request, "no_route")
+    service = route["service"]
+    if service.startswith("http_status:"):
+        return web.Response(status=int(service[12:]))
+    if service == "hello_world":
+        return web.Response(text=HELLO_PAGE, content_type="text/html")
+    link = await tunnel.ready_link()
+    if link is None:
+        return error_response(request, "tunnel_down")
+    try:
+        return await proxy_http(request, tunnel, link, ip, route)
+    except ConnectionLost:
+        # 앱이 응답하기 전에 연결이 끊겼다. 두 번 실행해도 안전한 요청만 다른 연결로 다시 보낸다
+        if request.method not in ("GET", "HEAD", "OPTIONS") or request.can_read_body:
+            raise
+        link = await tunnel.ready_link(avoid=link)
+        if link is None:
+            raise
+        return await proxy_http(request, tunnel, link, ip, route)
+
+
+def request_target(request: web.Request) -> str:
+    raw = request.raw_path
+    return raw if raw.startswith("/") else request.rel_url.raw_path_qs or "/"
+
+
+async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, route: Dict[str, Any]
+                     ) -> web.StreamResponse:
+    exchange = HttpExchange(link)
+    tunnel.http[exchange.id] = exchange
+    link.load += 1
+    sid = str(uuid.UUID(bytes=exchange.id))
+    upgrade = wants_websocket(request)
+    has_body = request.can_read_body and not upgrade
+    upload: Optional[asyncio.Task] = None
+    finished = False
+    response: Optional[web.StreamResponse] = None
+
+    async def send_body(read) -> None:
+        while True:
+            chunk = await read(await exchange.window.wait())
+            exchange.upload_at = time.monotonic()
+            if not chunk:
+                break
+            exchange.window.available -= len(chunk)
+            tunnel.count(rx=len(chunk))
+            await link.send_frame(F_HTTP_REQ, exchange.id, chunk)
+        await link.send_frame(F_HTTP_REQ_END, exchange.id)
+
+    def start_upload(read) -> asyncio.Task:
+        task = asyncio.create_task(send_body(read))
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        return task
+
+    try:
+        await link.send_json({"type": "http_open", "id": sid, "request": {
+            "method": request.method, "path_qs": request_target(request), "headers": outgoing_headers(request, ip),
+            "body": has_body, "upgrade": upgrade,
+            "host": request.host, "service": route["service"], "options": route["options"]}})
+        if has_body:
+            upload = start_upload(request.content.read)
+        started = time.monotonic()
+        while not exchange.head.done():
+            idle = time.monotonic() - max(started, exchange.upload_at)  # 업로드가 진행 중이면 기다린다
+            if idle >= REQUEST_TIMEOUT:
+                raise asyncio.TimeoutError
+            await asyncio.wait({exchange.head}, timeout=REQUEST_TIMEOUT - idle)
+        head = exchange.head.result()
+
+        response = web.StreamResponse(status=int(head.get("status") or 502), reason=head.get("reason") or None)
+        for key, value in visitor_headers(head.get("headers")):
+            response.headers.add(key, value)
+        switched = response.status == 101
+        if switched:
+            if not upgrade:
+                raise StreamClosed("unexpected upgrade")
+            response.headers["Connection"], response.headers["Upgrade"] = "Upgrade", "websocket"
+            response.force_close()
+        await response.prepare(request)
+        if switched:
+            feed = RawFeed(request.protocol)
+            request.protocol.set_parser(feed)
+            upload = start_upload(feed.read)
+            # 어느 쪽이든 끝나면 연결 전체를 닫는다
+            upload.add_done_callback(lambda _: exchange.inbox.finish())
+        credit = 0
+        while True:
+            item = await exchange.inbox.get()
+            if item is EOF:
+                break
+            if item is CLOSE:
+                raise StreamClosed("response truncated")
+            tunnel.count(tx=len(item))
+            await response.write(item)
+            credit += len(item)
+            if credit >= RECV_WINDOW // 4 or (switched and not tunnel.policy_ok()):
+                if not tunnel.policy_ok():
+                    raise StreamClosed("policy")
+                await link.send_frame(F_WINDOW, exchange.id, credit.to_bytes(4, "big"))
+                credit = 0
+        await response.write_eof()
+        finished = not switched
+        return response
+    except (StreamClosed, ConnectionError, RuntimeError):
+        if response is None or not response.prepared:
+            raise
+        if request.transport:  # 이미 본문을 보내던 중이면 잘린 응답임을 방문자가 알 수 있게 끊는다
+            request.transport.close()
+        return response
+    finally:
+        tunnel.http.pop(exchange.id, None)
+        link.load -= 1
+        if upload:
+            upload.cancel()
+        if not finished:
+            link.post_json({"type": "http_cancel", "id": sid})
+
+
+# ===== 관리자 인증 =====
+ADMIN_SESSIONS: Dict[str, float] = {}
+
+
+class LoginGuard:
+    """같은 IP의 연속 실패를 점점 길게 막는다."""
+
+    FREE, WINDOW, MAX_LOCK = 5, 900.0, 900.0
+
+    def __init__(self, what: str = "LOGIN") -> None:
+        self.what = what
+        self.items: Dict[str, List[float]] = {}  # key -> [실패 수, 마지막 실패, 잠금 해제]
+
+    @staticmethod
+    def key(ip: str) -> str:
+        obj = ipaddress.ip_address(ip)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False)) if obj.version == 6 else ip
+
+    def retry_after(self, ip: str) -> int:
+        item = self.items.get(self.key(ip))
+        return max(0, int(item[2] - time.monotonic() + 0.999)) if item else 0
+
+    def fail(self, ip: str) -> None:
+        now, key = time.monotonic(), self.key(ip)
+        count = self.items[key][0] if key in self.items and now - self.items[key][1] < self.WINDOW else 0
+        count += 1
+        lock = 0.0 if count < self.FREE else min(self.MAX_LOCK, 15.0 * 2 ** (count - self.FREE))
+        self.items[key] = [count, now, now + lock]
+        ring_log(f"{self.what} FAIL from {ip} ({int(count)})")
+
+    def success(self, ip: str) -> None:
+        self.items.pop(self.key(ip), None)
+
+    def prune(self) -> None:
+        now = time.monotonic()
+        for key in [k for k, v in self.items.items() if now - v[1] > self.WINDOW and v[2] < now]:
+            del self.items[key]
+
+
+LOGIN_GUARD = LoginGuard("ADMIN LOGIN")
+TURN_GUARD = LoginGuard("TURN API")
+
+
+def credentials_ok(user: str, password: str) -> bool:
+    if not ADMIN_USER or not ADMIN_PASS:
+        return False
+    user_ok = hmac.compare_digest(user.encode("utf-8"), ADMIN_USER.encode("utf-8"))
+    pass_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
+    return user_ok and pass_ok
+
+
+def session_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+
+
+def admin_session_valid(request: web.Request) -> bool:
+    token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
+    if not token:
+        return False
+    key, now = session_key(token), time.time()
+    if ADMIN_SESSIONS.get(key, 0) <= now:
+        ADMIN_SESSIONS.pop(key, None)
+        return False
+    ADMIN_SESSIONS[key] = now + ADMIN_SESSION_TTL
+    return True
+
+
+def basic_auth_ok(request: web.Request) -> bool:
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Basic "):
+        return False
+    ip = client_ip(request)
+    if LOGIN_GUARD.retry_after(ip):
+        return False
+    try:
+        user, password = base64.b64decode(auth[6:]).decode("utf-8").split(":", 1)
+    except ValueError:
+        return False
+    if credentials_ok(user, password):
+        LOGIN_GUARD.success(ip)
+        return True
+    LOGIN_GUARD.fail(ip)
+    return False
+
+
+def require_admin(handler):
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request):
+        if not admin_ip_ok(client_ip(request)):
+            return web.json_response({"ok": False, "reason": "forbidden_by_ip"}, status=403)
+        if admin_session_valid(request) or basic_auth_ok(request):
+            return await handler(request)
+        if request.path.startswith("/api/") or request.path == "/admin_ws":
+            return web.json_response({"ok": False, "reason": "unauthorized"}, status=401)
+        raise web.HTTPFound("/login")
+    return wrapper
+
+
+# ===== 요청 분류 =====
+def is_ip_literal(host: str) -> bool:
+    return normalize_ip(host) is not None
+
+
+def request_hostname(request: web.Request) -> str:
+    host = request.host.strip().lower()
+    host = host.split("]")[0] + "]" if host.startswith("[") else host.split(":")[0]
+    return host.rstrip(".")
+
+
+def same_origin(request: web.Request) -> bool:
+    """터널 페이지 등 다른 출처에서 관리자 쿠키로 요청하는 것을 막는다."""
+    if request.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+        return False
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return True
+    return (urlsplit(origin).hostname or "") == (urlsplit("//" + request.host).hostname or "?")
+
+
+ADMIN_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                               "img-src 'self' data:; connect-src 'self' ws: wss:; form-action 'self'; "
+                               "base-uri 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+@web.middleware
+async def gateway(request: web.Request, handler):
+    host = request_hostname(request)
+    tunnel_id, route = ROUTES.match(host, request_target(request))
+    if tunnel_id and tunnel_id in TUNNELS:
+        return await public_http_handler(request, TUNNELS[tunnel_id], route)
+    if request.path == "/_ws":
+        return await handler(request)
+    if BASE_DOMAIN and host.endswith("." + BASE_DOMAIN):  # 등록되지 않은 주소에서 관리 화면을 보여 주지 않는다
+        return await public_http_handler(request, None, None)
+
+    unsafe = request.method not in ("GET", "HEAD", "OPTIONS")
+    if (unsafe or request.path == "/admin_ws") and not same_origin(request):
+        ring_log(f"ADMIN REJECT cross-origin {client_ip(request)} {request.method} {request.path}")
+        return web.json_response({"ok": False, "reason": "cross_origin"}, status=403)
+    if unsafe and request.path.startswith("/api/"):
+        ring_log(f"ADMIN {client_ip(request)} {request.method} {request.path}")
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        exc.headers.update(ADMIN_HEADERS)
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        logger.warning("잘못된 관리 요청 %s %s: %r", request.method, request.path, exc)
+        return web.json_response({"ok": False, "reason": "bad_request"}, status=400)
+    if not response.prepared:
+        response.headers.update(ADMIN_HEADERS)
+        if not request.path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ===== 대시보드 실시간 전송 =====
+class AdminFeed:
+    """느린 대시보드 하나가 서버 메모리를 쓰지 않도록 전송 큐를 제한한다."""
+
+    def __init__(self, ws: web.WebSocketResponse):
+        self.ws = ws
+        self.watch = ""  # 실시간 로그를 보고 있는 터널
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+
+    def put(self, payload: str) -> None:
+        with contextlib.suppress(asyncio.QueueFull):
+            self.queue.put_nowait(payload)
+
+    async def run(self) -> None:
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            while True:
+                await self.ws.send_str(await self.queue.get())
+
+
+ADMIN_FEEDS: Set[AdminFeed] = set()
+WATCHED: Set[str] = set()
+BW_HISTORY: Deque[Dict[str, Any]] = deque(maxlen=180)
+_refresh_wanted = False
+
+
+def broadcast(event: Dict[str, Any]) -> None:
+    if ADMIN_FEEDS:
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        for feed in ADMIN_FEEDS:
+            feed.put(payload)
+
+
+def broadcast_refresh() -> None:
+    """변경이 몰려도 한 번만 보내도록 표시만 해 둔다."""
+    global _refresh_wanted
+    _refresh_wanted = True
+
+
+def snapshot() -> Dict[str, Any]:
+    now = time.time()
+    return {
+        "ok": True, "version": APP_VERSION, "base_domain": BASE_DOMAIN,
+        "tcp_range": [TCP_START, TCP_END], "udp_range": [UDP_START, UDP_END],
+        "admin_ip_allow": STATE["admin_ip_allow"], "access_schedules": STATE["access_schedules"],
+        "bot_blocking": STATE["bot_blocking"],
+        "bot_flags": [{"ip": ip, "reason": m["reason"], "until": int(m["expires_at"])}
+                      for ip, m in sorted(BOT_IP_FLAGS.items()) if m["expires_at"] > now][:500],
+        "registration_alerts": STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:],
+        "tunnel_ip_deny": sorted(STATE["tunnel_ip_deny"]),
+        "turn": TURN.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
+        "tunnels": [managed_payload(t) for t in TUNNELS.values()],
+    }
+
+
+def watch_tunnel(feed: AdminFeed, tunnel_id: str) -> None:
+    feed.watch = tunnel_id if tunnel_id in STATE["managed_tunnels"] else ""
+    WATCHED.clear()
+    WATCHED.update(f.watch for f in ADMIN_FEEDS if f.watch)
+    if feed.watch:
+        feed.put(json.dumps({"kind": "events", "tunnel": feed.watch, "items": list(TUNNELS[feed.watch].events)},
+                            ensure_ascii=False))
+
 
 @require_admin
-async def api_disconnect(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    ok, reason = await send_control_and_wait(sub, "disconnect", timeout=5.0)
-    if ok:
-        ring_log(f"ADMIN disconnected client {sub}")
-        broadcast_refresh()
-    return web.json_response({"ok":ok, "reason":reason or ("tunnel_offline" if not ok else "")})
+async def admin_ws(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=64 * 1024, timeout=3.0)
+    await ws.prepare(request)
+    OPEN_SOCKETS.add(ws)
+    feed = AdminFeed(ws)
+    try:
+        await ws.send_json({"kind": "logs", "lines": list(LOG_RING)})
+        await ws.send_json({"kind": "bandwidth_history", "items": list(BW_HISTORY)})
+        await ws.send_json({"kind": "snapshot", "snapshot": snapshot(), "me": client_ip(request)})
+        ADMIN_FEEDS.add(feed)
+        sender = spawn(feed.run())
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    with contextlib.suppress(ValueError, AttributeError):
+                        watch_tunnel(feed, str(json.loads(msg.data).get("watch") or ""))
+        finally:
+            sender.cancel()
+    except (ConnectionError, RuntimeError):
+        pass
+    finally:
+        ADMIN_FEEDS.discard(feed)
+        watch_tunnel(feed, "")
+        OPEN_SOCKETS.discard(ws)
+    return ws
+
+
+# ===== 화면 =====
+def load_page(name: str) -> str:
+    with open(os.path.join(WEB_DIR, name), "r", encoding="utf-8") as f:
+        text = f.read()
+    digest = hashlib.sha256()
+    for asset in ("app.css", "app.js", "login.js"):
+        with open(os.path.join(WEB_DIR, asset), "rb") as f:
+            digest.update(f.read())
+    return text.replace("{{ASSET}}", digest.hexdigest()[:12]).replace("{{VERSION}}", APP_VERSION)
+
+
+PAGES = {name: load_page(name) for name in ("login.html", "dashboard.html", "access.html")}
+
+
+async def asset(request: web.Request) -> web.StreamResponse:
+    name = request.match_info["name"]
+    if name not in ("app.css", "app.js", "login.js", "favicon.svg"):
+        raise web.HTTPNotFound()
+    response = web.FileResponse(os.path.join(WEB_DIR, name))
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if request.query else "no-cache"
+    return response
+
+
+def load_client_files() -> Dict[str, bytes]:
+    """설치 명령이 내려받는 클라이언트. 서버와 같은 버전이 나가도록 서버가 직접 제공한다."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (os.path.join(here, "client"), os.path.join(here, "..", "client")):
+        ui = next((p for p in (os.path.join(here, "ui.sh"), os.path.join(here, "..", "packaging", "common", "ui.sh"))
+                   if os.path.exists(p)), "")
+        try:
+            files = {}
+            for name in ("client.py", "requirements.txt", "service.sh", "tunneler-client", "install.sh", "install.ps1", "run.py"):
+                with open(os.path.join(base, name), "rb") as f:
+                    files[name] = f.read()
+            with open(ui, "rb") as f:
+                files["ui.sh"] = f.read()
+            files["VERSION"] = (APP_VERSION + "\n").encode()
+            return files
+        except OSError:
+            continue
+    return {}
+
+
+CLIENT_FILES = load_client_files()
+
+
+def client_archive(kind: str) -> bytes:
+    names = [n for n in CLIENT_FILES if not n.startswith(("install.", "run."))]
+    out = io.BytesIO()
+    if kind == "zip":
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in names:
+                archive.writestr(name, CLIENT_FILES[name])
+    else:
+        with tarfile.open(fileobj=out, mode="w:gz") as archive:
+            for name in names:
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(CLIENT_FILES[name]), 0o644
+                archive.addfile(info, io.BytesIO(CLIENT_FILES[name]))
+    return out.getvalue()
+
+
+CLIENT_ARCHIVES = {"client.tar.gz": client_archive("tar"), "client.zip": client_archive("zip")} if CLIENT_FILES else {}
+
+
+async def client_download(request: web.Request) -> web.Response:
+    """설치 스크립트와 클라이언트. 비밀 정보가 없으므로 로그인 없이 받을 수 있다."""
+    name = request.path[1:]
+    if name in CLIENT_ARCHIVES:
+        return web.Response(body=CLIENT_ARCHIVES[name], content_type="application/octet-stream")
+    if name not in CLIENT_FILES:
+        raise web.HTTPNotFound()
+    https, host = public_origin(request)
+    if not re.fullmatch(r"[A-Za-z0-9.\[\]:_-]+", host):
+        raise web.HTTPBadRequest()
+    body = CLIENT_FILES[name].replace(b"\xef\xbb\xbf", b"").replace(b"{{ORIGIN}}", f"{'https' if https else 'http'}://{host}".encode())
+    return web.Response(body=body, content_type="text/plain", charset="utf-8")
+
+
+async def index(request: web.Request) -> web.Response:
+    raise web.HTTPFound("/dashboard")
+
+
+async def login_page(request: web.Request) -> web.Response:
+    if not admin_ip_ok(client_ip(request)):
+        return error_response(request, "forbidden")
+    if admin_session_valid(request):
+        raise web.HTTPFound("/dashboard")
+    return web.Response(text=PAGES["login.html"], content_type="text/html")
+
 
 @require_admin
-async def api_reconnect(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    ok, reason = await send_control_and_wait(sub, "restart", timeout=8.0)
-    if ok:
-        ring_log(f"ADMIN restarted client {sub}")
-        broadcast_refresh()
-    return web.json_response({"ok":ok, "reason":reason or ("tunnel_offline" if not ok else "")})
+async def dashboard_page(request: web.Request) -> web.Response:
+    return web.Response(text=PAGES["dashboard.html"], content_type="text/html")
+
+
+async def api_login(request: web.Request) -> web.Response:
+    ip = client_ip(request)
+    if not admin_ip_ok(ip):
+        return web.json_response({"ok": False, "reason": "forbidden_by_ip"}, status=403)
+    if not ADMIN_USER or not ADMIN_PASS:
+        return web.json_response({"ok": False, "reason": "admin_not_configured"}, status=500)
+    wait = LOGIN_GUARD.retry_after(ip)
+    if wait:
+        return web.json_response({"ok": False, "reason": "too_many_attempts", "retry_after": wait},
+                                 status=429, headers={"Retry-After": str(wait)})
+    body = await request.json()
+    if not credentials_ok(str(body.get("username") or "").strip(), str(body.get("password") or "")):
+        LOGIN_GUARD.fail(ip)
+        return web.json_response({"ok": False, "reason": "invalid_credentials",
+                                  "retry_after": LOGIN_GUARD.retry_after(ip)}, status=401)
+    LOGIN_GUARD.success(ip)
+    token = secrets.token_urlsafe(32)
+    ADMIN_SESSIONS[session_key(token)] = time.time() + ADMIN_SESSION_TTL
+    ring_log(f"ADMIN LOGIN {ip}")
+    response = web.json_response({"ok": True, "redirect": "/dashboard"})
+    response.set_cookie(ADMIN_SESSION_COOKIE, token, max_age=ADMIN_SESSION_TTL, httponly=True,
+                        samesite="Lax", secure=request_is_https(request), path="/")
+    return response
+
+
+async def logout(request: web.Request) -> web.Response:
+    token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
+    if token:
+        ADMIN_SESSIONS.pop(session_key(token), None)
+    response = web.HTTPFound("/login")
+    response.del_cookie(ADMIN_SESSION_COOKIE, path="/")
+    raise response
+
+
+# ===== 관리 API =====
+def ok(**data: Any) -> web.Response:
+    return web.json_response({"ok": True, **data})
+
+
+def fail(reason: str, status: int = 400, **data: Any) -> web.Response:
+    return web.json_response({"ok": False, "reason": reason, **data}, status=status)
+
+
+@require_admin
+async def api_snapshot(request: web.Request) -> web.Response:
+    return web.json_response(snapshot())
+
 
 @require_admin
 async def api_set_ip_allow(request: web.Request) -> web.Response:
     body = await request.json()
-    allow = body.get("allow") or []
+    allow, bad = split_rules(body.get("allow"))
+    if bad:
+        return fail("bad_rule", items=bad)
+    me = client_ip(request)
+    if allow and not ip_matches(me, allow):
+        return fail("would_lock_out", 409, ip=me)
     STATE["admin_ip_allow"] = allow
-    save_state(STATE)
+    save_state()
     broadcast_refresh()
-    return web.json_response({"ok":True,"admin_ip_allow":allow})
+    return ok(admin_ip_allow=allow)
 
-@require_admin
-async def api_set_tokens(request: web.Request) -> web.Response:
-    global ALLOWED_TOKENS
-    body = await request.json()
-    toks = [t.strip() for t in (body.get("tokens") or []) if t.strip()]
-    os.makedirs(os.path.dirname(TOK_FILE), exist_ok=True)
-    with open(TOK_FILE,"w",encoding="utf-8") as f:
-        f.write(",".join(toks))
-    ALLOWED_TOKENS = set(load_tokens())
-    STATE["revoked_tokens"] = [token for token in (STATE.get("revoked_tokens", []) or []) if token not in ALLOWED_TOKENS]
-    save_state(STATE)
-    ring_log(f"ADMIN updated tokens: {len(ALLOWED_TOKENS)} tokens")
-    broadcast({"kind":"log","line":"[ADMIN] tokens updated"})
-    broadcast_refresh()
-    return web.json_response({"ok":True,"tokens":list(ALLOWED_TOKENS)})
-
-@require_admin
-async def api_token_meta(request: web.Request) -> web.Response:
-    return web.json_response({"ok":True,"items":token_meta_items()})
-
-@require_admin
-async def api_token_revoke(request: web.Request) -> web.Response:
-    global ALLOWED_TOKENS
-    body = await request.json()
-    token = (body.get("token") or "").strip()
-    if not token: return web.json_response({"ok":False,"reason":"no token"})
-    if token in ALLOWED_TOKENS or token in (STATE.get("revoked_tokens", []) or []):
-        ALLOWED_TOKENS.discard(token)
-        revoked = [item for item in (STATE.get("revoked_tokens", []) or []) if item != token]
-        revoked.append(token)
-        STATE["revoked_tokens"] = sorted(dict.fromkeys(revoked))
-        with open(TOK_FILE,"w",encoding="utf-8") as f:
-            f.write(",".join(sorted(ALLOWED_TOKENS)))
-        disconnected = []
-        for sub, info in list(TUNNELS.items()):
-            if info.get("auth_token") != token:
-                continue
-            disconnected.append(sub)
-            with contextlib.suppress(Exception):
-                await info["ws"].close(message=b"token_revoked")
-        save_state(STATE)
-        ring_log(f"ADMIN revoked token: {token} disconnected={len(disconnected)}")
-        broadcast({"kind":"log","line":f"[ADMIN] token revoked: {token}"})
-        broadcast_refresh()
-        return web.json_response({"ok":True, "token":token, "disconnected":disconnected})
-    return web.json_response({"ok":False,"reason":"not found"})
 
 @require_admin
 async def api_logs_clear(request: web.Request) -> web.Response:
     LOG_RING.clear()
-    broadcast({"kind":"snapshot_logs","lines":[]})
-    return web.json_response({"ok":True})
+    broadcast({"kind": "logs", "lines": []})
+    return ok()
+
 
 @require_admin
 async def api_schedule_set(request: web.Request) -> web.Response:
-    body = await request.json()
-    items = body if isinstance(body,list) else body.get("items") or body.get("schedules") or []
-    norm=[]
-    def _ok(hm:str)->bool:
-        try:
-            h,m = [int(x) for x in hm.split(":")]
-            return 0<=h<24 and 0<=m<60
-        except: return False
-    for it in items:
-        d=(it.get("days") or "all").strip() or "all"
-        s=(it.get("start") or "00:00").strip() or "00:00"
-        e=(it.get("end") or "23:59").strip() or "23:59"
-        if not _ok(s) or not _ok(e): continue
-        norm.append({"days":d,"start":s,"end":e})
-    STATE["access_schedules"]=norm
-    save_state(STATE)
-    ring_log(f"ADMIN updated schedule: {len(norm)} rules")
-    broadcast({"kind":"log","line":"[ADMIN] schedule updated"})
+    sub = request.match_info.get("sub")
+    items, bad = normalize_schedules(await request.json())
+    if bad:
+        return fail("bad_schedule", items=bad)
+    if sub:
+        if items:
+            STATE["per_tunnel_schedules"][sub] = items
+        else:
+            STATE["per_tunnel_schedules"].pop(sub, None)
+    else:
+        STATE["access_schedules"] = items
+    save_state()
+    ring_log(f"ADMIN updated schedule {sub or 'global'}: {len(items)} rules")
     broadcast_refresh()
-    return web.json_response({"ok":True,"items":norm})
+    return ok(items=items)
+
 
 @require_admin
-async def api_tunnel_schedule_get(request: web.Request) -> web.Response:
+async def api_schedule_get(request: web.Request) -> web.Response:
     sub = request.match_info["sub"]
-    items = (STATE.get("per_tunnel_schedules") or {}).get(sub, [])
-    return web.json_response({"ok": True, "sub": sub, "items": items})
+    return ok(sub=sub, items=STATE["per_tunnel_schedules"].get(sub) or [])
 
-@require_admin
-async def api_tunnel_schedule_set(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    body = await request.json()
-    items = body if isinstance(body, list) else body.get("items", [])
-    norm=[]
-    def _ok(hm:str)->bool:
-        try:
-            h,m = [int(x) for x in hm.split(":")]
-            return 0<=h<24 and 0<=m<60
-        except: return False
-    for it in items:
-        d=(it.get("days") or "all").strip() or "all"
-        s=(it.get("start") or "00:00").strip() or "00:00"
-        e=(it.get("end") or "23:59").strip() or "23:59"
-        if not _ok(s) or not _ok(e): continue
-        norm.append({"days":d,"start":s,"end":e})
-    STATE.setdefault("per_tunnel_schedules", {})[sub] = norm
-    save_state(STATE)
-    ring_log(f"ADMIN set per-tunnel schedule for {sub}: {len(norm)} rules")
-    broadcast({"kind":"log","line":f"[ADMIN] schedule set for {sub}"})
-    return web.json_response({"ok":True,"sub":sub,"items":norm})
+
+def drop_blocked_ips() -> int:
+    return sum(t.disconnect_ip(ip) for t in list(TUNNELS.values()) for ip in list(t.ips)
+               if tunnel_ip_blocked(ip, t.sub))
+
 
 @require_admin
 async def api_set_tunnel_deny(request: web.Request) -> web.Response:
-    body = await request.json()
-    deny = sorted(dict.fromkeys([x.strip() for x in (body.get("deny") or []) if x.strip()]))
+    deny, bad = split_rules((await request.json()).get("deny"))
+    if bad:
+        return fail("bad_rule", items=bad)
     STATE["tunnel_ip_deny"] = deny
-    save_state(STATE)
-    await disconnect_blocked_ips()
-    ring_log(f"ADMIN updated tunnel deny IPs: {len(deny)} items")
-    broadcast({"kind":"log","line":"[ADMIN] tunnel deny updated"})
+    save_state()
+    closed = drop_blocked_ips()
+    ring_log(f"ADMIN updated global deny: {len(deny)} rules closed={closed}")
     broadcast_refresh()
-    return web.json_response({"ok":True,"deny":deny})
+    return ok(deny=deny, closed=closed)
+
 
 @require_admin
 async def api_set_bot_blocking(request: web.Request) -> web.Response:
-    body = await request.json()
-    cfg = normalized_bot_blocking({
-        "enabled": body.get("enabled", True),
-        "block_empty_ua": body.get("block_empty_ua", True),
-        "rules": body.get("rules") or [],
-    })
-    STATE["bot_blocking"] = cfg
-    save_state(STATE)
-    ring_log(f"ADMIN updated bot blocking: enabled={cfg['enabled']} rules={len(cfg['rules'])} empty_ua={cfg['block_empty_ua']}")
+    STATE["bot_blocking"] = normalized_bot_blocking(await request.json())
+    save_state()
+    ring_log(f"ADMIN updated bot blocking enabled={STATE['bot_blocking']['enabled']}")
     broadcast_refresh()
-    return web.json_response({"ok":True, "bot_blocking":cfg})
+    return ok(bot_blocking=STATE["bot_blocking"])
 
-# ===== 집계 API =====
+
 @require_admin
-async def api_usage(request: web.Request) -> web.Response:
-    sub = request.query.get("sub","").strip()
-    period = request.query.get("period","daily").strip()
-    limit = int(request.query.get("limit","30"))
-    if not sub: return web.json_response({"ok":False,"reason":"no sub"}, status=400)
-    if period not in ("daily","weekly","monthly"): return web.json_response({"ok":False,"reason":"bad period"}, status=400)
-    items = _get_usage_slice(sub, period, limit)
-    return web.json_response({"ok":True,"items":items})
+async def api_bot_unblock(request: web.Request) -> web.Response:
+    ip = str((await request.json()).get("ip") or "").strip()
+    if BOT_IP_FLAGS.pop(ip, None) is None:
+        return fail("not_found", 404)
+    ring_log(f"ADMIN cleared bot flag {ip}")
+    broadcast_refresh()
+    return ok()
+
+
+@require_admin
+async def api_alerts_clear(request: web.Request) -> web.Response:
+    STATE["registration_alerts"] = []
+    save_state()
+    broadcast_refresh()
+    return ok()
+
 
 @require_admin
 async def api_usage_all(request: web.Request) -> web.Response:
-    sub = request.query.get("sub","").strip()
-    if not sub: return web.json_response({"ok":False,"reason":"no sub"}, status=400)
-    res = {
-        "daily":   _get_usage_slice(sub, "daily", 30),
-        "weekly":  _get_usage_slice(sub, "weekly", 20),
-        "monthly": _get_usage_slice(sub, "monthly", 12),
-        "current": _current_usage_of(sub)
-    }
-    return web.json_response({"ok":True, **res})
+    sub = request.query.get("sub", "").strip()
+    if not sub:
+        return fail("no_sub")
+    return ok(daily=usage_slice(sub, "daily", 30), weekly=usage_slice(sub, "weekly", 20),
+              monthly=usage_slice(sub, "monthly", 12), current=current_usage(sub),
+              limits=STATE["per_tunnel_limits"].get(sub) or {})
 
-# ===== 한도 API =====
+
 @require_admin
 async def api_limits_get(request: web.Request) -> web.Response:
     sub = request.match_info["sub"]
-    limits = (STATE.get("per_tunnel_limits") or {}).get(sub, {})
-    return web.json_response({"ok":True,"sub":sub,"limits":limits})
+    return ok(sub=sub, limits=STATE["per_tunnel_limits"].get(sub) or {})
+
 
 @require_admin
 async def api_limits_set(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    body = await request.json()
-    def _to_bytes(v):
-        if isinstance(v,(int,float)): return int(v)
-        return 0
-    daily = body.get("daily") or 0
-    weekly= body.get("weekly") or 0
-    monthly=body.get("monthly") or 0
-    def conv_unit(x, mul):
-        try: return int(float(x)*mul)
-        except: return 0
-    daily  = _to_bytes(daily)  or conv_unit(body.get("daily_mb"), 1048576)    or conv_unit(body.get("daily_gb"), 1073741824)
-    weekly = _to_bytes(weekly) or conv_unit(body.get("weekly_mb"),1048576)    or conv_unit(body.get("weekly_gb"),1073741824)
-    monthly= _to_bytes(monthly)or conv_unit(body.get("monthly_mb"),1048576)   or conv_unit(body.get("monthly_gb"),1073741824)
-    STATE.setdefault("per_tunnel_limits", {})[sub] = {"daily":max(0,daily),"weekly":max(0,weekly),"monthly":max(0,monthly)}
-    save_state(STATE)
-    ring_log(f"ADMIN set limits for {sub}: {STATE['per_tunnel_limits'][sub]}")
-    return web.json_response({"ok":True,"sub":sub,"limits":STATE["per_tunnel_limits"][sub]})
-
-# ===== 접속 IP / 세션 조회 =====
-def _history_day_keys(sub: str, days: int) -> List[str]:
-    hist_map = IP_HISTORY.get(sub, {})
-    keys = sorted(hist_map.keys())
-    if days and keys:
-        cutoff = (datetime.datetime.now() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
-        keys = [key for key in keys if key >= cutoff]
-    return keys
+    sub, body = request.match_info["sub"], await request.json()
+    limits = {p: max(0, int(body.get(p) or 0)) for p in ("daily", "weekly", "monthly")}
+    if any(limits.values()):
+        STATE["per_tunnel_limits"][sub] = limits
+    else:
+        STATE["per_tunnel_limits"].pop(sub, None)
+    save_state()
+    if sub in TUNNELS:
+        TUNNELS[sub].policy_ok(fresh=True)
+    ring_log(f"ADMIN set limits for {sub}: {limits}")
+    broadcast_refresh()
+    return ok(sub=sub, limits=limits)
 
 
-def _paginate_rows(items: List[Any], page: int, page_size: int) -> Tuple[List[Any], int, int, int]:
-    total = len(items)
-    page_size = max(1, min(100, int(page_size or 20)))
-    pages = max(1, (total + page_size - 1) // page_size)
-    page = max(1, min(pages, int(page or 1)))
-    start = (page - 1) * page_size
-    return items[start:start + page_size], total, pages, page
+def recent_days(store: JsonStore, sub: str, days: int) -> List[str]:
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    return sorted(d for d in store.data.get(sub, {}) if d >= cutoff)
+
+
+def query_int(request: web.Request, name: str, default: int, low: int, high: int) -> int:
+    return max(low, min(high, int(request.query.get(name) or default)))
 
 
 @require_admin
 async def api_clients(request: web.Request) -> web.Response:
     sub = request.match_info["sub"]
-    days = max(1, min(365, int(request.query.get("days","30"))))
-    current_ips = _current_ips_for(sub)
-    hist_map = IP_HISTORY.get(sub, {})
-    history_dates = [
-        {"date": day, "count": len(hist_map.get(day, []) or [])}
-        for day in _history_day_keys(sub, days)
-    ]
-    return web.json_response({
-        "ok":True,
-        "sub":sub,
-        "current_ips": current_ips,
-        "history_dates": history_dates,
-        "blocked_ips": sorted(((STATE.get("per_tunnel_ip_deny") or {}).get(sub, []) or [])),
-    })
+    days = recent_days(IP_HISTORY, sub, query_int(request, "days", 30, 1, 3650))
+    return ok(sub=sub, current_ips=sorted(TUNNELS[sub].ips) if sub in TUNNELS else [],
+              history_dates=[{"date": d, "count": len(IP_HISTORY.data[sub][d])} for d in days],
+              blocked_ips=sorted(STATE["per_tunnel_ip_deny"].get(sub) or []))
+
 
 @require_admin
 async def api_client_history(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    date = (request.query.get("date") or "").strip()
-    search = (request.query.get("search") or "").strip().lower()
-    days = max(1, min(365, int(request.query.get("days", "30"))))
-    page = int(request.query.get("page", "1"))
-    page_size = int(request.query.get("page_size", "12"))
-    hist_map = IP_HISTORY.get(sub, {})
-    time_map = IP_TIMES.get(sub, {})
+    sub, date = request.match_info["sub"], request.query.get("date", "").strip()
+    search = request.query.get("search", "").strip().lower()
+    history, times = IP_HISTORY.data.get(sub, {}), IP_TIMES.data.get(sub, {})
+    days = [date] if date else reversed(recent_days(IP_HISTORY, sub, query_int(request, "days", 30, 1, 3650)))
+    rows = [(day, ip) for day in days for ip in sorted(history.get(day) or []) if search in ip.lower()]
+    size = query_int(request, "page_size", 12, 1, 100)
+    pages = max(1, -(-len(rows) // size))
+    page = query_int(request, "page", 1, 1, pages)
+    items = []
+    for day, ip in rows[(page - 1) * size:page * size]:
+        seen = (times.get(day) or {}).get(ip) or []
+        items.append({"date": day, "ip": ip, "count": len(seen),
+                      "first_seen": seen[0] if seen else "", "last_seen": seen[-1] if seen else ""})
+    return ok(sub=sub, date=date or None, search=search, items=items, total=len(rows), pages=pages, page=page)
 
-    if date:
-        rows = []
-        for ip in sorted(hist_map.get(date, []) or []):
-            if search and search not in ip.lower():
-                continue
-            times = (time_map.get(date, {}).get(ip, []) or [])
-            rows.append({
-                "date": date,
-                "ip": ip,
-                "times": times,
-                "count": len(times),
-                "last_seen": times[-1] if times else "",
-            })
-    else:
-        rows = []
-        for day in reversed(_history_day_keys(sub, days)):
-            for ip in sorted(hist_map.get(day, []) or []):
-                if search and search not in ip.lower():
-                    continue
-                times = (time_map.get(day, {}).get(ip, []) or [])
-                rows.append({
-                    "date": day,
-                    "ip": ip,
-                    "times": times,
-                    "count": len(times),
-                    "last_seen": times[-1] if times else "",
-                })
-
-    page_items, total, pages, page = _paginate_rows(rows, page, page_size)
-    return web.json_response({
-        "ok": True,
-        "sub": sub,
-        "date": date or None,
-        "search": search,
-        "items": page_items,
-        "total": total,
-        "pages": pages,
-        "page": page,
-        "page_size": page_size,
-    })
 
 @require_admin
 async def api_ip_sessions(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    ip = (request.query.get("ip") or "").strip()
+    sub, ip = request.match_info["sub"], request.query.get("ip", "").strip()
     if not ip:
-        return web.json_response({"ok":False,"reason":"no ip"}, status=400)
-    days = max(1, min(365, int(request.query.get("days","30"))))
-    ses = SESSIONS.get(sub, {})
-    keys = sorted(ses.keys())
-    if days and keys:
-        cutoff = (datetime.datetime.now() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
-        keys = [key for key in keys if key >= cutoff]
-    out=[]
-    for day in keys:
-        items = ses.get(day, {}).get(ip, [])
-        if not items: continue
-        out.append({"date": day, "items": items})
-    return web.json_response({"ok":True, "sub":sub, "ip":ip, "sessions": out})
+        return fail("no_ip")
+    rows = [rec for day in recent_days(SESSIONS, sub, query_int(request, "days", 30, 1, 3650))
+            for rec in SESSIONS.data[sub][day].get(ip, [])]
+    return ok(sub=sub, ip=ip, total=len(rows), sessions=rows[::-1][:500])
+
 
 @require_admin
-async def api_client_block_ip(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
+async def api_client_block(request: web.Request) -> web.Response:
+    sub, blocking = request.match_info["sub"], request.path.endswith("/block-ip")
+    good, bad = split_rules([(await request.json()).get("ip")])
+    if bad or not good:
+        return fail("bad_rule", items=bad)
+    rules = set(STATE["per_tunnel_ip_deny"].get(sub) or [])
+    (rules.add if blocking else rules.discard)(good[0])
+    STATE["per_tunnel_ip_deny"][sub] = sorted(rules)
+    save_state()
+    closed = drop_blocked_ips() if blocking else 0
+    ring_log(f"ADMIN {'blocked' if blocking else 'unblocked'} {good[0]} on {sub} closed={closed}")
+    broadcast_refresh()
+    return ok(sub=sub, ip=good[0], closed=closed, blocked_ips=sorted(rules))
+
+
+# ===== 터널 관리 =====
+MAX_REPLICAS = 25
+RESTART_GRACE = 5.0  # 클라이언트가 재시작할 때 요청을 붙잡아 두는 시간(초)
+MAX_LINKS_PER_REPLICA = 8
+MAX_ROUTES = 200
+ROUTES = RouteTable()
+ROUTE_LOCK: Any = None  # 이벤트 루프 안에서 만든다
+
+
+def rebuild_routes() -> None:
+    global ROUTES
+    ROUTES = RouteTable((key, rec["routes"]) for key, rec in STATE["managed_tunnels"].items())
+    publish_hostnames()
+
+
+HOSTS_FILE = os.path.join(DATA_DIR, "hostnames")
+HOSTS_STATUS_FILE = os.getenv("HOSTS_STATUS_FILE", "/var/lib/tunneler-acme/status.json")
+_hosts_written: Optional[str] = None
+_hosts_status: Tuple[float, Dict[str, str]] = (0.0, {})
+
+
+def publish_hostnames() -> None:
+    """root로 도는 tunneler-domains 작업이 이 목록을 보고 인증서를 받아 nginx에 연결한다."""
+    global _hosts_written
+    names = {r["hostname"] for rec in STATE["managed_tunnels"].values() for r in rec["routes"] if r["type"] == "http"}
+    text = "".join(f"{n}\n" for n in sorted(names) if not n.startswith("*."))
+    if text == _hosts_written:
+        return
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            with open(HOSTS_FILE, encoding="utf-8") as f:
+                if f.read() == text:
+                    _hosts_written = text
+                    return
+        atomic_write(HOSTS_FILE, text.encode())
+        _hosts_written = text
+    except OSError as exc:
+        logger.warning("호스트명 목록을 쓰지 못했습니다: %s", exc)
+
+
+def https_status() -> Dict[str, str]:
+    """호스트명별 HTTPS 상태: ok, pending, dns(주소가 이 서버가 아님), failed, off."""
+    global _hosts_status
+    try:
+        changed = os.stat(HOSTS_STATUS_FILE).st_mtime
+        if changed != _hosts_status[0]:
+            with open(HOSTS_STATUS_FILE, encoding="utf-8") as f:
+                _hosts_status = (changed, json.load(f))
+    except (OSError, ValueError):
+        return {}
+    return _hosts_status[1]
+
+
+def tunnel_secret(record: Dict[str, Any]) -> bytes:
+    return str(record.get("secret") or "").encode("utf-8")
+
+
+def public_origin(request: web.Request) -> Tuple[bool, str]:
+    """클라이언트와 설치 명령이 사용할 서버 주소."""
+    if PUBLIC_URL:
+        scheme, _, host = PUBLIC_URL.partition("://")
+        return scheme == "https", host
+    host = request.host
+    name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+    if BASE_DOMAIN and (name == "localhost" or is_ip_literal(name.strip("[]"))):
+        host = BASE_DOMAIN
+    return request_is_https(request), host
+
+
+def tunnel_token(tunnel_id: str, record: Dict[str, Any], request: web.Request) -> str:
+    """서버 주소와 인증 정보를 모두 담은 토큰. 클라이언트에는 이것만 넣으면 된다."""
+    https, host = public_origin(request)
+    payload = {"u": f"{'wss' if https else 'ws'}://{host}/_ws", "t": tunnel_id, "s": record["secret"]}
+    return base64.urlsafe_b64encode(dump_json(payload)).decode("ascii").rstrip("=")
+
+
+def text_field(data: Dict[str, Any], key: str, limit: int = 100) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]", "", str(data.get(key) or ""))[:limit]
+
+
+def note_link(link: Link, what: str) -> None:
+    """복제본의 첫 연결과 마지막 연결만 기록한다."""
+    tunnel, connector = link.tunnel, link.info["connector"]
+    if what == "connected" and sum(k.info["connector"] == connector for k in tunnel.links) != 1:
+        return
+    if what == "disconnected":
+        if any(k.info["connector"] == connector for k in tunnel.links):
+            return
+        tunnel.record["last_seen"] = now_iso()
+        save_state(now=False)
+    name = link.info.get("hostname") or link.peer
+    ring_log(f"TUNNEL {tunnel.label} replica {name} ({link.peer}) {what}")
+    tunnel.event(what, link=link, ip=link.peer)
+
+
+async def connect_managed(ws: Any, data: Dict[str, Any], peer: str) -> Optional[Link]:
+    tunnel_id, secret = str(data.get("tunnel") or ""), str(data.get("secret") or "")
+    record = STATE["managed_tunnels"].get(tunnel_id)
+    valid = hmac.compare_digest(secret.encode("utf-8"), tunnel_secret(record or {"secret": "-"})) and bool(record)
+    tunnel = TUNNELS.get(tunnel_id) if valid else None
+    connector = text_field(data, "connector", 64)
+    reason = "" if tunnel else "bad_tunnel_token"
+    if tunnel:
+        index = int_field(data, "index", 0)
+        for old in [k for k in tunnel.links if (k.info["connector"], k.info["index"]) == (connector, index)]:
+            tunnel.drop_link(old)  # 같은 연결이 다시 맺어졌다. 끊긴 것을 아직 몰랐던 이전 연결은 버린다
+            spawn(close_ws(old.ws, b"reconnected"))
+        per = [k.info["connector"] for k in tunnel.links]
+        if not connector or per.count(connector) >= MAX_LINKS_PER_REPLICA or (
+                connector not in per and len(set(per)) >= MAX_REPLICAS):
+            reason = "too_many_replicas"
+    if reason:
+        record_registration_alert(peer, record["name"] if record else tunnel_id, reason)
+        await ws.send_json({"type": "register_result", "ok": False, "reason": reason,
+                            "message": REASONS[reason]})
+        return None
+    link = Link(ws, peer, int_field(data, "window", RECV_WINDOW), {
+        "connector": connector, "index": index, "expected": max(1, min(MAX_LINKS_PER_REPLICA, int_field(data, "links", 1))),
+        "hostname": text_field(data, "hostname"), "private_ip": text_field(data, "private_ip", 45),
+        "version": text_field(data, "version", 40), "arch": text_field(data, "arch", 40),
+        "started_at": text_field(data, "started_at", 40), "transport": getattr(ws, "transport_name", "websocket")})
+    tunnel.add_link(link)
+    await link.send_json({"type": "register_result", "ok": True, "window": RECV_WINDOW,
+                          "name": record["name"], "routes": len(record["routes"])})
+    if not record.get("first_seen"):
+        record["first_seen"] = now_iso()
+        save_state(now=False)
+    note_link(link, "connected")
+    broadcast_refresh()
+    return link
+
+
+def tunnel_status(t: Tunnel) -> str:
+    if not t.links:
+        return "down" if t.record.get("first_seen") else "inactive"
+    counts: Dict[str, int] = {}
+    for link in t.links:
+        counts[link.info["connector"]] = counts.get(link.info["connector"], 0) + 1
+    full = any(counts[k.info["connector"]] >= k.info["expected"] for k in t.links)
+    return "healthy" if full else "degraded"
+
+
+def replica_items(t: Tunnel) -> List[Dict[str, Any]]:
+    groups: Dict[str, List[Link]] = {}
+    for link in t.links:
+        groups.setdefault(link.info["connector"], []).append(link)
+    return [{"id": key, "hostname": ks[0].info["hostname"], "ip": ks[0].peer, "private_ip": ks[0].info["private_ip"],
+             "version": ks[0].info["version"], "arch": ks[0].info["arch"],
+             "transport": sorted({k.info["transport"] for k in ks}), "links": len(ks),
+             "expected": ks[0].info["expected"], "load": sum(k.load for k in ks),
+             "connected_at": min(k.connected_at for k in ks)} for key, ks in groups.items()]
+
+
+def managed_payload(t: Tunnel) -> Dict[str, Any]:
+    replicas = replica_items(t)
+    routes = [{**r, "error": t.port_errors.get(r["id"]) or "", "last_error": t.route_errors.get(r["id"])}
+              for r in t.record["routes"]]
+    return {
+        "id": t.sub, "name": t.record["name"], "created_at": t.record["created_at"], "status": tunnel_status(t),
+        "last_seen": t.record.get("last_seen") or "", "replicas": replicas, "routes": routes,
+        "connected_at": min((r["connected_at"] for r in replicas), default=""),
+        "connections": len(t.streams) + len(t.flows) + len(t.http), "current_ips": sorted(t.ips),
+        "blocked_ips": sorted(STATE["per_tunnel_ip_deny"].get(t.sub) or []),
+        "schedules": STATE["per_tunnel_schedules"].get(t.sub) or [],
+        "limits": STATE["per_tunnel_limits"].get(t.sub) or {}, "usage": current_usage(t.sub),
+    }
+
+
+def clean_name(raw: Any, own_id: str = "") -> str:
+    name = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not name or len(name) > 64 or re.search(r"[\x00-\x1f\x7f]", name):
+        raise RouteError("bad_tunnel_name")
+    if any(k != own_id and r["name"].lower() == name.lower() for k, r in STATE["managed_tunnels"].items()):
+        raise RouteError("duplicate_name")
+    return name
+
+
+def managed_handler(handler):
+    """터널을 찾아 넘기고, 입력 오류를 화면이 번역할 수 있는 코드로 바꾼다."""
+    @require_admin
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.StreamResponse:
+        tunnel = TUNNELS.get(request.match_info.get("id", ""))
+        if "id" in request.match_info and not tunnel:
+            return fail("not_found", 404)
+        try:
+            return await (handler(request, tunnel) if "id" in request.match_info else handler(request))
+        except RouteError as exc:
+            return fail(str(exc))
+    return wrapper
+
+
+@managed_handler
+async def api_managed_create(request: web.Request) -> web.Response:
+    record = {"name": clean_name((await request.json()).get("name")), "secret": secrets.token_urlsafe(32),
+              "created_at": now_iso(), "routes": []}
+    tunnel_id = str(uuid.uuid4())
+    STATE["managed_tunnels"][tunnel_id] = record
+    TUNNELS[tunnel_id] = Tunnel(tunnel_id, record=record)
+    save_state()
+    rebuild_routes()
+    ring_log(f"ADMIN created tunnel {record['name']} ({tunnel_id})")
+    broadcast_refresh()
+    return ok(id=tunnel_id, name=record["name"], token=tunnel_token(tunnel_id, record, request))
+
+
+@managed_handler
+async def api_managed_token(request: web.Request, tunnel: Tunnel) -> web.Response:
+    https, host = public_origin(request)
+    return ok(token=tunnel_token(tunnel.sub, tunnel.record, request),
+              origin=f"{'https' if https else 'http'}://{host}", https=https)
+
+
+@managed_handler
+async def api_managed_rename(request: web.Request, tunnel: Tunnel) -> web.Response:
+    tunnel.record["name"] = clean_name((await request.json()).get("name"), tunnel.sub)
+    save_state()
+    broadcast_refresh()
+    return ok(name=tunnel.record["name"])
+
+
+@managed_handler
+async def api_managed_rotate(request: web.Request, tunnel: Tunnel) -> web.Response:
+    """새 토큰을 만든다. 이미 맺은 연결은 유지되고, 이전 토큰으로는 다시 연결할 수 없다."""
+    tunnel.record["secret"] = secrets.token_urlsafe(32)
+    save_state()
+    ring_log(f"ADMIN rotated token of {tunnel.label}")
+    tunnel.event("token_rotated")
+    return ok(token=tunnel_token(tunnel.sub, tunnel.record, request))
+
+
+def close_links(tunnel: Tunnel, links: List[Link], message: bytes) -> int:
+    for link in links:
+        tunnel.drop_link(link)
+        spawn(close_ws(link.ws, message, WSCloseCode.SERVICE_RESTART))
+    return len(links)
+
+
+@managed_handler
+async def api_managed_disconnect(request: web.Request, tunnel: Tunnel) -> web.Response:
+    """연결을 끊는다. 토큰이 유효한 클라이언트는 곧 다시 연결한다."""
+    replica = str((await request.json()).get("replica") or "")
+    links = [k for k in tunnel.links if not replica or k.info["connector"] == replica]
+    closed = close_links(tunnel, links, b"disconnected by admin")
+    if closed:
+        tunnel.record["last_seen"] = now_iso()
+        save_state(now=False)
+    ring_log(f"ADMIN disconnected {closed} connections of {tunnel.label}")
+    tunnel.event("disconnected_by_admin", count=closed)
+    broadcast_refresh()
+    return ok(closed=closed)
+
+
+@managed_handler
+async def api_managed_delete(request: web.Request, tunnel: Tunnel) -> web.Response:
+    key = tunnel.sub
+    async with ROUTE_LOCK:
+        del STATE["managed_tunnels"][key]
+        for name in ("per_tunnel_schedules", "per_tunnel_ip_deny", "per_tunnel_limits"):
+            STATE[name].pop(key, None)
+        save_state()
+        rebuild_routes()
+        links = list(tunnel.links)
+        tunnel.shutdown()
+    for link in links:
+        spawn(close_ws(link.ws, b"tunnel deleted", WSCloseCode.POLICY_VIOLATION))
+    for store in STORES:
+        if store.data.pop(key, None) is not None:
+            store.dirty = True
+    ring_log(f"ADMIN deleted tunnel {tunnel.label} ({key})")
+    broadcast_refresh()
+    return ok()
+
+
+def prepare_route(tunnel: Tunnel, raw: Any, old: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    route = clean_route(raw, BASE_DOMAIN)
+    route["id"] = old["id"] if old else uuid.uuid4().hex[:12]
+    if old and old["type"] != route["type"]:
+        raise RouteError("bad_type")
+    others = [r for r in tunnel.record["routes"] if r is not old]
+    if route["type"] == "http":
+        holder = ROUTES.holder(route["hostname"])
+        if holder not in (None, tunnel.sub):
+            raise RouteError("hostname_taken")
+        if any(r["type"] == "http" and (r["hostname"], r["path"]) == (route["hostname"], route["path"]) for r in others):
+            raise RouteError("duplicate_route")
+    elif route["type"] in ("tcp", "udp"):
+        proto = route["type"]
+        if old and route["port"] in (0, old["port"]):
+            route["port"] = old["port"]
+        else:
+            route["port"] = pick_port(proto, route["port"])
+            if not route["port"]:
+                raise RouteError("port_unavailable")
+    elif any(r["type"] == "private" and r["network"] == route["network"] for r in others):
+        raise RouteError("duplicate_route")
+    return route
+
+
+async def commit_routes(tunnel: Tunnel, routes: List[Dict[str, Any]], what: str) -> None:
+    tunnel.record["routes"] = routes
+    save_state()
+    rebuild_routes()
+    await tunnel.apply_routes()
+    drop_revoked()
+    ring_log(f"ADMIN {what} on {tunnel.label}")
+    tunnel.event("routes_changed", count=len(routes))
+    broadcast_refresh()
+
+
+def route_title(route: Dict[str, Any]) -> str:
+    if route["type"] == "http":
+        return route["hostname"] + route["path"]
+    return route["network"] if route["type"] == "private" else f"{route['type']}/{route['port']}"
+
+
+@managed_handler
+async def api_route_add(request: web.Request, tunnel: Tunnel) -> web.Response:
     body = await request.json()
-    ip = (body.get("ip") or "").strip()
-    if not ip:
-        return web.json_response({"ok":False,"reason":"no_ip"}, status=400)
-    deny_map = STATE.setdefault("per_tunnel_ip_deny", {})
-    rules = list(deny_map.get(sub, []) or [])
-    if ip not in rules:
-        rules.append(ip)
-    deny_map[sub] = sorted(set(rules))
-    save_state(STATE)
-    closed = await disconnect_ip(sub, ip)
-    ring_log(f"ADMIN blocked IP {ip} on {sub} (closed={closed})")
-    broadcast_refresh()
-    return web.json_response({"ok":True, "sub":sub, "ip":ip, "closed":closed, "blocked_ips":deny_map[sub]})
+    async with ROUTE_LOCK:
+        if len(tunnel.record["routes"]) >= MAX_ROUTES:
+            return fail("too_many_routes")
+        route = prepare_route(tunnel, body)
+        await commit_routes(tunnel, [*tunnel.record["routes"], route], f"added route {route_title(route)}")
+        error = tunnel.port_errors.get(route["id"])
+        if error:  # 열지 못한 포트는 등록하지 않는다
+            await commit_routes(tunnel, [r for r in tunnel.record["routes"] if r is not route],
+                                f"withdrew route {route_title(route)}")
+            return fail(error, 409)
+    return ok(route=route)
 
-@require_admin
-async def api_client_unblock_ip(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    body = await request.json()
-    ip = (body.get("ip") or "").strip()
-    if not ip:
-        return web.json_response({"ok":False,"reason":"no_ip"}, status=400)
-    deny_map = STATE.setdefault("per_tunnel_ip_deny", {})
-    rules = [rule for rule in (deny_map.get(sub, []) or []) if rule != ip]
-    deny_map[sub] = rules
-    save_state(STATE)
-    ring_log(f"ADMIN unblocked IP {ip} on {sub}")
-    broadcast_refresh()
-    return web.json_response({"ok":True, "sub":sub, "ip":ip, "blocked_ips":rules})
 
-@require_admin
-async def api_add_mapping(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    info = TUNNELS.get(sub)
-    if not info:
-        return web.json_response({"ok":False, "reason":"tunnel_offline"}, status=409)
+@managed_handler
+async def api_route_edit(request: web.Request, tunnel: Tunnel) -> web.Response:
+    body, route_id = await request.json(), request.match_info["route"]
+    async with ROUTE_LOCK:
+        old = next((r for r in tunnel.record["routes"] if r["id"] == route_id), None)
+        if old is None:
+            return fail("not_found", 404)
+        route = prepare_route(tunnel, body, old)
+        before = tunnel.record["routes"]
+        tunnel.route_errors.pop(route_id, None)
+        await commit_routes(tunnel, [route if r is old else r for r in before], f"edited route {route_title(route)}")
+        error = tunnel.port_errors.get(route_id)
+        if error and route["port"] != old["port"]:
+            await commit_routes(tunnel, before, f"restored route {route_title(old)}")
+            return fail(error, 409)
+    return ok(route=route)
 
-    body = await request.json()
-    proto = (body.get("proto") or "").strip().lower()
-    name = (body.get("name") or "").strip()
-    host = (body.get("host") or "").strip()
-    local_port = int(body.get("port") or 0)
-    remote_port = int(body.get("remote_port") or 0)
 
-    if proto not in ("tcp", "udp"):
-        return web.json_response({"ok":False, "reason":"bad_proto"}, status=400)
-    if not name or not name.isidentifier():
-        return web.json_response({"ok":False, "reason":"bad_name"}, status=400)
-    if not host or local_port <= 0 or local_port > 65535:
-        return web.json_response({"ok":False, "reason":"bad_target"}, status=400)
-    if remote_port < 0 or remote_port > 65535:
-        return web.json_response({"ok":False, "reason":"bad_remote_port"}, status=400)
+@managed_handler
+async def api_route_delete(request: web.Request, tunnel: Tunnel) -> web.Response:
+    route_id = request.match_info["route"]
+    async with ROUTE_LOCK:
+        old = next((r for r in tunnel.record["routes"] if r["id"] == route_id), None)
+        if old is None:
+            return fail("not_found", 404)
+        await commit_routes(tunnel, [r for r in tunnel.record["routes"] if r is not old],
+                            f"deleted route {route_title(old)}")
+    return ok()
 
-    runtime_bucket = info.get(proto, {})
-    if name in runtime_bucket:
-        return web.json_response({"ok":False, "reason":"duplicate_name"}, status=409)
-    if name in managed_mapping_bucket(sub).get(proto, {}):
-        return web.json_response({"ok":False, "reason":"duplicate_name"}, status=409)
 
-    attach = attach_tcp_mapping if proto == "tcp" else attach_udp_mapping
-    assigned, reason = await attach(sub, info["ws"], name, requested_port=remote_port, managed=True)
-    if not assigned:
-        return web.json_response({"ok":False, "reason":reason or "attach_failed"}, status=409)
+@managed_handler
+async def api_route_order(request: web.Request, tunnel: Tunnel) -> web.Response:
+    wanted = [str(x) for x in (await request.json()).get("ids") or []]
+    async with ROUTE_LOCK:
+        by_id = {r["id"]: r for r in tunnel.record["routes"]}
+        if sorted(wanted) != sorted(by_id):
+            return fail("routes_changed", 409)
+        await commit_routes(tunnel, [by_id[x] for x in wanted], "reordered routes")
+    return ok()
 
-    ok, control_reason = await send_control_and_wait(
-        sub,
-        "add_mapping",
-        payload={
-            "proto": proto,
-            "mapping": {
-                "name": name,
-                "host": host,
-                "port": local_port,
-                "remote_port": assigned["remote_port"],
-            },
-        },
-        timeout=8.0,
-    )
-    if not ok:
-        await remove_runtime_mapping(sub, proto, name)
-        return web.json_response({"ok":False, "reason":control_reason or "client_rejected"}, status=409)
 
-    unsuppress_mapping(sub, proto, name)
-    managed_mapping_bucket(sub)[proto][name] = {"host": host, "port": local_port, "remote_port": assigned["remote_port"]}
-    save_state(STATE)
-    ring_log(f"ADMIN added {proto.upper()} mapping {sub}/{name} -> {host}:{local_port} (remote {assigned['remote_port']})")
-    broadcast_refresh()
-    return web.json_response({"ok":True, "sub":sub, "proto":proto, "mapping":assigned})
+async def start_managed() -> None:
+    """저장된 터널의 포트를 연다."""
+    global ROUTE_LOCK
+    ROUTE_LOCK = asyncio.Lock()
+    for key, record in STATE["managed_tunnels"].items():
+        TUNNELS[key] = Tunnel(key, record)
+    rebuild_routes()
+    for key in STATE["managed_tunnels"]:
+        await TUNNELS[key].apply_routes()
+        for route_id, reason in TUNNELS[key].port_errors.items():
+            ring_log(f"TUNNEL {TUNNELS[key].label} route {route_id} failed: {reason}")
 
-@require_admin
-async def api_delete_mapping(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    proto = (request.match_info["proto"] or "").strip().lower()
-    name = (request.match_info["name"] or "").strip()
-    if proto not in ("tcp", "udp"):
-        return web.json_response({"ok":False, "reason":"bad_proto"}, status=400)
-    if not name:
-        return web.json_response({"ok":False, "reason":"bad_name"}, status=400)
 
-    managed = managed_mapping_bucket(sub).get(proto, {})
-    source = "managed" if name in managed else "client"
-    if source == "managed":
-        managed.pop(name, None)
-    else:
-        suppress_mapping(sub, proto, name)
-    save_state(STATE)
+# ===== 로그 파일 =====
+LOG_NAME = re.compile(r"server\.log(\.\d{4}-\d{2}-\d{2})?")
 
-    info = TUNNELS.get(sub)
-    client_notified = False
-    if info:
-        if name in info.get(proto, {}):
-            await remove_runtime_mapping(sub, proto, name)
-        notified, _ = await send_control_and_wait(
-            sub,
-            "remove_mapping",
-            payload={"proto": proto, "name": name, "source": source},
-            timeout=5.0,
-        )
-        client_notified = notified
 
-    ring_log(f"ADMIN removed {proto.upper()} mapping {sub}/{name} source={source} notified={client_notified}")
-    broadcast_refresh()
-    return web.json_response({"ok":True, "sub":sub, "proto":proto, "name":name, "source":source, "client_notified":client_notified})
+def read_log_tail(path: str, max_lines: int, max_bytes: int) -> Tuple[str, bool]:
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        start = max(0, size - max_bytes)
+        f.seek(start)
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    if start:
+        lines = lines[1:]
+    return "\n".join(lines[-max_lines:]), bool(start) or len(lines) > max_lines
 
-# ===== 로그 파일 목록/조회 =====
+
 @require_admin
 async def api_logs_list(request: web.Request) -> web.Response:
-    files = list_log_files(force=request.query.get("refresh") == "1")
-    return web.json_response({"ok":True, "files": files})
+    files = []
+    with os.scandir(LOG_DIR) as entries:
+        for entry in entries:
+            if LOG_NAME.fullmatch(entry.name) and entry.is_file():
+                files.append({"name": entry.name, "size": entry.stat().st_size, "mtime": entry.stat().st_mtime})
+    return ok(files=sorted(files, key=lambda f: f["mtime"], reverse=True))
+
 
 @require_admin
-async def api_logs_get(request: web.Request) -> web.Response:
-    try:
-        name = request.query.get("name","")
-        if not name:
-            return web.Response(status=400, text="missing name")
-        safe = os.path.basename(name)
-        if safe != name:
-            return web.Response(status=400, text="bad name")
-        path = os.path.join(LOG_DIR, safe)
-        if not os.path.exists(path):
-            return web.Response(status=404, text="not found")
-        if not os.path.isfile(path):
-            return web.Response(status=400, text="not a file")
-        mode = (request.query.get("mode") or "tail").strip().lower()
-        as_json = request.query.get("fmt") == "json"
-        meta = next((item for item in list_log_files() if item["name"] == safe), None)
-        if mode == "full":
-            with open(path,"r",encoding="utf-8",errors="replace") as f:
-                data = f.read()
-            truncated = False
-        else:
-            data, truncated = read_log_tail(
-                path,
-                max_lines=int(request.query.get("lines", "800")),
-                max_bytes=int(request.query.get("max_bytes", str(256 * 1024))),
-            )
-        if as_json:
-            return web.json_response({
-                "ok": True,
-                "name": safe,
-                "mode": mode,
-                "truncated": truncated,
-                "meta": meta or {},
-                "text": data,
-            })
-        return web.Response(status=200, text=data, content_type="text/plain", charset="utf-8")
-    except PermissionError:
-        return web.Response(status=403, text="forbidden")
-    except Exception as e:
-        logger.exception("api_logs_get failed: %s", e)
-        return web.Response(status=500, text="internal error")
+async def api_logs_get(request: web.Request) -> web.StreamResponse:
+    name = request.query.get("name", "")
+    path = os.path.join(LOG_DIR, name)
+    if not LOG_NAME.fullmatch(name) or not os.path.isfile(path):
+        return fail("not_found", 404)
+    if request.query.get("mode") == "full":
+        return web.FileResponse(path, headers={"Content-Type": "text/plain; charset=utf-8",
+                                               "Content-Disposition": f'attachment; filename="{name}.txt"'})
+    text, truncated = await asyncio.get_running_loop().run_in_executor(
+        None, read_log_tail, path, query_int(request, "lines", 1000, 50, 5000), 2 * 1024 * 1024)
+    return ok(name=name, text=text, truncated=truncated)
 
-# ===== 대역폭/저장 루프 =====
-async def bw_loop():
-    global _bw_counters, _bw_total
+
+async def health(request: web.Request) -> web.Response:
+    return ok()
+
+
+# ===== 주기 작업 =====
+async def ticker() -> None:
+    global _refresh_wanted
+    count, last_snapshot = 0, ""
     while True:
         await asyncio.sleep(1.0)
-        items = _bw_counters
-        total = _bw_total
-        _bw_counters = {}
-        _bw_total = {"tx":0,"rx":0}
+        count += 1
+        try:
+            items, total = {}, {"tx": 0, "rx": 0}
+            for sub, tunnel in list(TUNNELS.items()):
+                tx, rx, tunnel.tx, tunnel.rx = tunnel.tx, tunnel.rx, 0, 0
+                if tx or rx:
+                    add_usage(sub, tx, rx)
+                    items[sub] = {"tx": tx, "rx": rx}
+                    total["tx"] += tx
+                    total["rx"] += rx
+                tunnel.tick()
+                if tunnel.port_errors and count % 30 == 0 and not ROUTE_LOCK.locked():
+                    async with ROUTE_LOCK:
+                        await tunnel.apply_routes()  # 다른 프로그램이 쓰던 포트가 비었는지 다시 본다
+            sample = {"ts": int(time.time()), "total": total, "items": items}
+            BW_HISTORY.append(sample)
+            broadcast({"kind": "bandwidth", **sample})
+            if ADMIN_FEEDS and (_refresh_wanted or count % 3 == 0):
+                _refresh_wanted = False
+                payload = json.dumps(snapshot(), ensure_ascii=False, separators=(",", ":"))
+                if payload != last_snapshot:  # 바뀐 것이 있을 때만 보낸다
+                    last_snapshot = payload
+                    for feed in ADMIN_FEEDS:
+                        feed.put('{"kind":"snapshot","snapshot":' + payload + "}")
+            if _state_dirty and count % 5 == 0:
+                save_state()
+            for store in STORES:
+                await store.maybe_save()
+            if count % 5 == 0:
+                spawn(TURN.tick())
+            if count % 30 == 0:
+                prune_bot_state()
+                LOGIN_GUARD.prune()
+                TURN_GUARD.prune()
+                ACCESS_GUARD.prune()
+                now = time.time()
+                for key in [k for k, exp in ADMIN_SESSIONS.items() if exp <= now]:
+                    del ADMIN_SESSIONS[key]
+            if count % 3600 == 0:
+                prune_history()
+        except Exception:
+            logger.exception("주기 작업 오류")
 
-        if items:
-            for sub, v in items.items():
-                _add_usage(sub, tx=v.get("tx",0), rx=v.get("rx",0))
-        _save_usage_if_needed()
-        _save_ip_hist_if_needed()
-        _save_ip_times_if_needed()
-        _save_sessions_if_needed()
 
-        payload = {"kind":"bandwidth","ts": time.time(), "items": items, "total": total}
-        broadcast(payload)
+# ===== 로그인 접근 제어 =====
+ACCESS = AccessControl(STATE["access"])
+ACCESS_GUARD = LoginGuard("ACCESS LOGIN")
 
 
-async def admin_snapshot_loop():
-    while True:
-        await asyncio.sleep(3.0)
-        if not ADMIN_WSS:
-            continue
+def access_cookies(request: web.Request) -> List[str]:
+    pairs = (c.strip().partition("=") for h in request.headers.getall("Cookie", []) for c in h.split(";"))
+    return [value for name, _, value in pairs if name == access.COOKIE]
+
+
+def set_access_cookie(request: web.Request, response: web.StreamResponse, value: str) -> None:
+    response.set_cookie(access.COOKIE, value, max_age=access.MAX_SESSION, httponly=True, samesite="Lax", path="/",
+                        secure=request_is_https(request))
+
+
+def service_token_ok(request: web.Request, rule: Dict[str, Any], ip: str) -> bool:
+    token_id = request.headers.get(access.ID_HEADER, "")
+    if not token_id or ACCESS_GUARD.retry_after(ip):
+        return False
+    if not ACCESS.check_token(token_id, request.headers.get(access.SECRET_HEADER, "")):
+        ACCESS_GUARD.fail(ip)
+        return False
+    if not ACCESS.permits_token(rule, token_id):
+        return False
+    note_token_use(token_id)
+    return True
+
+
+def note_token_use(token_id: str) -> None:
+    token = ACCESS.state["tokens"][token_id]
+    if time.time() - token["last_used"] > 60:
+        token["last_used"] = time.time()
+        save_state(now=False)
+
+
+def local_path(raw: str) -> str:
+    """로그인한 뒤 돌아갈 경로. 다른 사이트로 보내는 데 쓰이지 못하게 한다."""
+    return raw if re.match(r"/(?![/\\])", raw) and not re.search(r"[\x00-\x20\\]", raw) else "/"
+
+
+def check_access(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str
+                 ) -> Optional[web.StreamResponse]:
+    """들어가도 되면 None, 아니면 대신 보낼 응답."""
+    host = request_hostname(request)
+    if request.path.startswith("/.tunneler/") and any(r.get("access") for r in ROUTES.rules.get(tunnel.sub, ())):
+        if request.path == "/.tunneler/callback":
+            data = ACCESS.redeem(request.query.get("code", ""), host)
+            response: web.Response = web.Response(status=302, headers={
+                "Location": local_path(request.query.get("next", "/")), "Cache-Control": "no-store"})
+            if data:
+                set_access_cookie(request, response, ACCESS.issue("app", data["u"], host, data["t"], access.MAX_SESSION))
+            return response
+        if request.path == "/.tunneler/logout":
+            response = web.Response(status=302, headers={"Location": dashboard_origin(request) + "/access/logout"})
+            response.del_cookie(access.COOKIE, path="/")
+            return response
+        return error_response(request, "no_route")
+    rule = (route or {}).get("access")
+    if not rule or any(ipaddress.ip_address(ip) in ipaddress.ip_network(n) for n in rule["bypass"]):
+        return None
+    user = ACCESS.session(rule, access_cookies(request), host)
+    if user:
+        request["access_user"] = user
+        return None
+    if service_token_ok(request, rule, ip):
+        return None
+    if request.method == "GET" and "text/html" in request.headers.get("Accept", "") and not wants_websocket(request):
+        scheme = "https" if request_is_https(request) else "http"
+        target = quote(f"{scheme}://{request.host}{request_target(request)}", safe="")
+        return web.Response(status=302, headers={"Location": f"{dashboard_origin(request)}/access?to={target}",
+                                                 "Cache-Control": "no-store"})
+    return web.json_response({"error": "login_required"}, status=401, headers={"Cache-Control": "no-store"})
+
+
+def dashboard_origin(request: web.Request) -> str:
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    port = request.host.rpartition(":")[2] if re.search(r":\d+$", request.host) else ""
+    return f"{'https' if request_is_https(request) else 'http'}://{BASE_DOMAIN}{':' + port if port else ''}"
+
+
+def access_target(raw: Any) -> Tuple[Any, Dict[str, Any]]:
+    """로그인한 뒤 돌아갈 주소가 실제로 로그인을 요구하는 경로인지 확인한다."""
+    try:
+        parts = urlsplit(str(raw or ""))
+        host = (parts.hostname or "").rstrip(".")
+        parts.port  # 잘못된 포트면 ValueError
+    except ValueError:
+        raise AccessError("bad_target") from None
+    route = ROUTES.match(host, parts.path or "/")[1]
+    if parts.scheme not in ("http", "https") or "@" in parts.netloc or not route or not route.get("access"):
+        raise AccessError("bad_target")
+    return parts, route["access"]
+
+
+def access_location(parts: Any, user: str, login_at: float) -> str:
+    code = ACCESS.issue("code", user, parts.hostname.rstrip("."), login_at, access.CODE_TTL)
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    return f"{parts.scheme}://{parts.netloc}/.tunneler/callback?code={code}&next={quote(path, safe='')}"
+
+
+async def access_page(request: web.Request) -> web.Response:
+    try:
+        parts, rule = access_target(request.query.get("to"))
+    except AccessError:
+        return error_response(request, "no_route")
+    note, user = "access", ""
+    for value in access_cookies(request):
+        data = ACCESS.read("login", value, "")
+        if data and time.time() - data["t"] <= rule["hours"] * 3600:
+            if ACCESS.permits_user(rule, data["u"]):
+                raise web.HTTPFound(access_location(parts, data["u"], data["t"]))
+            note, user = "access_denied", data["u"]
+    page = PAGES["access.html"]
+    for key, value in (("HOST", parts.hostname), ("NOTE", note), ("USER", user)):
+        page = page.replace("{{%s}}" % key, html.escape(value))
+    return web.Response(text=page, content_type="text/html")
+
+
+async def check_login(request: web.Request, body: Dict[str, Any]) -> Any:
+    """비밀번호가 맞으면 사용자 이름, 아니면 보낼 응답."""
+    ip, name = client_ip(request), str(body.get("username") or "").strip()
+    wait = ACCESS_GUARD.retry_after(ip)
+    if wait:
+        return web.json_response({"ok": False, "reason": "too_many_attempts", "retry_after": wait}, status=429)
+    valid = await asyncio.get_running_loop().run_in_executor(
+        None, ACCESS.check_password, name, str(body.get("password") or ""))
+    if not valid:
+        ACCESS_GUARD.fail(ip)
+        return web.json_response({"ok": False, "reason": "invalid_credentials",
+                                  "retry_after": ACCESS_GUARD.retry_after(ip)}, status=401)
+    ACCESS_GUARD.success(ip)
+    ACCESS.state["users"][name]["last_login"] = time.time()
+    save_state(now=False)
+    return name
+
+
+async def access_login(request: web.Request) -> web.Response:
+    ip, body = client_ip(request), await request.json()
+    name = await check_login(request, body)
+    if isinstance(name, web.Response):
+        return name
+    try:
+        parts, rule = access_target(body.get("to"))
+    except AccessError as exc:
+        return fail(str(exc))
+    if not ACCESS.permits_user(rule, name):
+        ring_log(f"ACCESS DENIED {name} from {ip} to {parts.hostname}")
+        return fail("not_allowed", 403)
+    now = time.time()
+    ring_log(f"ACCESS LOGIN {name} from {ip} to {parts.hostname}")
+    response = ok(location=access_location(parts, name, now))
+    set_access_cookie(request, response, ACCESS.issue("login", name, "", now, access.MAX_SESSION))
+    return response
+
+
+async def access_logout(request: web.Request) -> web.Response:
+    response = web.Response(text="로그아웃했습니다 / Signed out")
+    response.del_cookie(access.COOKIE, path="/")
+    return response
+
+
+def access_admin(handler):
+    @require_admin
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.StreamResponse:
+        try:
+            response = await handler(request)
+        except (AccessError, RouteError) as exc:
+            return fail(str(exc))
+        save_state()
+        drop_revoked()
         broadcast_refresh()
+        return response
+    return wrapper
 
-# = 앱 구성 =
-async def make_app() -> web.Application:
-    app = web.Application(client_max_size=64*1024*1024, middlewares=[admin_ip_mw])
-    app.add_routes([
-        web.get("/_ws", ws_handler),
 
-        # 로그인/로그아웃 & 대시보드
-        web.get("/login", login),
-        web.post("/api/login", api_login),
-        web.get("/dashboard", dashboard_page),
-        web.get("/logout", logout),
-        web.get("/admin_ws", admin_ws),
+@access_admin
+async def api_access_user_add(request: web.Request) -> web.Response:
+    body = await request.json()
+    await asyncio.get_running_loop().run_in_executor(
+        None, ACCESS.set_user, str(body.get("name") or "").strip(), body.get("password"), True)
+    return ok()
 
-        # 관리/조회 API
-        web.get ("/api/tunnels", api_tunnels),
-        web.post("/api/tunnels/{sub}/disconnect", api_disconnect),
-        web.post("/api/tunnels/{sub}/reconnect", api_reconnect),
-        web.post("/api/tunnels/{sub}/mappings", api_add_mapping),
-        web.delete("/api/tunnels/{sub}/mappings/{proto}/{name}", api_delete_mapping),
-        web.post("/api/admin/ip-allow", api_set_ip_allow),
-        web.post("/api/admin/tokens", api_set_tokens),
-        web.get ("/api/admin/tokens/meta", api_token_meta),
-        web.post("/api/admin/token/revoke", api_token_revoke),
-        web.post("/api/admin/logs/clear", api_logs_clear),
-        web.post("/api/admin/schedule", api_schedule_set),
-        web.get ("/api/admin/schedule/{sub}",  api_tunnel_schedule_get),
-        web.post("/api/admin/schedule/{sub}",  api_tunnel_schedule_set),
-        web.post("/api/admin/tunnel-ip-deny", api_set_tunnel_deny),
-        web.post("/api/admin/bot-blocking", api_set_bot_blocking),
 
-        # 집계/제한
-        web.get ("/api/stats/usage", api_usage),
-        web.get ("/api/stats/usage/all", api_usage_all),
-        web.get ("/api/admin/limits/{sub}", api_limits_get),
-        web.post("/api/admin/limits/{sub}", api_limits_set),
+@access_admin
+async def api_access_user_password(request: web.Request) -> web.Response:
+    await asyncio.get_running_loop().run_in_executor(
+        None, ACCESS.set_user, request.match_info["name"], (await request.json()).get("password"), False)
+    return ok()
 
-        # 접속 IP / 세션
-        web.get ("/api/admin/clients/{sub}", api_clients),
-        web.get ("/api/admin/clients/{sub}/history", api_client_history),
-        web.get ("/api/admin/clients/{sub}/sessions", api_ip_sessions),
-        web.post("/api/admin/clients/{sub}/block-ip", api_client_block_ip),
-        web.post("/api/admin/clients/{sub}/unblock-ip", api_client_unblock_ip),
 
-        # 로그 파일 목록/조회
-        web.get("/api/logs/list", api_logs_list),
-        web.get("/api/logs/get", api_logs_get),
+@access_admin
+async def api_access_user_delete(request: web.Request) -> web.Response:
+    return ok() if ACCESS.state["users"].pop(request.match_info["name"], None) else fail("not_found", 404)
 
-        # 공개 HTTP 프록시
-        web.route("*","/{tail:.*}", public_http_handler),
-    ])
-    app["bw_task"] = asyncio.create_task(bw_loop())
-    app["admin_snapshot_task"] = asyncio.create_task(admin_snapshot_loop())
+
+@access_admin
+async def api_access_token_add(request: web.Request) -> web.Response:
+    try:
+        name = clean_name((await request.json()).get("name"))
+    except RouteError:
+        raise AccessError("bad_token_name") from None
+    token_id, secret = ACCESS.create_token(name)
+    return ok(id=token_id, secret=secret)
+
+
+@access_admin
+async def api_access_token_delete(request: web.Request) -> web.Response:
+    return ok() if ACCESS.state["tokens"].pop(request.match_info["id"], None) else fail("not_found", 404)
+
+
+# ===== 비공개 네트워크 =====
+class VisitorPipe:
+    """비공개 경로로 들어온 WebSocket을 TcpStream이 쓰는 reader/writer 모양으로 바꾼다."""
+
+    def __init__(self, ws: web.WebSocketResponse):
+        self.ws, self.rest, self.ended = ws, b"", False
+        self.out: List[bytes] = []
+        self.transport = self
+
+    async def read(self, limit: int) -> bytes:
+        while not self.rest and not self.ended:
+            msg = await self.ws.receive()
+            if msg.type == WSMsgType.BINARY:
+                self.rest = msg.data
+            elif msg.type == WSMsgType.TEXT:
+                self.ended = True
+            elif msg.type != WSMsgType.PONG:
+                raise ConnectionError("visitor left")
+        data, self.rest = self.rest[:limit], self.rest[limit:]
+        return data
+
+    def write(self, data: bytes) -> None:
+        self.out.append(data)
+
+    async def drain(self) -> None:
+        while self.out:
+            await self.ws.send_bytes(self.out.pop(0))
+
+    def can_write_eof(self) -> bool:
+        return True
+
+    def write_eof(self) -> None:
+        spawn(self._send_eof())
+
+    async def _send_eof(self) -> None:
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            await self.ws.send_str("eof")
+
+    def close(self) -> None:
+        pass  # 연결은 private_handler가 닫는다
+
+    abort = close
+
+
+def find_private(host: str) -> Tuple[Optional[Tunnel], Optional[Dict[str, Any]]]:
+    """가장 좁은 범위로 등록한 비공개 경로."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    best: Tuple[int, Any, Any] = (-1, None, None)
+    for key, record in STATE["managed_tunnels"].items():
+        for route in record["routes"]:
+            if route["type"] != "private":
+                continue
+            try:
+                network = ipaddress.ip_network(route["network"])
+            except ValueError:
+                if address is None and host_matches(route["network"], host):
+                    best = max(best, (len(route["network"]), TUNNELS.get(key), route), key=lambda x: x[0])
+                continue
+            if address is not None and address.version == network.version and address in network:
+                best = max(best, (network.prefixlen, TUNNELS.get(key), route), key=lambda x: x[0])
+    return best[1], best[2]
+
+
+def private_identity(request: web.Request, ip: str) -> Any:
+    """(권한을 다시 확인하는 함수, 이름). 인증하지 못하면 None."""
+    token_id = request.headers.get(access.ID_HEADER, "")
+    if token_id:
+        if not ACCESS.check_token(token_id, request.headers.get(access.SECRET_HEADER, "")):
+            return None
+        note_token_use(token_id)
+        return (lambda rule: token_id in ACCESS.state["tokens"] and ACCESS.permits_token(rule, token_id),
+                ACCESS.state["tokens"][token_id]["name"])
+    auth = request.headers.get("Authorization", "")
+    session = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    data = ACCESS.read("cli", session, "") if session else None
+    if not data:
+        return None
+
+    def allowed(rule: Dict[str, Any]) -> bool:
+        return (ACCESS.read("cli", session, "") is not None and time.time() - data["t"] <= rule["hours"] * 3600
+                and ACCESS.permits_user(rule, data["u"]))
+    return allowed, data["u"]
+
+
+async def private_handler(request: web.Request) -> web.StreamResponse:
+    ip = client_ip(request)
+    if bot_ip_blocked(ip):
+        return fail("not_allowed", 403)
+    wait = ACCESS_GUARD.retry_after(ip)
+    if wait:
+        return web.json_response({"ok": False, "reason": "too_many_attempts", "retry_after": wait}, status=429)
+    identity = private_identity(request, ip)
+    if identity is None:
+        ACCESS_GUARD.fail(ip)
+        return fail("login_required", 401)
+    allowed, who = identity
+    host, _, port = request.query.get("to", "").rpartition(":")
+    host = host.strip("[]").lower().rstrip(".")
+    if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return fail("bad_target")
+    tunnel, route = find_private(host)
+    # 등록되지 않은 주소와 권한이 없는 주소를 구분해 주지 않는다
+    if not tunnel or not allowed(route["access"]) or tunnel_ip_blocked(ip, tunnel.sub) or not access_allowed(tunnel.sub):
+        ring_log(f"PRIVATE DENIED {who} from {ip} to {host}:{port}")
+        return fail("not_allowed", 403)
+    if not tunnel.policy_ok():
+        return fail("quota_exceeded", 403)
+    if not wants_websocket(request):
+        return ok()
+    link = await tunnel.ready_link()
+    if link is None:
+        return fail("tunnel_offline", 503)
+    route_id = route["id"]
+
+    def still_allowed() -> bool:
+        now = next((r for r in tunnel.record["routes"] if r["id"] == route_id), None)
+        return now is not None and now["network"] == route["network"] and allowed(now["access"])
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    mapping = Mapping(route_id, target, int(port), target)
+    mapping.allowed = still_allowed
+    ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=WS_MAX_MSG, compress=False, timeout=3.0)
+    await ws.prepare(request)
+    OPEN_SOCKETS.add(ws)
+    ring_log(f"PRIVATE OPEN {who} from {ip} to {target} on {tunnel.label}")
+    try:
+        await TcpStream(tunnel, link, mapping, VisitorPipe(ws), VisitorPipe(ws), ip).run()
+    finally:
+        OPEN_SOCKETS.discard(ws)
+        await ws.close()
+    return ws
+
+
+def drop_revoked() -> None:
+    """권한이 없어진 비공개 연결을 바로 끊는다."""
+    for tunnel in TUNNELS.values():
+        for stream in [s for s in tunnel.streams.values() if s.mapping.allowed and not s.mapping.allowed()]:
+            stream.abort()
+
+
+async def access_cli_login(request: web.Request) -> web.Response:
+    name = await check_login(request, await request.json())
+    if isinstance(name, web.Response):
+        return name
+    return ok(session=ACCESS.issue("cli", name, "", time.time(), access.MAX_SESSION))
+
+
+# ===== 상태 지표 (Prometheus 형식) =====
+@require_admin
+async def metrics(request: web.Request) -> web.Response:
+    lines: List[str] = []
+
+    def metric(name: str, kind: str, text: str, rows: List[Tuple[Dict[str, Any], Any]]) -> None:
+        lines.append(f"# HELP tunneler_{name} {text}\n# TYPE tunneler_{name} {kind}")
+        for labels, value in rows:
+            body = ",".join('%s="%s"' % (k, str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " "))
+                            for k, v in labels.items())
+            lines.append(f"tunneler_{name}{{{body}}} {value}" if body else f"tunneler_{name} {value}")
+    tunnels = [({"tunnel": t.label, "id": t.sub}, t) for t in TUNNELS.values()]
+    metric("build_info", "gauge", "Server version", [({"version": APP_VERSION}, 1)])
+    metric("tunnel_up", "gauge", "1 if at least one client is connected", [(n, int(bool(t.links))) for n, t in tunnels])
+    metric("tunnel_replicas", "gauge", "Connected replicas",
+           [(n, len({k.info.get("connector") or id(k) for k in t.links})) for n, t in tunnels])
+    metric("tunnel_links", "gauge", "Open client connections", [(n, len(t.links)) for n, t in tunnels])
+    metric("tunnel_active_connections", "gauge", "Visitor connections open now",
+           [(n, len(t.streams) + len(t.flows) + len(t.http)) for n, t in tunnels])
+    metric("tunnel_bytes_total", "counter", "Bytes relayed since the server started",
+           [({**n, "direction": d}, v) for n, t in tunnels for d, v in (("sent", t.total_tx), ("received", t.total_rx))])
+    metric("tunnel_http_responses_total", "counter", "HTTP responses by status class",
+           [({**n, "code": f"{c}xx"}, v) for n, t in tunnels for c, v in sorted(t.requests.items())])
+    metric("turn_up", "gauge", "1 if the TURN server is running", [({}, int(TURN.running))])
+    metric("turn_sessions", "gauge", "Open TURN relays", [({}, len(TURN.sessions))])
+    return web.Response(body=("\n".join(lines) + "\n").encode(),
+                        headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"})
+
+
+# ===== TURN =====
+def turn_usage(key_id: str, tx: int, rx: int) -> None:
+    add_usage("turn:" + key_id, tx, rx)
+
+
+STATE["turn"].setdefault("keys", {})
+TURN = TurnService(DATA_DIR, BASE_DOMAIN, STATE["turn"], turn_usage, broadcast_refresh)
+TURN_TEST_KEY = "test"
+
+
+def ice_servers(key_id: str, ttl: Any, custom_id: Any = None) -> Dict[str, Any]:
+    user, password, expires = TURN.issue(key_id, ttl, custom_id)
+    stun, turn = TURN.urls()
+    return {"username": user, "expires": expires,
+            "iceServers": [{"urls": stun}, {"urls": turn, "username": user, "credential": password}]}
+
+
+def turn_api(handler):
+    """앱 서버가 키의 API 토큰으로 부르는 주소. 요청과 응답 형식은 Cloudflare TURN과 같다."""
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.StreamResponse:
+        ip = client_ip(request)
+        wait = TURN_GUARD.retry_after(ip)
+        if wait:
+            return web.json_response({"error": "too many attempts"}, status=429, headers={"Retry-After": str(wait)})
+        scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+        key_id = request.match_info["key"]
+        key = TURN.key_for(key_id, token.strip()) if scheme.lower() == "bearer" else None
+        if not key:
+            TURN_GUARD.fail(ip)
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if time.time() - (key.get("last_used") or 0) > 60:
+            key["last_used"] = time.time()
+            save_state(now=False)
+        try:
+            return await handler(request, key_id)
+        except TurnError as exc:
+            return web.json_response({"error": str(exc)}, status=503 if str(exc) == "turn_not_running" else 400)
+    return wrapper
+
+
+@turn_api
+async def turn_generate(request: web.Request, key_id: str) -> web.Response:
+    body = await request.json()
+    issued = ice_servers(key_id, body.get("ttl"), body.get("customIdentifier"))
+    broadcast_refresh()
+    servers: Any = issued["iceServers"]
+    if request.path.endswith("/generate"):  # 예전 형식은 항목 하나에 모두 담는다
+        servers = {**servers[1], "urls": servers[0]["urls"] + servers[1]["urls"]}
+    return web.json_response({"iceServers": servers}, status=201)
+
+
+@turn_api
+async def turn_revoke(request: web.Request, key_id: str) -> web.Response:
+    if not await TURN.revoke(key_id, request.match_info["username"]):
+        return web.json_response({"error": "not_found"}, status=404)
+    return web.Response(status=204)
+
+
+@require_admin
+async def api_turn_key_add(request: web.Request) -> web.Response:
+    try:
+        key_id, token = TURN.create_key(clean_name((await request.json()).get("name")))
+    except TurnError as exc:
+        return fail(str(exc))
+    except RouteError:
+        return fail("bad_key_name")
+    save_state()
+    broadcast_refresh()
+    return ok(id=key_id, token=token)
+
+
+@require_admin
+async def api_turn_key_delete(request: web.Request) -> web.Response:
+    if not await TURN.delete_key(request.match_info["key"]):
+        return fail("not_found", 404)
+    save_state()
+    broadcast_refresh()
+    return ok()
+
+
+@require_admin
+async def api_turn_credentials(request: web.Request) -> web.Response:
+    return ok(items=TURN.credentials(request.match_info["key"]))
+
+
+@require_admin
+async def api_turn_credential_revoke(request: web.Request) -> web.Response:
+    return ok() if await TURN.revoke(request.match_info["key"], request.match_info["username"]) else fail("not_found", 404)
+
+
+@require_admin
+async def api_turn_limits(request: web.Request) -> web.Response:
+    body = await request.json()
+    STATE["turn"]["limits"] = {"user_quota": min(1000, max(0, int(body.get("user_quota") or 0))),
+                               "max_mbps": min(10000, max(0, int(body.get("max_mbps") or 0)))}
+    save_state()
+    TURN.restart()
+    broadcast_refresh()
+    return ok()
+
+
+@require_admin
+async def api_turn_test(request: web.Request) -> web.Response:
+    """대시보드의 연결 시험. 1분짜리 인증을 만들어 브라우저가 직접 중계를 열어 본다."""
+    try:
+        return ok(**ice_servers(TURN_TEST_KEY, 60))
+    except TurnError as exc:
+        return fail(str(exc))
+
+
+# ===== 앱 구성 =====
+async def on_startup(app: web.Application) -> None:
+    await start_managed()
+    close_stale_sessions()
+    prune_history()
+    await TURN.start()
+    app["ticker"] = asyncio.create_task(ticker())
+
+
+async def on_shutdown(app: web.Application) -> None:
+    app["ticker"].cancel()
+    for tunnel in list(TUNNELS.values()):
+        tunnel.shutdown()
+    await asyncio.gather(TURN.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
+
+
+async def on_cleanup(app: web.Application) -> None:
+    if _state_dirty:
+        save_state()
+    for store in STORES:
+        store.save_now()
+
+
+def make_app() -> web.Application:
+    app = web.Application(client_max_size=1024 * 1024, middlewares=[gateway])
+    get, post, delete = app.router.add_get, app.router.add_post, app.router.add_delete
+    get("/_ws", ws_handler)
+    get("/_health", health)
+    get("/", index)
+    get("/login", login_page)
+    get("/access", access_page)
+    post("/access/login", access_login)
+    get("/access/logout", access_logout)
+    get("/access/private", private_handler)
+    post("/access/cli-login", access_cli_login)
+    get("/metrics", metrics)
+    post("/api/access/users", api_access_user_add)
+    post("/api/access/users/{name}/password", api_access_user_password)
+    delete("/api/access/users/{name}", api_access_user_delete)
+    post("/api/access/tokens", api_access_token_add)
+    delete("/api/access/tokens/{id}", api_access_token_delete)
+    get("/logout", logout)
+    get("/dashboard", dashboard_page)
+    get("/admin_ws", admin_ws)
+    get("/assets/{name}", asset)
+    for path in ("/install.sh", "/install.ps1", "/run.py", "/client.tar.gz", "/client.zip"):
+        get(path, client_download)
+    post("/api/login", api_login)
+    get("/api/tunnels", api_snapshot)
+    for suffix in ("generate-ice-servers", "generate"):
+        post("/v1/turn/keys/{key}/credentials/" + suffix, turn_generate)
+    post("/v1/turn/keys/{key}/credentials/{username}/revoke", turn_revoke)
+    post("/api/turn/keys", api_turn_key_add)
+    delete("/api/turn/keys/{key}", api_turn_key_delete)
+    get("/api/turn/keys/{key}/credentials", api_turn_credentials)
+    post("/api/turn/keys/{key}/credentials/{username}/revoke", api_turn_credential_revoke)
+    post("/api/turn/limits", api_turn_limits)
+    post("/api/turn/test", api_turn_test)
+    post("/api/managed", api_managed_create)
+    delete("/api/managed/{id}", api_managed_delete)
+    get("/api/managed/{id}/token", api_managed_token)
+    post("/api/managed/{id}/token/rotate", api_managed_rotate)
+    post("/api/managed/{id}/name", api_managed_rename)
+    post("/api/managed/{id}/disconnect", api_managed_disconnect)
+    post("/api/managed/{id}/routes", api_route_add)
+    post("/api/managed/{id}/routes/order", api_route_order)
+    post("/api/managed/{id}/routes/{route}", api_route_edit)
+    delete("/api/managed/{id}/routes/{route}", api_route_delete)
+    post("/api/admin/ip-allow", api_set_ip_allow)
+    post("/api/admin/logs/clear", api_logs_clear)
+    post("/api/admin/alerts/clear", api_alerts_clear)
+    post("/api/admin/schedule", api_schedule_set)
+    get("/api/admin/schedule/{sub}", api_schedule_get)
+    post("/api/admin/schedule/{sub}", api_schedule_set)
+    post("/api/admin/tunnel-ip-deny", api_set_tunnel_deny)
+    post("/api/admin/bot-blocking", api_set_bot_blocking)
+    post("/api/admin/bot-unblock", api_bot_unblock)
+    get("/api/stats/usage/all", api_usage_all)
+    get("/api/admin/limits/{sub}", api_limits_get)
+    post("/api/admin/limits/{sub}", api_limits_set)
+    get("/api/admin/clients/{sub}", api_clients)
+    get("/api/admin/clients/{sub}/history", api_client_history)
+    get("/api/admin/clients/{sub}/sessions", api_ip_sessions)
+    post("/api/admin/clients/{sub}/block-ip", api_client_block)
+    post("/api/admin/clients/{sub}/unblock-ip", api_client_block)
+    get("/api/logs/list", api_logs_list)
+    get("/api/logs/get", api_logs_get)
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+    app.on_cleanup.append(on_cleanup)
     return app
 
-def main():
+
+async def serve() -> None:
+    bind, port = os.getenv("BIND", "0.0.0.0"), env_int("PORT", 8080, 1, 65535)
+    runner = web.AppRunner(make_app(), access_log=None, shutdown_timeout=5.0)
+    await runner.setup()
+    await web.TCPSite(runner, host=bind, port=port, backlog=512).start()
+    ring_log(f"SERVER STARTED {APP_VERSION} on {bind}:{port} domain={BASE_DOMAIN or '-'}")
+    if not BASE_DOMAIN:
+        logger.warning("BASE_DOMAIN이 설정되지 않아 이름만 쓴 호스트명을 등록할 수 없습니다. "
+                       "/etc/default/tunneler-server에 BASE_DOMAIN=example.com 형식으로 지정하세요.")
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
+    await stop.wait()
+    ring_log("SERVER STOP")
+    await runner.cleanup()
+
+
+def main() -> None:
     if any(arg in ("-v", "--version") for arg in sys.argv[1:]):
         print(f"{APP_NAME} {APP_VERSION}")
         return
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    app = loop.run_until_complete(make_app())
-    runner = web.AppRunner(app)
-    loop.run_until_complete(runner.setup())
-    site = web.TCPSite(runner, host=os.getenv("BIND","0.0.0.0"), port=int(os.getenv("PORT","8080")))
-    loop.run_until_complete(site.start())
-    logger.info("Tunnel server started on %s:%s", os.getenv("BIND","0.0.0.0"), os.getenv("PORT","8080"))
-    ring_log("SERVER STARTED")
+    with contextlib.suppress(ImportError):
+        import uvloop  # 설치되어 있으면 사용한다
+        uvloop.install()
+    asyncio.run(serve())
 
-    stop = asyncio.Event()
-    def _stop(): stop.set()
-    for s in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(s, _stop)
-    loop.run_until_complete(stop.wait())
-    logger.info("Shutting down...")
-    ring_log("SERVER STOP")
-    with contextlib.suppress(Exception):
-        app["bw_task"].cancel()
-    _save_usage_if_needed(force=True)
-    _save_ip_hist_if_needed(force=True)
-    _save_ip_times_if_needed(force=True)
-    _save_sessions_if_needed(force=True)
-    loop.run_until_complete(runner.cleanup())
-    loop.close()
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()

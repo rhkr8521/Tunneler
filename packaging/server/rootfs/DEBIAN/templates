@@ -1,63 +1,206 @@
+Template: tunneler/title_step
+Type: title
+Description: Tunneler Server setup (${step}/5)
+Description-ko.UTF-8: Tunneler 서버 설정 (${step}/5)
+
 Template: tunneler/domain
 Type: string
-Default: example.com
-Description: Tunneler server domain (example.com)
-Description-ko.UTF-8: Tunneler 서버 도메인(example.com)
+Description: Domain of this server:
+ The dashboard opens at this domain and tunnels use names under it. In your DNS
+ settings, point both the domain and *.domain to this server first. Other
+ domains can be added later in the dashboard.
+ .
+ With "example.com" you get these addresses:
+ .
+   Dashboard     example.com/dashboard
+   Web address   app.example.com
+   TCP port      example.com:20000
+Description-ko.UTF-8: 이 서버의 도메인:
+ 이 도메인으로 대시보드를 열고, 터널은 그 아래 이름을 씁니다. 먼저 DNS 설정에서
+ 도메인과 *.도메인이 모두 이 서버를 가리키게 해 두세요. 다른 도메인은 나중에
+ 대시보드에서 추가할 수 있습니다.
+ .
+ "example.com"을 입력하면 이렇게 접속합니다.
+ .
+   대시보드    example.com/dashboard
+   웹 주소     app.example.com
+   TCP 포트    example.com:20000
 
-Template: tunneler/wildcard
+Template: tunneler/use_le
 Type: boolean
 Default: true
-Description: Allow wildcard subdomains (.example.com)?
-Description-ko.UTF-8: 와일드카드 서브도메인(.example.com) 허용?
+Description: Set up HTTPS with Let's Encrypt?
+ This gets a free certificate for the main domain and renews it automatically.
+ It protects the dashboard password and all tunnel traffic. Recommended.
+ .
+ The domain must already point to this server, and port 80 must be reachable
+ from the internet. If it fails, the installation continues without HTTPS and
+ you can try again later.
+Description-ko.UTF-8: Let's Encrypt로 HTTPS를 설정할까요?
+ 기본 도메인의 무료 인증서를 발급하고 자동으로 갱신합니다. 대시보드 비밀번호와
+ 터널 통신을 보호하므로 권장합니다.
+ .
+ 도메인이 이미 이 서버를 가리키고, 외부에서 80 포트로 접속할 수 있어야 합니다.
+ 발급에 실패해도 설치는 계속되며 나중에 다시 시도할 수 있습니다.
 
-Template: tunneler/app_port
+Template: tunneler/le_email
 Type: string
-Default: 8080
-Description: Server listen port
-Description-ko.UTF-8: 서버 실행 포트
-
-Template: tunneler/tcp_range
-Type: string
-Default: 20000-20100
-Description: TCP port range (start-end)
-Description-ko.UTF-8: TCP 포트 범위 (start-end)
-
-Template: tunneler/udp_range
-Type: string
-Default: 21000-21100
-Description: UDP port range (start-end)
-Description-ko.UTF-8: UDP 포트 범위 (start-end)
-
-Template: tunneler/tokens
-Type: string
-Default:
-Description: Initial token whitelist (comma-separated, leave empty to allow unauthenticated registration)
-Description-ko.UTF-8: 초기 토큰 화이트리스트(쉼표 구분, 비우면 무인증)
+Description: Email address for Let's Encrypt:
+ Let's Encrypt sends notices about your certificate to this address.
+ .
+ By continuing you agree to the Let's Encrypt terms of service:
+ https://letsencrypt.org/repository/
+Description-ko.UTF-8: Let's Encrypt에 등록할 이메일:
+ 인증서에 문제가 생기면 이 주소로 안내가 옵니다.
+ .
+ 계속하면 Let's Encrypt 이용약관에 동의하게 됩니다.
+ https://letsencrypt.org/repository/
 
 Template: tunneler/admin_id
 Type: string
 Default: admin
-Description: Admin dashboard ID
-Description-ko.UTF-8: 관리자 대시보드 아이디
+Description: Dashboard username:
+ You sign in to the dashboard with this name.
+Description-ko.UTF-8: 대시보드 아이디:
+ 대시보드에 로그인할 때 사용합니다.
 
 Template: tunneler/admin_pw
 Type: password
-Default:
-Description: Admin dashboard password
-Description-ko.UTF-8: 관리자 대시보드 비밀번호
+Description: Dashboard password:
+ Use at least 8 characters. Anyone with this password controls every tunnel on
+ this server.
+Description-ko.UTF-8: 대시보드 비밀번호:
+ 8자 이상 입력하세요. 이 비밀번호로 서버의 모든 터널을 관리할 수 있습니다.
 
-Template: tunneler/use_le
-Type: boolean
-Default: false
-Description: Automatically configure HTTPS with Let's Encrypt?
- Install-time certbot will configure HTTPS for nginx, including auto-renewal.
-Description-ko.UTF-8: Let's Encrypt로 HTTPS를 자동 설정할까요?
- 설치 중 certbot을 사용해 nginx에 HTTPS(자동 갱신 포함)를 설정합니다.
+Template: tunneler/admin_pw_keep
+Type: password
+Description: New dashboard password:
+ Leave this empty to keep the current password.
+Description-ko.UTF-8: 새 대시보드 비밀번호:
+ 지금 비밀번호를 그대로 쓰려면 비워 두세요.
 
-Template: tunneler/le_email
+Template: tunneler/admin_pw_again
+Type: password
+Description: Dashboard password again:
+ Enter the same password once more.
+Description-ko.UTF-8: 대시보드 비밀번호 확인:
+ 같은 비밀번호를 한 번 더 입력하세요.
+
+Template: tunneler/tcp_range
 Type: string
-Default:
-Description: Enter the email address for Let's Encrypt registration
- Enter a real email address to receive expiry and warning notices. Example: you@example.com
-Description-ko.UTF-8: Let's Encrypt 등록 이메일을 입력하세요
- 경고/갱신 알림을 받을 실제 이메일을 입력하세요. 예: you@example.com
+Default: 20000-20100
+Description: Public TCP ports:
+ Each TCP tunnel uses one port from this range.
+Description-ko.UTF-8: 공개 TCP 포트 범위:
+ TCP 터널 하나가 이 범위의 포트 하나를 사용합니다.
+
+Template: tunneler/udp_range
+Type: string
+Default: 21000-21100
+Description: Public UDP ports:
+ Each UDP tunnel uses one port from this range.
+Description-ko.UTF-8: 공개 UDP 포트 범위:
+ UDP 터널 하나가 이 범위의 포트 하나를 사용합니다.
+
+Template: tunneler/app_port
+Type: string
+Default: 8080
+Description: Internal port:
+ nginx forwards to the server on this port. Change it only if another program
+ already uses 8080.
+Description-ko.UTF-8: 내부 포트:
+ nginx가 이 포트로 서버에 연결합니다. 다른 프로그램이 8080을 쓰고 있을 때만
+ 바꾸세요.
+
+Template: tunneler/firewall
+Type: boolean
+Default: true
+Description: Allow these ports in the firewall?
+ If this server has an active firewall (ufw or iptables), the installer adds
+ rules for ports 80 and 443 and the ranges you chose.
+ .
+ Existing rules, including the one for SSH, are never changed or removed.
+Description-ko.UTF-8: 방화벽에서 이 포트를 허용할까요?
+ 이 서버의 방화벽(ufw 또는 iptables)이 켜져 있으면 80, 443 포트와 방금 정한
+ 범위를 허용하는 규칙을 추가합니다.
+ .
+ SSH를 비롯한 기존 규칙은 바꾸거나 지우지 않습니다.
+
+Template: tunneler/confirm
+Type: boolean
+Default: true
+Description: Install with these settings?
+ Choose No to go back to the first question.
+ .
+   Domain      ${domain}
+   HTTPS       ${https}
+   Username    ${admin}
+   TCP ports   ${tcp}
+   UDP ports   ${udp}
+   Firewall    ${firewall}
+Description-ko.UTF-8: 이 설정으로 설치할까요?
+ "아니오"를 선택하면 첫 질문부터 다시 확인합니다.
+ .
+   도메인      ${domain}
+   HTTPS       ${https}
+   아이디      ${admin}
+   TCP 포트    ${tcp}
+   UDP 포트    ${udp}
+   방화벽      ${firewall}
+
+Template: tunneler/err_domain
+Type: error
+Description: Check the domain
+ "${value}" is not a valid domain. Enter only the name, such as example.com,
+ without http:// or a path.
+Description-ko.UTF-8: 도메인을 확인하세요
+ "${value}"은(는) 올바른 도메인이 아닙니다. http://나 경로 없이 example.com
+ 형식으로 입력하세요.
+
+Template: tunneler/err_email
+Type: error
+Description: Check the email address
+ "${value}" is not a valid email address. Example: you@example.com
+Description-ko.UTF-8: 이메일을 확인하세요
+ "${value}"은(는) 올바른 이메일 주소가 아닙니다. 예: you@example.com
+
+Template: tunneler/err_admin
+Type: error
+Description: Enter a username
+ The username cannot be empty or contain spaces.
+Description-ko.UTF-8: 아이디를 입력하세요
+ 아이디는 비워 둘 수 없고 공백을 넣을 수 없습니다.
+
+Template: tunneler/err_pw_short
+Type: error
+Description: The password is too short
+ Use at least 8 characters.
+Description-ko.UTF-8: 비밀번호가 너무 짧습니다
+ 8자 이상 입력하세요.
+
+Template: tunneler/err_pw_match
+Type: error
+Description: The passwords do not match
+ Enter the same password twice.
+Description-ko.UTF-8: 비밀번호가 서로 다릅니다
+ 같은 비밀번호를 두 번 입력하세요.
+
+Template: tunneler/err_range
+Type: error
+Description: Check the port numbers
+ "${value}" cannot be used. Enter a range such as 20000-20100, with the smaller
+ number first and nothing above 65535. The TCP range cannot include 80, 443 or
+ the internal port.
+Description-ko.UTF-8: 포트 번호를 확인하세요
+ "${value}"은(는) 사용할 수 없습니다. 20000-20100처럼 작은 번호를 앞에 쓰고
+ 65535를 넘지 않게 입력하세요. TCP 범위에는 80, 443, 내부 포트를 넣을 수 없습니다.
+
+Template: tunneler/yes
+Type: text
+Description: Yes
+Description-ko.UTF-8: 사용
+
+Template: tunneler/no
+Type: text
+Description: No
+Description-ko.UTF-8: 사용 안 함

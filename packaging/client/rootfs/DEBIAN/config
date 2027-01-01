@@ -1,14 +1,25 @@
 #!/bin/sh
+# 설치 질문. 터널 토큰 하나만 묻는다. 비워 두면 설치만 하고 나중에 연결할 수 있다.
 set -e
 . /usr/share/debconf/confmodule
+db_version 2.0
 
-if [ -f /etc/default/tunneler-client ]; then exit 0; fi
+question=tunnel_token
+if grep -qs '^TUNNEL_TOKEN=.' /etc/default/tunneler-client; then
+  [ "$1" = reconfigure ] || [ "${DEBCONF_RECONFIGURE:-}" = 1 ] || exit 0
+  question=tunnel_token_keep
+fi
 
-db_input high tunneler-client/server_url || true
-db_input high tunneler-client/use_ssl || true
-db_input high tunneler-client/subdomain || true
-db_input high tunneler-client/token || true
-db_input high tunneler-client/http_base || true
-db_input high tunneler-client/tcp_maps || true
-db_input high tunneler-client/udp_maps || true
-db_go || true
+db_settitle tunneler-client/title || true
+while :; do
+  db_fset "tunneler-client/$question" seen false || true
+  db_input high "tunneler-client/$question" || exit 0  # 질문할 수 없는 설치에서는 미리 넣은 값을 그대로 쓴다
+  db_go || true
+  db_get "tunneler-client/$question"
+  clean="$(printf '%s' "$RET" | tr -d '[:space:]')"
+  db_set "tunneler-client/$question" "$clean"
+  if [ -z "$clean" ] || printf '%s' "$clean" | grep -qE '^eyJ[A-Za-z0-9_-]{60,}$'; then exit 0; fi
+  db_fset tunneler-client/err_token seen false || true
+  db_input critical tunneler-client/err_token || true
+  db_go || true
+done

@@ -1,4 +1,10 @@
 #!/bin/sh
 set -e
-systemctl disable --now tunneler-server.service || true
+case "$1" in
+  remove|deconfigure)
+    if [ -d /run/systemd/system ]; then systemctl disable --now tunneler-domains.path tunneler-domains.timer tunneler-server.service || true; fi
+    /opt/tunneler/setup_full.sh --remove-firewall || true
+    rm -rf /opt/tunneler/.venv /opt/tunneler/__pycache__
+    ;;
+esac
 exit 0

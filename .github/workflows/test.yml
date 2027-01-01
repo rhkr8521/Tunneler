@@ -1,0 +1,45 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: coturn (TURN 테스트용)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends coturn && sudo systemctl disable --now coturn
+      - run: pip install -r tests/requirements.txt
+      - run: python -m pytest -q -n 4 tests
+
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts
+        run: shellcheck -S error -x -P SCRIPTDIR $(git ls-files '*.sh' client/tunneler-client 'packaging/*/rootfs/usr/bin/*' 'packaging/*/rootfs/DEBIAN/p*' 'packaging/*/rootfs/DEBIAN/config')
+      - name: Dashboard scripts
+        run: for f in server/web/*.js; do node --check "$f"; done
+      - name: Build packages
+        run: for kind in server client; do packaging/build_deb.sh "$kind" 0.0.1 dist; done
+      - name: PowerShell scripts
+        shell: pwsh
+        run: |
+          Get-ChildItem client/*.ps1 | ForEach-Object {
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { $errors; exit 1 }
+          }
