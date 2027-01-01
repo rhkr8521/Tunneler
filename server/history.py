@@ -31,8 +31,8 @@ def _day(ago: int = 0) -> str:
 
 
 class History:
-    def __init__(self, path: str, keep_days: int, log: Callable[[str], None]):
-        self.path, self.keep_days, self.log = path, keep_days, log
+    def __init__(self, path: str, keep_days: int, log: Callable[[str], None], country: Callable[[str], str] = lambda ip: ""):
+        self.path, self.keep_days, self.log, self.country = path, keep_days, log, country
         self.visits: Dict[Tuple[str, str, str], List[Any]] = {}  # 아직 쓰지 않은 것
         self.sessions: Dict[int, Dict[str, Any]] = {}
         self.pool = ThreadPoolExecutor(1, "history")  # DB는 이 스레드에서만 쓴다
@@ -50,6 +50,7 @@ class History:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=NORMAL")
                 db.executescript(SCHEMA)
+                db.create_function("country", 1, self.country)
                 # 이전 실행이 갑자기 끝나 닫히지 않은 접속
                 db.execute("UPDATE sessions SET ended = started WHERE ended IS NULL")
                 db.commit()
@@ -169,6 +170,44 @@ class History:
                                    "ORDER BY day DESC, ip LIMIT ? OFFSET ?", (*args, size, (at - 1) * size))
             return ([{"date": d, "ip": ip, "count": n, "first_seen": first, "last_seen": last}
                      for d, ip, n, first, last in rows], total, pages, at)
+        return await self._read(query)
+
+    @staticmethod
+    def _filter(sub: str, search: str, countries: List[str]) -> Tuple[str, Tuple[str, ...]]:
+        """터널과, IP 일부 또는 국가로 거르는 조건"""
+        where, args = ["1"], []
+        if sub:
+            where.append("sub = ?")
+            args.append(sub)
+        if search:
+            match = ["instr(ip, ?) > 0"]
+            args.append(search)
+            if countries:
+                match.append(f"country(ip) IN ({','.join('?' * len(countries))})")
+                args += countries
+            where.append(f"({' OR '.join(match)})")
+        return " AND ".join(where), tuple(args)
+
+    async def month(self, month: str, sub: str, search: str, countries: List[str]) -> Dict[str, Dict[str, int]]:
+        """그 달의 날짜마다 접속한 IP 수와 접속 횟수"""
+        where, args = self._filter(sub, search, countries)
+        return await self._read(lambda: {d: {"ips": ips, "visits": n} for d, ips, n in self.db.execute(
+            f"SELECT day, count(DISTINCT ip), sum(count) FROM visits WHERE day BETWEEN ? AND ? AND {where} GROUP BY day",
+            (month + "-01", month + "-31", *args))})
+
+    async def on_day(self, day: str, sub: str, search: str, countries: List[str], page: int, size: int
+                     ) -> Tuple[List[Dict[str, Any]], int, int]:
+        """그날 접속한 IP를 많이 온 순서로. (목록, 쪽수, 지금 쪽)"""
+        where, args = self._filter(sub, search, countries)
+
+        def query() -> Tuple[List[Dict[str, Any]], int, int]:
+            total = self.db.execute(f"SELECT count(*) FROM visits WHERE day = ? AND {where}", (day, *args)).fetchone()[0]
+            pages = max(1, -(-total // size))
+            at = min(page, pages)
+            rows = self.db.execute(f"SELECT sub, ip, count, first, last FROM visits WHERE day = ? AND {where} "
+                                   "ORDER BY count DESC, last DESC, ip, sub LIMIT ? OFFSET ?",
+                                   (day, *args, size, (at - 1) * size))
+            return [dict(zip(("tunnel", "ip", "count", "first_seen", "last_seen"), row)) for row in rows], pages, at
         return await self._read(query)
 
     async def sessions_of(self, sub: str, ip: str, days: int, limit: int) -> Tuple[List[Dict[str, Any]], int]:
