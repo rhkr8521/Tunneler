@@ -33,7 +33,7 @@ import time
 import uuid
 from collections import deque
 from logging.handlers import TimedRotatingFileHandler
-from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import quote, urlsplit
 
 from aiohttp import WSCloseCode, WSMsgType, web
@@ -976,10 +976,23 @@ class Link:
         self._sender = spawn(self._send_loop())
 
     async def send_json(self, data: Dict[str, Any]) -> None:
-        await self.ws.send_str(json.dumps(data, separators=(",", ":")))
+        with self._noticing_loss():
+            await self.ws.send_str(json.dumps(data, separators=(",", ":")))
 
     async def send_frame(self, kind: int, sid: bytes, payload: bytes = b"") -> None:
-        await self.pacer.send(bytes((kind,)) + sid, payload)
+        with self._noticing_loss():
+            await self.pacer.send(bytes((kind,)) + sid, payload)
+
+    @contextlib.contextmanager
+    def _noticing_loss(self) -> Iterator[None]:
+        """끊긴 연결은 정리되기 전까지 가장 한가해 보인다. 보내다 실패하면 바로 선택에서 뺀다."""
+        try:
+            yield
+        except (ConnectionError, RuntimeError):
+            self.draining = True
+            if self.tunnel:
+                self.tunnel.lost_at = time.monotonic()
+            raise
 
     def post(self, item: Any) -> None:
         with contextlib.suppress(asyncio.QueueFull):
@@ -1652,16 +1665,19 @@ async def serve_route(request: web.Request, tunnel: Tunnel, route: Optional[Dict
     link = await tunnel.ready_link()
     if link is None:
         return error_response(request, "tunnel_down")
-    try:
-        return await proxy_http(request, tunnel, link, ip, route)
-    except ConnectionLost:
-        # 앱이 응답하기 전에 연결이 끊겼다. 두 번 실행해도 안전한 요청만 다른 연결로 다시 보낸다
-        if request.method not in ("GET", "HEAD", "OPTIONS") or request.can_read_body:
-            raise
-        link = await tunnel.ready_link(avoid=link)
-        if link is None:
-            raise
-        return await proxy_http(request, tunnel, link, ip, route)
+    # 컴퓨터가 갑자기 꺼지면 연결 여러 개가 차례로 끊긴다. 남은 연결을 만날 때까지 다시 보낸다
+    for _ in range(MAX_LINKS_PER_REPLICA * 2):
+        try:
+            return await proxy_http(request, tunnel, link, ip, route)
+        except (ConnectionLost, ConnectionError):
+            # 앱이 응답하기 전에 연결이 끊겼다. 두 번 실행해도 안전한 요청만 다른 연결로 다시 보낸다
+            if request.method not in ("GET", "HEAD", "OPTIONS") or request.can_read_body:
+                raise
+            following = await tunnel.ready_link(avoid=link)
+            if following is None:
+                raise
+            link = following
+    return error_response(request, "bad_gateway")
 
 
 def request_target(request: web.Request) -> str:
