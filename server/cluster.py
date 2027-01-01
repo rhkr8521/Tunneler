@@ -44,7 +44,8 @@ CLOCK_SKEW = 120
 MAX_SERVERS = 5
 MAX_BODY = 32 * 1024 * 1024
 BATCH_ROWS, MAX_ROWS = 4000, 200000
-SIGN_HEADERS = ("X-Tunneler-Server", "X-Tunneler-Time", "X-Tunneler-Nonce", "X-Tunneler-Sign", "X-Tunneler-Visitor")
+SIGN_HEADERS = ("X-Tunneler-Server", "X-Tunneler-Time", "X-Tunneler-Nonce", "X-Tunneler-Sign", "X-Tunneler-Visitor",
+                "X-Tunneler-Body")
 UNSIGNED_BODY = "-"  # 대시보드 요청을 전달할 때. 내용은 TLS가 지킨다
 HOSTNAME = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -97,7 +98,7 @@ def signed_headers(key: str, sender: str, receiver: str, method: str, target: st
     now, nonce = str(int(time.time())), secrets.token_hex(12)
     digest = UNSIGNED_BODY if body is None else hashlib.sha256(body).hexdigest()
     mark = sign(key, sender, receiver, now, nonce, method, target, digest, visitor)
-    return dict(zip(SIGN_HEADERS, (sender, now, nonce, mark, visitor)))
+    return dict(zip(SIGN_HEADERS, (sender, now, nonce, mark, visitor, digest)))
 
 
 class Pinned(AbstractResolver):
@@ -361,12 +362,11 @@ class Cluster:
         peer.error = ""
         return reply
 
-    def verify(self, request: web.Request, target: str, body: Optional[bytes]) -> str:
-        """요청을 보낸 서버의 id. 서명이 맞지 않으면 ClusterError."""
-        sender, sent, nonce, mark, visitor = (request.headers.get(h, "") for h in SIGN_HEADERS)
+    def verify(self, request: web.Request, target: str) -> Tuple[str, str]:
+        """요청을 보낸 서버의 id와 내용의 해시. 서명이 맞지 않으면 ClusterError. 내용을 받기 전에 부를 수 있다."""
+        sender, sent, nonce, mark, visitor, digest = (request.headers.get(h, "") for h in SIGN_HEADERS)
         if not self.data.get("key") or not sender:
             raise ClusterError("not_signed", status=403)
-        digest = UNSIGNED_BODY if body is None else hashlib.sha256(body).hexdigest()
         keys = [self.data["key"]] + ([self.old_key[0]] if self.old_key[1] > time.monotonic() else [])
         good = any(hmac.compare_digest(mark.encode(), sign(
             key, sender, self.me, sent, nonce, request.method, target, digest, visitor).encode()) for key in keys)
@@ -382,7 +382,7 @@ class Cluster:
         for old in [n for n, at in self.nonces.items() if at < now - 2 * CLOCK_SKEW - 5] if len(self.nonces) > 1000 else ():
             del self.nonces[old]
         self.nonces[nonce] = now
-        return sender
+        return sender, digest
 
     # ----- 상태 주고받기 -----
     def current_rev(self) -> str:
@@ -925,12 +925,14 @@ class Cluster:
 
     # ----- 다른 서버가 부르는 주소 -----
     async def _signed(self, request: web.Request) -> Tuple[str, Dict[str, Any]]:
+        sender, digest = self.verify(request, str(request.rel_url))  # 모르는 상대가 보낸 내용은 받지 않는다
         raw = bytearray()
         async for chunk in request.content.iter_chunked(65536):
             raw += chunk
-            if len(raw) > MAX_BODY or not request.headers.get(SIGN_HEADERS[3]) and len(raw) > 65536:
+            if len(raw) > MAX_BODY:
                 raise ClusterError("too_large", status=413)
-        sender = self.verify(request, str(request.rel_url), bytes(raw))
+        if not hmac.compare_digest(digest.encode(), hashlib.sha256(raw).hexdigest().encode()):
+            raise ClusterError("bad_signature", status=403)
         return sender, json.loads(raw) if raw else {}
 
     async def claim(self, code: str, expires: float) -> bool:

@@ -7,11 +7,10 @@ import os
 import sys
 import time
 
-import aiohttp
 import pytest
 from aiohttp import web
 
-from cluster import decode_code, encode_code, signed_headers
+from cluster import Cluster, Hooks, decode_code, encode_code, signed_headers
 from conftest import AUTH, BROWSER, ROOT, Env
 from fakecf import TOKEN, FakeCloudflare
 
@@ -315,8 +314,13 @@ def test_requests_between_servers_are_authenticated(pair):
         for path, content in (("/_cluster/rekey", json.dumps({"key": "1" * 64}).encode()), ("/_cluster/leave", b"{}")):
             status, reply = await ask(signed_headers(key, b.id, main, "POST", path, content), path, "POST", content)
             assert (status, reply["reason"]) == (409, "not_main")
-        # 서명 없이 큰 내용을 보내 메모리를 채울 수 없다
-        assert (await ask({}, "/_cluster/status", "POST", b"x" * 200000))[0] == 413
+        # 서명이 맞지 않으면 내용을 받지도 않는다. 큰 내용으로 메모리를 채울 수 없다
+        for headers in ({}, signed_headers("0" * 64, b.id, main, "POST", "/_cluster/status", b"x")):
+            reader, writer = await asyncio.open_connection("127.0.0.1", a.port)
+            writer.write("".join(["POST /_cluster/status HTTP/1.1\r\nHost: x\r\nContent-Length: 30000000\r\n",
+                                  *(f"{k}: {v}\r\n" for k, v in headers.items()), "\r\n"]).encode())
+            assert b" 403 " in await asyncio.wait_for(reader.readline(), 3)
+            writer.close()
         # 대시보드 요청에 쓰는 서명으로 내용을 확인하지 않는 길을 만들 수 없다
         assert (await ask(signed_headers(key, b.id, main, "POST", "/_cluster/rekey", None), "/_cluster/rekey", "POST", b"{}"))[0] == 403
     pair(body)
@@ -377,3 +381,49 @@ def test_user_records_are_kept_and_shared_name_must_be_plain(pair):
         a.cf.named(SHARED)[0]["proxied"] = True
         assert (await p.add(host="tunnel-3.example.com", want=400))["reason"] in ("shared_is_proxied",)
     pair(body, join=False)
+
+
+def test_computers_cannot_take_a_live_server_out(tmp_path):
+    """연결한 컴퓨터의 말은 서버끼리 아무도 연결하지 못할 때만 듣는다."""
+    async def body():
+        hooks, votes = Hooks(), {"b": (0, 99)}
+        hooks.reports = lambda: votes
+        cluster = Cluster(str(tmp_path / "cluster.json"), "1", SHARED, None, hooks, lambda *a: None, print)
+        cluster.data = {"me": "a", "main": "a", "term": 1, "servers": {k: {"name": k, "host": k, "ips": []} for k in "abc"}}
+        from cluster import Peer
+        cluster.peers = {"b": Peer(), "c": Peer()}
+        now = time.monotonic()
+        cluster.peers["b"].seen = cluster.peers["c"].sees_at = now
+        assert cluster.reachable("b")  # 모두 죽었다고 해도 내가 연결할 수 있으면 살아 있다
+        cluster.peers["b"].seen = float("-inf")
+        cluster.peers["c"].sees = {"b": True}
+        assert cluster.reachable("b")  # 다른 서버가 연결할 수 있어도 살아 있다
+        cluster.peers["c"].sees = {"b": False}
+        assert not cluster.reachable("b")
+        votes["b"] = (3, 1)
+        assert cluster.reachable("b")  # 서버끼리의 회선만 끊겼다
+    asyncio.run(body())
+
+
+def test_client_keeps_its_secret_on_encrypted_connections(monkeypatch):
+    sys.path.insert(0, str(ROOT / "client"))
+    import client
+
+    def config(url):
+        c = client.Config.__new__(client.Config)
+        c.ws_url, c.servers, c.stamp, c.sessions = url, {}, [0, 0], []
+        c.news = type("News", (), {"set": lambda self: None})()
+        return c
+    good = [{"id": "a", "url": "wss://tunnel-1.example.com/_ws"}, {"id": "b", "url": "wss://tunnel-2.example.com/_ws"}]
+    c = config("wss://tunnel.example.com/_ws")
+    for bad in ("ws://tunnel-2.example.com/_ws", "http://tunnel-2.example.com/_ws"):
+        c.learn({"servers": [good[0], {"id": "b", "url": bad}], "stamp": [9, 9]})
+        assert c.servers == {} and c.stamp == [0, 0]
+    c.learn({"servers": good, "stamp": [2, 5]})
+    assert len(c.servers) == 2
+    c.sessions = [type("S", (), {"registered": True, "server": "a"})()]
+    c.learn({"servers": good[:1], "stamp": [1, 99]})  # 뺀 서버가 가진 옛 목록
+    assert len(c.servers) == 2
+    for junk in ({}, {"servers": "x", "stamp": [3, 0]}, {"servers": good, "stamp": None}):
+        c.learn(junk)
+    assert len(c.servers) == 2 and c.stamp == [2, 5]

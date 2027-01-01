@@ -47,7 +47,7 @@ from access import AccessControl, AccessError, network_of
 from history import History
 from routes import host_matches, RouteError, RouteTable, clean_route
 from cloudflare import Cloudflare, CloudflareError, zone_of
-from cluster import Cluster, ClusterError, Hooks, SIGN_HEADERS, is_loopback
+from cluster import Cluster, ClusterError, Hooks, SIGN_HEADERS, UNSIGNED_BODY, is_loopback
 from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
 from turn import TurnError, TurnService
 from twofactor import TwoFactor
@@ -4361,7 +4361,9 @@ async def at_main(request: web.Request, unsafe: bool) -> Optional[web.StreamResp
     path = request.path
     if request.headers.get(SIGN_HEADERS[3]):
         try:
-            sender = CLUSTER.verify(request, request.raw_path, None)
+            sender, digest = CLUSTER.verify(request, request.raw_path)
+            if digest != UNSIGNED_BODY:  # 서버끼리 쓰는 요청의 서명을 여기에 쓸 수 없다
+                raise ValueError(digest)
             visitor = json.loads(base64.b64decode(request.headers[SIGN_HEADERS[4]]))
         except (ClusterError, ValueError):
             return fail("bad_signature", 403)
