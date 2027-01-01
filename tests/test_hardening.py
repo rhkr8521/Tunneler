@@ -170,3 +170,58 @@ asyncio.run(main())
                LOG_DIR=str(tmp_path / "log"), GEO_SOURCE="off", UPDATE_CHECK="off", PYTHONPATH=str(ROOT / "server"))
     done = subprocess.run([sys.executable, "-B", "-c", code], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_one_flooded_tunnel_does_not_stop_the_others(run, monkeypatch, tmp_path):
+    async def body(env):
+        # 파일을 400개만 열 수 있는 서버: 터널 하나에 150개까지
+        small = tmp_path / "python"
+        small.write_text(f'#!/bin/sh\nulimit -n 400\nexec "{sys.executable}" "$@"\n')
+        small.chmod(0o755)
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "executable", str(small))
+            await env.server()
+        echo = await env.echo()
+        flooded = await env.tunnel(tcp=[echo], host="flooded.example.com")
+        quiet = await env.tunnel(tcp=[echo], host="quiet.example.com")
+        held = [(await asyncio.open_connection("127.0.0.1", flooded.ports[0]))[1] for _ in range(400)]
+        await asyncio.sleep(0.5)
+        assert (await env.managed(flooded.id))["connections"] <= 150
+        reader, writer = await asyncio.open_connection("127.0.0.1", quiet.ports[0])
+        writer.write(b"hi")
+        assert await asyncio.wait_for(reader.readexactly(2), 5) == b"hi"
+        for item in (*held, writer):
+            item.close()
+    run(body)
+
+
+def test_udp_visitors_are_limited(run):
+    async def body(env):
+        await env.server()
+        tunnel = await env.tunnel(udp=[await env.echo()])
+        for i in range(9000):  # 저마다 다른 주소에서 온 것처럼 보낸다
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.bind((f"127.1.{i // 250}.{i % 250 + 1}", 0))
+                s.sendto(b"x", ("127.0.0.1", tunnel.ports[0]))
+            if i % 50 == 0:
+                await asyncio.sleep(0.005)
+        await asyncio.sleep(0.5)
+        assert 4000 < (await env.managed(tunnel.id))["connections"] <= 8192
+        assert "too many UDP connections" in (env.dir / "log/server.log").read_text()
+    run(body)
+
+
+def test_malformed_requests_are_refused_quietly(run):
+    async def body(env):
+        await env.server()
+        deep = "[" * 30000
+        for path in ("/api/login", "/access/login", "/access/cli-login"):
+            async with env.http.post(env.url + path, data=deep, headers={**BROWSER, "Content-Type": "application/json"}) as r:
+                assert r.status == 400
+        async with env.http.post(env.url + "/api/logout", headers={"Origin": "http://["}) as r:
+            assert r.status == 403
+        ws = await env.http.ws_connect(env.url + "/_ws")
+        await ws.send_str(deep)
+        assert (await ws.receive(timeout=5)).type.name in ("CLOSE", "CLOSED")
+        assert "Traceback" not in (env.dir / "log/server.log").read_text()
+    run(body)

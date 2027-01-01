@@ -1,6 +1,9 @@
 import asyncio
 import json
 
+import aiohttp
+import pytest
+
 from conftest import BROWSER
 
 COOKIE = "tunneler_admin_session"
@@ -44,11 +47,52 @@ def test_tunnel_content_never_shares_the_admin_origin(run):
     run(body)
 
 
+async def sign_in(env):
+    """대시보드가 보내는 것: 쿠키와, 페이지의 저장소에만 있는 세션 키"""
+    async with await login(env) as r:
+        return {"Cookie": f"{COOKIE}={r.cookies[COOKIE].value}", "X-Tunneler-Key": (await r.json())["key"]}
+
+
+def test_the_cookie_alone_does_not_open_the_dashboard(run):
+    """쿠키는 포트를 가리지 않으므로 같은 주소의 TCP 포트에 있는 앱도 받는다."""
+    async def body(env):
+        await env.server()
+        mine, other = await sign_in(env), await sign_in(env)
+        stolen = {"Cookie": mine["Cookie"]}
+        anonymous = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+        try:
+            for key in (None, "", "x", other["X-Tunneler-Key"], mine["Cookie"].split("=", 1)[1]):
+                headers = {**stolen, **({} if key is None else {"X-Tunneler-Key": key})}
+                for path in ("/api/tunnels", "/api/session", "/metrics", "/api/logs/get?name=server.log"):
+                    async with anonymous.get(env.url + path, headers=headers) as r:
+                        assert r.status == 401, (path, key)
+                async with anonymous.post(env.url + "/api/managed", json={"name": "x"}, headers=headers) as r:
+                    assert r.status == 401
+                for offer in ((), ("tunneler-admin",), ("tunneler-admin", key or "none"), (key or "none",)):
+                    with pytest.raises(aiohttp.WSServerHandshakeError) as failed:
+                        await anonymous.ws_connect(env.url + "/admin_ws", headers=stolen, protocols=offer)
+                    assert failed.value.status == 401
+            async with anonymous.get(env.url + "/api/session", headers={"X-Tunneler-Key": mine["X-Tunneler-Key"]}) as r:
+                assert r.status == 401
+            async with anonymous.get(env.url + "/api/session", headers=mine) as r:
+                assert r.status == 200
+            ws = await anonymous.ws_connect(env.url + "/admin_ws", headers=stolen, protocols=("tunneler-admin", mine["X-Tunneler-Key"]))
+            assert ws.protocol == "tunneler-admin"
+            await ws.close()
+            async with anonymous.post(env.url + "/api/logout", headers=mine) as r:
+                assert r.status == 200
+            async with anonymous.get(env.url + "/api/session", headers=mine) as r:
+                assert r.status == 401
+        finally:
+            await anonymous.close()
+    run(body)
+
+
 def test_cross_origin_requests_with_admin_cookie_are_rejected(run):
     async def body(env):
         await env.server()
-        cookie = (await login(env)).cookies[COOKIE].value
-        base = {"Cookie": f"{COOKIE}={cookie}", "Host": "example.com"}
+        mine = await sign_in(env)
+        base = {**mine, "Host": "example.com"}
         evil = {**base, "Origin": "https://evil.example.com"}
         async with env.http.post(env.url + "/api/managed", data=json.dumps({"name": "attacker"}),
                                  headers={**evil, "Content-Type": "text/plain"}) as r:
@@ -57,7 +101,8 @@ def test_cross_origin_requests_with_admin_cookie_are_rejected(run):
             assert r.status == 403
         async with env.http.get(env.url + "/admin_ws", headers={**base, "Sec-Fetch-Site": "same-site"}) as r:
             assert r.status == 403
-        ws = await env.http.ws_connect(env.url + "/admin_ws", headers={**base, "Origin": "https://example.com"})
+        ws = await env.http.ws_connect(env.url + "/admin_ws", headers={**base, "Origin": "https://example.com"},
+                                       protocols=("tunneler-admin", mine["X-Tunneler-Key"]))
         assert json.loads((await ws.receive(timeout=5)).data)["kind"] == "logs"
         assert not (await env.snapshot())["tunnels"]
     run(body)
