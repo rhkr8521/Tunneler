@@ -33,14 +33,16 @@ import tarfile
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import TimedRotatingFileHandler
 from typing import Any, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import quote, urlsplit
+from weakref import WeakValueDictionary
 
 from aiohttp import WSCloseCode, WSMsgType, web
 
 import access
-from access import AccessControl, AccessError
+from access import AccessControl, AccessError, network_of
 from history import History
 from routes import host_matches, RouteError, RouteTable, clean_route
 from cloudflare import Cloudflare, CloudflareError
@@ -97,6 +99,7 @@ if PUBLIC_URL and not re.fullmatch(r"https?://[A-Za-z0-9.\[\]:_-]+", PUBLIC_URL)
 REQUEST_TIMEOUT = env_int("REQUEST_TIMEOUT", 60, 1, 3600)
 WS_MAX_MSG = env_int("WS_MAX_MSG_MB", 16, 4, 256) * 1024 * 1024
 HISTORY_DAYS = env_int("HISTORY_RETENTION_DAYS", 90, 1, 3650)
+MAX_REQUESTS_PER_IP = env_int("MAX_REQUESTS_PER_IP", 256, 16, 100000)
 SCAN_THRESHOLD = env_int("BOT_SCAN_THRESHOLD", 20, 5, 10000)
 PORT_SCAN_THRESHOLD = env_int("BOT_PORT_SCAN_THRESHOLD", 10, 3, 10000)
 BOT_BLOCK_SECONDS = env_int("BOT_BLOCK_SECONDS", 3600, 60, 30 * 86400)
@@ -1687,6 +1690,9 @@ ERRORS = {
     "quota": (429, "server", False, {
         "ko": ("사용량을 초과했습니다", "이 주소에 정해진 사용량을 모두 썼습니다.\n나중에 다시 시도해 주세요.", "한도 초과"),
         "en": ("Quota exceeded", "This address has used up its bandwidth limit.\nPlease try again later.", "Over limit")}),
+    "busy": (429, "server", True, {
+        "ko": ("동시에 연 접속이 너무 많습니다", "이 IP에서 연 접속이 너무 많습니다.\n잠시 후 다시 시도해 주세요.", "한도 초과"),
+        "en": ("Too many connections", "Too many connections are open from your IP address.\nPlease try again in a moment.", "Over limit")}),
     "bad_gateway": (502, "service", True, {
         "ko": ("서비스에 연결할 수 없습니다", "{host}에서 응답이 없습니다.\n잠시 후 다시 시도해 주세요.", "응답 없음"),
         "en": ("Service unreachable", "{host} is not responding.\nPlease try again in a moment.", "No response")}),
@@ -1776,6 +1782,9 @@ def wants_websocket(request: web.Request) -> bool:
             and "upgrade" in request.headers.get("Connection", "").lower())
 
 
+OPEN_REQUESTS: Dict[str, int] = {}  # IP별로 진행 중인 웹 요청과 웹소켓. 한 사람이 서버의 연결을 다 쓰지 못하게 한다
+
+
 async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
                               route: Optional[Dict[str, Any]]) -> web.StreamResponse:
     ip, started = client_ip(request), time.monotonic()
@@ -1801,6 +1810,9 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
         tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
                      status=gate.status, ms=0)
         return gate
+    if OPEN_REQUESTS.get(ip, 0) >= MAX_REQUESTS_PER_IP and not ipaddress.ip_address(ip).is_loopback:
+        return error_response(request, "busy")
+    OPEN_REQUESTS[ip] = OPEN_REQUESTS.get(ip, 0) + 1
     HISTORY.seen(tunnel.sub, ip)
     place = (ip, "http", request_hostname(request)[:253])
     seen = tunnel.enter(*place)
@@ -1808,6 +1820,9 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
         return await answer_visitor(request, tunnel, route, ip, started, seen)
     finally:
         tunnel.leave(*place, seen)
+        OPEN_REQUESTS[ip] -= 1
+        if not OPEN_REQUESTS[ip]:
+            del OPEN_REQUESTS[ip]
 
 
 async def answer_visitor(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str,
@@ -2312,13 +2327,13 @@ def load_page(name: str) -> str:
     with open(os.path.join(WEB_DIR, name), "r", encoding="utf-8") as f:
         text = f.read()
     digest = hashlib.sha256()
-    for asset in ("app.css", "app.js", "login.js"):
+    for asset in ("app.css", "app.js", "login.js", "signout.js"):
         with open(os.path.join(WEB_DIR, asset), "rb") as f:
             digest.update(f.read())
     return text.replace("{{ASSET}}", digest.hexdigest()[:12]).replace("{{VERSION}}", APP_VERSION)
 
 
-PAGES = {name: load_page(name) for name in ("login.html", "dashboard.html", "access.html")}
+PAGES = {name: load_page(name) for name in ("login.html", "dashboard.html", "access.html", "signout.html")}
 
 
 def admin_page(name: str) -> web.Response:
@@ -2327,7 +2342,7 @@ def admin_page(name: str) -> web.Response:
 
 async def asset(request: web.Request) -> web.StreamResponse:
     name = request.match_info["name"]
-    if name not in ("app.css", "app.js", "login.js", "favicon.svg"):
+    if name not in ("app.css", "app.js", "login.js", "signout.js", "favicon.svg"):
         raise web.HTTPNotFound()
     response = web.FileResponse(os.path.join(WEB_DIR, name))
     response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if request.query else "no-cache"
@@ -3502,12 +3517,14 @@ def check_access(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str,
     """들어가도 되면 None, 아니면 대신 보낼 응답."""
     host = request_hostname(request)
     if request.path.startswith("/.tunneler/") and any(r.get("access") for r in ROUTES.rules.get(tunnel.sub, ())):
+        network = network_of(ip)
         if request.path == "/.tunneler/callback":
             data = ACCESS.redeem(request.query.get("code", ""), host)
             response: web.Response = web.Response(status=302, headers={
                 "Location": local_path(request.query.get("next", "/")), "Cache-Control": "no-store"})
             if data:
-                set_access_cookie(request, response, ACCESS.issue("app", data["u"], host, data["t"], access.MAX_SESSION))
+                set_access_cookie(request, response, ACCESS.issue(
+                    "app", data["u"], host, data["t"], access.MAX_SESSION, network))
             return response
         if request.path == "/.tunneler/logout":
             response = web.Response(status=302, headers={"Location": dashboard_origin(request) + "/access/logout"})
@@ -3517,7 +3534,7 @@ def check_access(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str,
     rule = (route or {}).get("access")
     if not rule or any(ipaddress.ip_address(ip) in ipaddress.ip_network(n) for n in rule["bypass"]):
         return None
-    user = ACCESS.session(rule, access_cookies(request), host)
+    user = ACCESS.session(rule, access_cookies(request), host, network_of(ip))
     if user:
         request["access_user"] = user
         return None
@@ -3566,32 +3583,47 @@ async def access_page(request: web.Request) -> web.Response:
         parts, rule = access_target(request.query.get("to"), request)
     except AccessError:
         return error_response(request, "no_route")
-    note, user = "access", ""
-    for value in access_cookies(request):
-        data = ACCESS.read("login", value, "")
-        if data and time.time() - data["t"] <= rule["hours"] * 3600:
-            if ACCESS.permits_user(rule, data["u"]):
-                raise web.HTTPFound(access_location(parts, data["u"], data["t"]))
-            note, user = "access_denied", data["u"]
-    page = PAGES["access.html"]
-    for key, value in (("HOST", parts.hostname), ("NOTE", note), ("USER", user)):
-        page = page.replace("{{%s}}" % key, html.escape(value))
-    return web.Response(text=page, content_type="text/html")
+    return web.Response(text=PAGES["access.html"].replace("{{HOST}}", html.escape(parts.hostname)), content_type="text/html")
+
+
+async def access_session(request: web.Request) -> web.Response:
+    """이미 로그인한 브라우저는 비밀번호를 다시 묻지 않고 다른 주소로 보낸다."""
+    body = await request.json()
+    try:
+        parts, rule = access_target(body.get("to"), request)
+    except AccessError as exc:
+        return fail(str(exc))
+    data = ACCESS.read("login", str(body.get("session") or ""), "")
+    if not data or time.time() - data["t"] > rule["hours"] * 3600:
+        return fail("login_required", 401)
+    if not ACCESS.permits_user(rule, data["u"]):
+        return fail("not_allowed", 403, user=data["u"])
+    return ok(location=access_location(parts, data["u"], data["t"]))
+
+
+# 비밀번호 확인은 일부러 느리다. 한꺼번에 몰려도 다른 작업이 쓰는 스레드를 차지하지 않게 한다
+PASSWORD_THREADS = ThreadPoolExecutor(2, "password")
+CHECKING: "WeakValueDictionary[str, asyncio.Lock]" = WeakValueDictionary()
 
 
 async def check_login(request: web.Request, body: Dict[str, Any]) -> Any:
     """비밀번호가 맞으면 사용자 이름, 아니면 보낼 응답."""
     ip, name = client_ip(request), str(body.get("username") or "").strip()
-    wait = ACCESS_GUARD.retry_after(ip)
-    if wait:
-        return web.json_response({"ok": False, "reason": "too_many_attempts", "retry_after": wait}, status=429)
-    valid = await asyncio.get_running_loop().run_in_executor(
-        None, ACCESS.check_password, name, str(body.get("password") or ""))
-    if not valid:
-        ACCESS_GUARD.fail(ip)
-        return web.json_response({"ok": False, "reason": "invalid_credentials",
-                                  "retry_after": ACCESS_GUARD.retry_after(ip)}, status=401)
-    ACCESS_GUARD.success(ip)
+    key = LoginGuard.key(ip)
+    lock = CHECKING.get(key)
+    if lock is None:
+        lock = CHECKING[key] = asyncio.Lock()
+    async with lock:  # 한 번에 하나씩 확인한다. 동시에 보내 횟수 제한을 피하지 못하게 한다
+        wait = ACCESS_GUARD.retry_after(ip)
+        if wait:
+            return web.json_response({"ok": False, "reason": "too_many_attempts", "retry_after": wait}, status=429)
+        valid = await asyncio.get_running_loop().run_in_executor(
+            PASSWORD_THREADS, ACCESS.check_password, name, str(body.get("password") or ""))
+        if not valid:
+            ACCESS_GUARD.fail(ip)
+            return web.json_response({"ok": False, "reason": "invalid_credentials",
+                                      "retry_after": ACCESS_GUARD.retry_after(ip)}, status=401)
+        ACCESS_GUARD.success(ip)
     ACCESS.state["users"][name]["last_login"] = time.time()
     save_state(now=False)
     return name
@@ -3611,15 +3643,11 @@ async def access_login(request: web.Request) -> web.Response:
         return fail("not_allowed", 403)
     now = time.time()
     ring_log(f"ACCESS LOGIN {name} from {ip} to {parts.hostname}")
-    response = ok(location=access_location(parts, name, now))
-    set_access_cookie(request, response, ACCESS.issue("login", name, "", now, access.MAX_SESSION))
-    return response
+    return ok(location=access_location(parts, name, now), session=ACCESS.issue("login", name, "", now, access.MAX_SESSION))
 
 
 async def access_logout(request: web.Request) -> web.Response:
-    response = web.Response(text="로그아웃했습니다 / Signed out")
-    response.del_cookie(access.COOKIE, path="/")
-    return response
+    return web.Response(text=PAGES["signout.html"], content_type="text/html")
 
 
 def access_admin(handler):
@@ -4001,6 +4029,7 @@ def make_app() -> web.Application:
     get("/login", login_page)
     get("/access", access_page)
     post("/access/login", access_login)
+    post("/access/session", access_session)
     get("/access/logout", access_logout)
     get("/access/private", private_handler)
     post("/access/cli-login", access_cli_login)

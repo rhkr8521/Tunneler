@@ -17,8 +17,8 @@ jobs:
       matrix:
         python: ["3.9", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
       - name: coturn (TURN 테스트용)
@@ -29,7 +29,7 @@ jobs:
   scripts:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Shell scripts
         run: shellcheck -S error -x -P SCRIPTDIR $(git ls-files '*.sh' client/tunneler-client 'packaging/*/rootfs/usr/bin/*' 'packaging/*/rootfs/DEBIAN/p*' 'packaging/*/rootfs/DEBIAN/config')
       - name: Dashboard scripts
@@ -53,7 +53,7 @@ jobs:
       matrix:
         image: ["ubuntu:20.04", "ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: git fetch -q --depth 1 origin +gh-pages:refs/remotes/origin/gh-pages
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends dpkg-dev apt-utils gnupg
       - run: packaging/test_apt_repo.sh 9999.0.0 "${{ matrix.image }}"

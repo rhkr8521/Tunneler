@@ -402,8 +402,9 @@ class Config:
         self.connections = connections
         self.sessions: Set["Session"] = set()
         files = raise_file_limit()
-        # TCP와 UDP 접속이 아무리 몰려도 웹 요청과 서버 연결에 쓸 파일은 남긴다
-        self.room = files - min(512, files // 2) if files else sys.maxsize
+        # 한쪽에 접속이 몰려도 다른 쪽은 계속 쓸 수 있게 절반씩 나눈다. 128개는 서버 연결과 로그 몫이다
+        self.room = files // 2 if files else sys.maxsize  # TCP와 UDP
+        self.web_room = max(64, files // 2 - 128) if files else 0  # 웹 요청과 웹소켓. 0은 제한 없음
         self.connector = str(uuid.uuid4())
         self.private_ip = ""
 
@@ -640,8 +641,8 @@ class Session:
 class Origins:
     """로컬 웹 서비스로 가는 HTTP 연결. 모든 터널 연결이 함께 쓴다."""
 
-    def __init__(self) -> None:
-        self.default = self._session(aiohttp.TCPConnector(limit=0, limit_per_host=256, keepalive_timeout=30))
+    def __init__(self, room: int) -> None:
+        self.default = self._session(aiohttp.TCPConnector(limit=room, keepalive_timeout=30))
         self.sockets: Dict[str, aiohttp.ClientSession] = {}
         self.insecure = ssl.create_default_context()
         self.insecure.check_hostname = False
@@ -723,7 +724,7 @@ async def run_client(config: Config, stop: Optional[asyncio.Event] = None) -> No
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
     stopping = asyncio.create_task(stop.wait())
-    origins = Origins()
+    origins = Origins(config.web_room)
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=30)) as remote:
             await asyncio.gather(*(maintain(config, i, origins, remote, stopping) for i in range(config.connections)))
