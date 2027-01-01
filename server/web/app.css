@@ -214,6 +214,12 @@ pre { font-family: var(--mono); font-size: .86rem; background: var(--sunken); bo
 .graph .node.add { border-style: dashed; color: var(--accent); cursor: pointer; justify-content: center; }
 .wires { width: 100%; display: block; }
 .wires path { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.wires path.off { stroke: var(--line-strong); stroke-dasharray: 4 4; }
+.graph.servers { grid-template-columns: minmax(0, 1fr) minmax(2rem, 7rem) minmax(0, 1fr) minmax(2rem, 7rem) minmax(0, 1fr); }
+.checks { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
+.checks li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .55rem .85rem; border-top: 1px solid var(--line); font-size: .93rem; }
+.checks li:first-child { border-top: 0; }
+.checks li > span:first-child > .small { display: block; }
 .wires.off path { stroke: var(--line-strong); stroke-dasharray: 4 4; }
 .kinds { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
 .kinds label { display: flex; gap: .65rem; align-items: flex-start; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
@@ -276,6 +282,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .side nav a[aria-current] b { color: var(--accent); }
 .side nav small { display: block; color: var(--muted); font-size: .84rem; }
 .flat { background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius); overflow: hidden; }
+.panel > .figures.flat { background: none; border: 0; }
 .flat > h2 { padding: .85rem 1.15rem; border-bottom: 1px solid var(--line); }
 .flat > h2 + p { padding: .9rem 1.15rem 0; }
 .flat > h2 + p:last-child { padding-bottom: 1.1rem; }
@@ -356,7 +363,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
   .event { grid-template-columns: auto auto 1fr; }
   .event > :nth-child(3) { grid-column: 1 / -1; grid-row: 2; }
   .event > :last-child { text-align: right; }
-  .graph { grid-template-columns: 1fr; gap: .3rem; }
+  .graph, .graph.servers { grid-template-columns: 1fr; gap: .3rem; }
   .graph .wires { display: none; }
   .graph .col + .wires + .col { border-left: 2px solid var(--accent); padding-left: .8rem; }
   .details { grid-template-columns: 1fr; gap: .1rem; }

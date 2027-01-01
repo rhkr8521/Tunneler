@@ -50,6 +50,22 @@ const REASONS = {
   cf_error: L('Cloudflare가 요청을 처리하지 못했습니다', 'Cloudflare could not process the request'),
   cf_not_connected: L('Cloudflare에 연결되어 있지 않거나 등록되지 않은 주소입니다.', 'Cloudflare is not connected, or the address is not registered.'),
   cf_no_base_domain: L('서버 도메인이 없습니다. 서버에서 sudo tunneler-server setup을 먼저 실행하세요.', 'This server has no domain. Run sudo tunneler-server setup on it first.'),
+  servers_need_cloudflare: L('서버 도메인이 Cloudflare에 연결되어 있어야 합니다. 도메인에서 먼저 연결하세요.', 'The server domain has to be connected to Cloudflare. Connect it under Domains first.'),
+  servers_need_https: L('대시보드를 HTTPS로 연 뒤 다시 시도하세요.', 'Open the dashboard over HTTPS and try again.'),
+  too_many_servers: L('서버를 더 추가할 수 없습니다.', 'No more servers can be added.'),
+  server_outside_zone: L('서버 주소는 서버 도메인과 같은 Cloudflare 도메인에 있어야 합니다.', 'The server address must be under the same Cloudflare domain.'),
+  dns_record_exists: L('이 주소의 DNS 레코드가 이미 있습니다. 다른 주소를 쓰거나 Cloudflare에서 지우세요.', 'A DNS record already exists for this address. Use another one, or delete it in Cloudflare.'),
+  shared_is_proxied: L('Cloudflare에서 서버 도메인의 프록시(주황 구름)를 끄세요. 켜져 있으면 서버를 나눠 쓸 수 없습니다.', 'Turn off the Cloudflare proxy (orange cloud) for the server domain. Traffic cannot be shared while it is on.'),
+  shared_needs_address: L('Cloudflare에서 서버 도메인에 A 레코드가 있어야 합니다.', 'The server domain needs an A record in Cloudflare.'),
+  bad_name: L('이름은 1~40자로 입력하세요.', 'Enter a name of 1 to 40 characters.'),
+  duplicate_name: L('이미 있는 이름입니다.', 'That name already exists.'),
+  server_not_ready: L('이 서버가 아직 설정을 다 받지 못했습니다. 잠시 뒤 다시 시도하세요.', 'That server does not have all the settings yet. Try again shortly.'),
+  last_server: L('방문자를 받는 서버가 한 대는 있어야 합니다.', 'At least one server has to take visitors.'),
+  main_server: L('메인 서버는 삭제할 수 없습니다. 먼저 다른 서버를 메인으로 바꾸세요.', 'The main server cannot be removed. Make another server the main one first.'),
+  others_unreachable: L('응답하지 않는 서버가 있어 바꿀 수 없습니다. 모든 서버가 켜져 있을 때 다시 시도하세요.', 'Another server is not responding. Try again when all of them are up.'),
+  main_is_alive: L('메인 서버가 켜져 있습니다.', 'The main server is up.'),
+  main_down: L('메인 서버가 꺼져 있어 바꿀 수 없습니다. 서버에서 이 서버를 메인으로 바꾸세요.', 'The main server is down, so nothing can be changed. Make this server the main one under Servers.'),
+  unreachable: L('그 서버에 연결할 수 없습니다.', 'That server cannot be reached.'),
   cross_origin: L('다른 주소에서 온 요청이라 거부되었습니다.', 'Rejected because the request came from another origin.'),
   forbidden_by_ip: L('이 IP에서는 대시보드를 쓸 수 없습니다.', 'The dashboard is not available from this IP address.'),
 };
@@ -225,9 +241,9 @@ function connect() {
     if (msg.kind === 'snapshot') {
       state.snap = msg.snapshot;
       if (msg.me) state.me = msg.me;
-      if (!state.connected) { state.connected = true; retry = 1000; offline(false); }
+      if (!state.connected) { state.connected = true; retry = 1000; }
       if (!page) route(); else refresh();
-      renderNav(); renderVersion();
+      renderNav(); renderVersion(); offline(false);
     } else if (msg.kind === 'bandwidth_history') { state.bw = msg.items.slice(-WINDOW); tickers.forEach(f => f()); }
     else if (msg.kind === 'bandwidth') {
       state.bw.push(msg);
@@ -255,7 +271,9 @@ function connect() {
   };
 }
 function offline(on, text) {
-  $('banner').hidden = !on;
+  const problem = !on && state.snap ? serverProblem(state.snap) : '';
+  $('banner').hidden = !on && !problem;
+  if (!on) { if ($('banner').textContent !== problem) $('banner').textContent = problem; return; }
   $('banner').textContent = text || L('서버와 연결이 끊겼습니다. 다시 연결하는 중입니다. 아래 내용은 마지막으로 받은 값입니다.', 'Disconnected from the server. Reconnecting; the values below are the last ones received.');
 }
 
@@ -283,7 +301,7 @@ const dirty = form => { form.dataset.dirty = ''; };
 const clean = form => { delete form.dataset.dirty; };
 
 const NAV = [
-  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['stats', L('통계', 'Statistics')], ['history', L('접속 기록', 'History')], ['access', L('접근 정책', 'Access')],
+  ['', L('터널', 'Tunnels')], ['servers', L('서버', 'Servers')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['stats', L('통계', 'Statistics')], ['history', L('접속 기록', 'History')], ['access', L('접근 정책', 'Access')],
   ['alerts', L('거부된 연결', 'Refused')], ['logs', L('로그', 'Logs')],
 ];
 let navKey = '';
@@ -331,7 +349,7 @@ function route() {
   const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   parts = []; tickers.clear(); logSinks.clear(); eventSinks.clear();
   if (watching) watch('');
-  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, stats: () => statsPage(rest[0]), history: historyPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
+  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), servers: serversPage, domains: domainsPage, users: usersPage, stats: () => statsPage(rest[0]), history: historyPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
   $('view').replaceChildren(...[page()].flat());
   renderNav();
 }
@@ -682,6 +700,185 @@ function graph(id, routes, replicas, name) {  // 공개 주소 - 터널 - 컴퓨
     return svg;
   };
   return h('div', { class: 'graph' }, h('div', { class: 'col' }, left), wires(left.length, false, routes.length), h('div', { class: 'col' }, h('span', { class: 'node hub' }, name)), wires(right.length, true, replicas.length), h('div', { class: 'col' }, right));
+}
+
+/* ===== 서버 여러 대 ===== */
+const SERVER_STATE = { ok: ['ok', L('정상', 'Healthy')], down: ['bad', L('응답 없음', 'Not responding')], waiting: ['warn', L('설치 대기', 'Waiting for setup')] };
+const serverName = id => state.snap.servers.items.find(i => i.id === id)?.name || '';
+function josa(word, pair) {  // 받침에 맞는 조사를 붙인다: josa('서울 3', '을/를')
+  const [closed, open] = pair.split('/'), last = word.trim().slice(-1), code = last.charCodeAt(0) - 0xac00;
+  const final = code >= 0 && code < 11172 ? code % 28 : { 0: 21, 1: 8, 3: 16, 6: 1, 7: 8, 8: 8 }[last] || 0;  // 8은 ㄹ
+  return word + (final && !(final === 8 && closed === '으로') ? closed : open);
+}
+const clock = at => new Date(at * 1000).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+const people = n => L(`${n.toLocaleString(locale)}명`, n.toLocaleString(locale));
+
+function serverProblem(d) {  // 화면 맨 위에 보여 줄 문제
+  const { on, items, dns_error: dns } = d.servers;
+  if (!on) return '';
+  const down = items.filter(i => i.state === 'down'), taking = items.filter(i => i.taking && i.state === 'ok');
+  const text = [];
+  if (down.length) {
+    const names = down.map(i => i.name).join(', ');
+    text.push(down.every(i => i.out_at) && taking.length
+      ? L(`${names}에 연결할 수 없습니다. 방문자는 ${josa(taking.map(i => i.name).join(', '), '으로/로')} 들어갑니다.`, `${names} cannot be reached. Visitors go to ${taking.map(i => i.name).join(', ')}.`)
+      : L(`${names}에 연결할 수 없습니다.`, `${names} cannot be reached.`));
+  }
+  if (dns.code) text.push(L('Cloudflare의 DNS를 바꾸지 못했습니다. ', 'Could not change the DNS in Cloudflare. ') + explain({ reason: dns.code, detail: dns.detail }));
+  return text.join(' ');
+}
+
+function serverTraffic(i, mode) {
+  if (i.state === 'waiting') return h('span', { class: 'muted' }, '-');
+  if (i.taking) return L('받는 중', 'Taking');
+  return h('span', { class: 'muted' }, i.out_at ? L(`제외됨 · ${clock(i.out_at)}`, `Out since ${clock(i.out_at)}`) : i.serving && mode === 'standby' ? L('예비', 'Standby') : L('받지 않음', 'Off'));
+}
+
+function serverGraph(servers, tunnels) {  // 방문자 - 서버 - 컴퓨터
+  const ROW = 46, MAX = 8, computers = new Map();
+  for (const t of tunnels) for (const r of t.replicas) {
+    const have = computers.get(r.id) || { name: r.hostname || r.id.slice(0, 8), servers: new Set() };
+    (r.servers || []).forEach(x => have.servers.add(x));
+    computers.set(r.id, have);
+  }
+  const shown = servers.items.filter(i => i.state !== 'waiting'), all = [...computers.values()];
+  const right = all.slice(0, all.length > MAX ? MAX - 1 : MAX);
+  const H = Math.max(shown.length, right.length + (all.length > MAX), 1) * ROW, at = (n, i) => (H - n * ROW) / 2 + ROW * (i + .5);
+  const wires = lines => {
+    const svg = s('svg', { class: 'wires', viewBox: `0 0 80 ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true', style: `height:${H}px` });
+    lines.forEach(([a, b, on]) => svg.append(s('path', { class: !on && 'off', d: `M0,${a}C40,${a} 40,${b} 80,${b}` })));
+    return svg;
+  };
+  const count = right.length + (all.length > MAX ? 1 : 0);
+  return h('div', { class: 'graph servers' },
+    h('div', { class: 'col' }, h('span', { class: 'node hub' }, L('방문자', 'Visitors'))),
+    wires(shown.map((i, n) => [H / 2, at(shown.length, n), i.taking && i.state === 'ok'])),
+    h('div', { class: 'col' }, shown.map(i => h('span', { class: 'node' + (i.state === 'down' ? ' bad' : ''), title: i.host }, h('span', {}, i.name, i.state === 'down' && ` · ${SERVER_STATE.down[1]}`)))),
+    wires(shown.flatMap((i, n) => right.map((c, m) => [at(shown.length, n), at(count, m), i.state === 'ok' && c.servers.has(i.id)]))),
+    h('div', { class: 'col' }, right.map(c => h('span', { class: 'node', title: c.name }, h('span', {}, c.name))),
+      all.length > MAX && h('span', { class: 'node muted' }, L(`외 ${all.length - MAX + 1}대`, `${all.length - MAX + 1} more`)),
+      !all.length && h('span', { class: 'node muted' }, L('연결된 컴퓨터 없음', 'No computers'))));
+}
+
+function serversPage() {
+  const facts = d => {
+    const { on, items, computers } = d.servers, ready = items.filter(i => i.state !== 'waiting');
+    return [on ? items.filter(i => i.state === 'ok').length : 1, on ? ready.length : 1, computers,
+      d.tunnels.reduce((n, t) => n + t.visitor_count, 0),
+      on ? items.reduce((n, i) => n + i.today, 0) : d.tunnels.reduce((n, t) => n + t.usage.daily, 0)];
+  };
+  return [
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('서버', 'Servers'))),
+      live(d => [d.servers.available, d.servers.items.length < d.servers.max, d.servers.on && !d.servers.main_ok], ([available, room, lost]) => button(L('서버 추가', 'Add server'), () => addServer(), 'primary', { disabled: !available || !room || lost }))),
+    live(facts, ([up, total, computers, now, today]) => h('section', { class: 'panel' }, h('dl', { class: 'figures flat' },
+      h('div', {}, h('dt', {}, L('켜진 서버', 'Servers up')), h('dd', {}, h('span', { class: up < total && 'problem' }, up), h('small', {}, L(`/ ${total}대`, `/ ${total}`)))),
+      h('div', {}, h('dt', {}, L('연결된 컴퓨터', 'Computers')), h('dd', {}, computers, L(h('small', {}, '대'), ''))),
+      h('div', {}, h('dt', {}, L('지금 접속 중', 'Connected now')), h('dd', {}, now.toLocaleString(locale), L(h('small', {}, '명'), ''))),
+      h('div', {}, h('dt', {}, L('오늘 사용량', 'Today')), h('dd', {}, bytes(today)[0], h('small', {}, bytes(today)[1])))))),
+    live(d => { const v = d.servers; return v.on && !v.main_ok && [v.me, v.main, serverName(v.me)]; }, v => v && h('section', { class: 'panel' }, h('header', {},
+      h('div', {}, h('h2', {}, L('메인 서버가 꺼져 있습니다', 'The main server is down')), h('p', {}, L(`경로와 차단 목록을 바꾸려면 ${josa(v[2], '을/를')} 메인으로 바꾸세요.`, `To change routes and block lists, make ${v[2]} the main server.`))),
+      h('div', { class: 'actions' }, busy(L(`${josa(v[2], '을/를')} 메인으로`, `Make ${v[2]} main`), () => promoteServer(v[0], v[2]), 'primary'))))),
+    live(d => d.servers.on && [d.servers, d.tunnels.map(t => ({ replicas: t.replicas.map(r => ({ id: r.id, hostname: r.hostname, servers: r.servers })) }))].map((x, i) => i ? x : { items: x.items.map(({ id, name, host, state: st, taking }) => ({ id, name, host, state: st, taking })) }),
+      v => v && panel(L('연결 구조', 'How it connects'), null, null, serverGraph(...v))),
+    live(d => d.servers, v => panel(L('서버 목록', 'Server list'), null, null, v.on ? serverTable(v)
+      : empty(L('서버 한 대를 쓰고 있습니다', 'You are using one server'), !v.available && h('p', { class: 'muted' }, L('서버를 추가하려면 먼저 ', 'To add a server, first connect Cloudflare under '), h('a', { href: '#/domains' }, L('도메인', 'Domains')), L('에서 Cloudflare를 연결하세요.', '.'))))),
+    live(d => d.servers.on && [d.servers.mode, d.servers.main_ok], v => v && panel(L('트래픽 방식', 'Traffic'), null,
+      h('div', { class: 'seg', role: 'group', 'aria-label': L('트래픽 방식', 'Traffic') }, [['all', L('모두 나눠 받기', 'Share between all')], ['standby', L('한 대만 받고 나머지는 예비', 'One takes all, others stand by')]].map(([key, label]) =>
+        h('button', { type: 'button', 'aria-pressed': String(v[0] === key), disabled: !v[1], onclick: () => v[0] !== key && act('/api/servers/mode', { mode: key }, L('트래픽 방식을 바꿨습니다', 'Traffic setting changed')) }, label))))),
+  ];
+}
+
+function serverTable(v) {
+  return table([{ label: L('이름', 'Name') }, { label: L('상태', 'Status') }, { label: L('트래픽', 'Traffic') }, { label: L('접속 중', 'Connected'), end: true, num: true }, { label: L('오늘 사용량', 'Today'), end: true, num: true }, { label: L('버전', 'Version') }, { label: '', end: true }],
+    v.items.map(i => ({ cells: [
+      h('div', {}, h('b', {}, i.name), i.id === v.main && [' ', h('span', { class: 'tag' }, L('메인', 'Main'))], h('div', { class: 'muted small mono' }, i.host)),
+      h('span', { class: 'tag ' + SERVER_STATE[i.state][0] }, SERVER_STATE[i.state][1]),
+      serverTraffic(i, v.mode), people(i.now), size(i.today), i.version ? versionText(i.version) : h('span', { class: 'muted' }, '-'),
+      v.main_ok && menu([
+        i.state === 'waiting' && [L('설치 명령', 'Install command'), () => serverCommand(i.id)],
+        i.state !== 'waiting' && i.id !== v.main && [L('연결 확인', 'Check'), () => serverDialog(i.id)],
+        i.state !== 'waiting' && (i.serving ? [L('트래픽 그만 받기', 'Stop taking traffic'), () => stopServer(i)] : [L('트래픽 받기 시작', 'Start taking traffic'), () => i.id === v.main ? act(`/api/servers/${i.id}/serve`, { on: true }, L('트래픽을 받기 시작했습니다', 'Now taking traffic')) : serverDialog(i.id)]),
+        i.state === 'ok' && i.id !== v.main && [L('메인으로 바꾸기', 'Make main'), () => makeMain(i)],
+        [L('이름 바꾸기', 'Rename'), () => renameServer(i)],
+        i.id !== v.main && [L('삭제', 'Remove'), () => removeServer(i), true]]),
+    ] })));
+}
+
+function renameServer(i) {
+  const name = h('input', { value: i.name, maxlength: 40, required: true });
+  formDialog(L('서버 이름 바꾸기', 'Rename server'), field(L('이름', 'Name'), name), L('저장', 'Save'), () => api(`/api/servers/${i.id}/name`, { name: name.value }));
+  name.select();
+}
+async function stopServer(i) {
+  if (await confirmDialog(L(`${josa(i.name, '으로/로')} 방문자를 그만 보낼까요?`, `Stop sending visitors to ${i.name}?`), L('새 방문자는 다른 서버로 들어갑니다. 이미 열린 연결은 그대로입니다.', 'New visitors go to the other servers. Open connections stay.'), L('그만 받기', 'Stop'))) await act(`/api/servers/${i.id}/serve`, { on: false }, L('더 이상 새 방문자를 받지 않습니다', 'No longer taking new visitors'));
+}
+async function removeServer(i) {
+  if (await confirmDialog(L(`${josa(i.name, '을/를')} 삭제할까요?`, `Remove ${i.name}?`), L('이 서버로 들어온 연결이 끊기고, 그 서버에 복사된 설정과 토큰이 지워집니다.', 'Its connections are closed, and the settings and tokens copied to it are erased.'), L('삭제', 'Remove'))) await act(`/api/servers/${i.id}`, undefined, L('서버를 삭제했습니다', 'Server removed'), 'DELETE');
+}
+async function makeMain(i) {
+  if (await confirmDialog(L(`${josa(i.name, '을/를')} 메인으로 바꿀까요?`, `Make ${i.name} the main server?`), L('설정을 이 서버에 저장하고 다른 서버로 복사합니다. 방문자의 연결은 끊기지 않습니다.', 'Settings are kept there and copied to the other servers. Visitors stay connected.'), L('메인으로', 'Make main'), false)) await promoteServer(i.id, i.name);
+}
+const promoteServer = (id, name) => act(`/api/servers/${id}/promote`, {}, L(`${josa(name, '이/가')} 메인 서버입니다`, `${name} is the main server now`));
+
+function addServer() {
+  const { suggestion } = state.snap.servers, parent = suggestion.slice(suggestion.indexOf('.') + 1);
+  const name = h('input', { value: suggestion.split('.')[0].replaceAll('-', ' '), maxlength: 40, required: true });
+  const host = h('input', { value: suggestion, placeholder: 'tunnel-2.' + parent, required: true, spellcheck: 'false', autocapitalize: 'none' });
+  formDialog(L('서버 추가', 'Add server'), h('div', { class: 'row tops' }, field(L('이름', 'Name'), name), field(L('서버 주소', 'Server address'), host)), L('다음', 'Next'), async () => {
+    const made = await api('/api/servers', { name: name.value, host: host.value });
+    if (made.ok) setTimeout(() => serverDialog(made.id, made.code));
+    return made;
+  }, true);
+  name.select();
+}
+async function serverCommand(id) {
+  const made = await act(`/api/servers/${id}/code`, {});
+  if (made.ok) serverDialog(id, made.code);
+}
+
+const CHECKS = {
+  link: L('서버 연결', 'Server connection'), sync: L('설정 복사', 'Settings copied'), web: L('웹 포트 80, 443', 'Web ports 80, 443'),
+  tcp: L('TCP 포트', 'TCP ports'), udp: L('UDP 포트', 'UDP ports'), clients: L('컴퓨터 연결', 'Computers'),
+};
+function serverDialog(id, code) {
+  const list = h('ul', { class: 'checks', role: 'status' }), command = code && `sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- server --join ${code}`;
+  let items = [], ports = {}, running = false;
+  const item = () => state.snap.servers.items.find(i => i.id === id);
+  const hint = {
+    web: L('방문자가 들어올 수 없습니다. 서버 업체의 방화벽에서 여세요.', 'Visitors cannot get in. Open them in your provider’s firewall.'),
+    tcp: L('TCP 경로를 쓰려면 서버 업체의 방화벽에서 여세요.', 'To use TCP routes, open them in your provider’s firewall.'),
+    udp: L('UDP 경로를 쓰려면 서버 업체의 방화벽에서 여세요.', 'To use UDP routes, open them in your provider’s firewall.'),
+    clients: L('연결되지 않은 컴퓨터의 클라이언트를 최신 버전으로 업데이트하세요.', 'Update the client on the computers that are missing.'),
+  };
+  const draw = () => {
+    const found = Object.fromEntries(items.map(i => [i.key, i]));
+    list.replaceChildren(...Object.keys(CHECKS).map(key => {
+      const c = found[key], waiting = !c || (key === 'link' && !c.ok);
+      const label = key === 'clients' && c ? L(`컴퓨터 ${c.want}대 중 ${c.have}대 연결`, `${c.have} of ${c.want} computers connected`) : [CHECKS[key], ports[key]].filter(Boolean).join(' ');
+      return h('li', {}, h('span', {}, label, c && !c.ok && !waiting && hint[key] && h('span', { class: 'muted small' }, hint[key])),
+        waiting ? h('span', { class: 'muted small' }, L('기다리는 중', 'Waiting')) : h('span', { class: 'tag ' + (c.ok ? 'ok' : 'bad') }, c.ok ? L('확인됨', 'OK') : key === 'clients' ? L('일부 연결 안 됨', 'Some missing') : key === 'sync' ? L('복사 중', 'Copying') : L('막혀 있음', 'Blocked')));
+    }));
+    start.disabled = !['link', 'sync', 'web'].every(key => found[key]?.ok) || !!item()?.serving;
+  };
+  const check = async () => {
+    if (running) return;
+    running = true;
+    const r = await api(`/api/servers/${id}/check`);
+    running = false;
+    if (r.ok) { ({ items, ports } = r); draw(); }
+  };
+  const start = busy(L('트래픽 받기 시작', 'Start taking traffic'), async () => {
+    const missing = items.find(i => i.key === 'clients' && !i.ok);
+    if (missing && !await confirmDialog(L('연결되지 않은 컴퓨터가 있습니다', 'Some computers are not connected'), L(`컴퓨터 ${missing.want - missing.have}대가 이 서버에 연결되어 있지 않습니다. 이 서버로 들어온 방문자는 그 컴퓨터의 서비스를 열 수 없습니다.`, `${missing.want - missing.have} computers are not connected to this server. Visitors who arrive here cannot open their services.`), L('그래도 시작', 'Start anyway'))) return;
+    if ((await act(`/api/servers/${id}/serve`, { on: true }, L('트래픽을 받기 시작했습니다', 'Now taking traffic'))).ok) node.close();
+  }, 'primary');
+  const node = dialog(item()?.name || L('서버 추가', 'Add server'), h('div', { class: 'stack' },
+    command && h('div', { class: 'field' }, L('새 서버에서 실행할 명령', 'Run this on the new server'), h('div', { class: 'command' }, h('pre', {}, command.replace(code, code.slice(0, 12) + '•'.repeat(8))), h('div', { class: 'actions' }, button(L('명령 복사', 'Copy command'), () => copy(command)))),
+      h('span', { class: 'hint' }, L('한 시간 안에 한 번만 쓸 수 있습니다. 명령에 접속 정보가 들어 있으니 다른 사람에게 보내지 마세요.', 'Works once, within an hour. It contains a secret, so keep it private.'))),
+    list), close => [button(L('닫기', 'Close'), close), button(L('다시 확인', 'Check again'), () => { items = []; draw(); check(); }), !item()?.serving && start].filter(Boolean), true);
+  draw(); check();
+  const timer = setInterval(() => { if (!items.find(i => i.key === 'clients')?.ok || items.some(i => !i.ok)) check(); }, 4000);
+  node.addEventListener('close', () => clearInterval(timer));
 }
 
 /* ===== 경로 ===== */

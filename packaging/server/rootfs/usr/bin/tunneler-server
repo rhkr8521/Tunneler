@@ -19,7 +19,17 @@ case "${1:-help}" in
       enable|disable) need_root "turn $action"; exec "$APP/setup_full.sh" "--turn-$action" "${@:3}" ;;
       *) ui_err "$(t '사용법: tunneler-server turn enable [--port 포트] [--host 이름] [--external-ip IP] | disable' 'Usage: tunneler-server turn enable [--port PORT] [--host NAME] [--external-ip IP] | disable')"; exit 2 ;;
     esac ;;
-  2fa|blocked|unblock)
+  join)
+    need_root "join $(t 코드 CODE)"
+    [[ "${2:-}" =~ ^[A-Za-z0-9_=-]+$ ]] || { ui_err "$(t '사용법: tunneler-server join 코드 (대시보드의 서버 > 서버 추가에 나옵니다)' 'Usage: tunneler-server join CODE (shown in the dashboard under Servers > Add a server)')"; exit 2; }
+    # 터널을 쓰고 있던 서버의 설정을 덮어쓰지 않는다
+    if grep -qs '^DATA_DIR=' /etc/default/tunneler-server && [[ "$("$APP/setup_full.sh" --cluster-role)" != member ]]; then
+      ui_err "$(t '이미 따로 쓰고 있는 Tunneler 서버입니다. 새 서버에서 실행하세요.' 'This is already a Tunneler server of its own. Run it on a new server.')"
+      ui_note "$(t '이 서버의 터널과 설정을 모두 지워도 되면 먼저 실행하세요: sudo apt purge tunneler-server' 'If everything on it can be erased, run this first: sudo apt purge tunneler-server')"
+      exit 1
+    fi
+    TUN_MODE=join TUN_FIREWALL=Y TUNNELER_JOIN="$2" exec "$APP/setup_full.sh" ;;
+  2fa|blocked|unblock|servers|promote)
     need_root "$*"
     data="$(sed -n 's/^DATA_DIR=//p' /etc/default/tunneler-server 2>/dev/null | tail -n 1 | tr -d "\"'")"
     UI_LANG="$UI_LANG" DATA_DIR="${data:-/var/lib/tunneler}" exec "$APP/.venv/bin/python" -B "$APP/admin_cli.py" "$@" ;;
@@ -33,6 +43,9 @@ case "${1:-help}" in
     ui_field "2fa enable" "$(t '대시보드 2차 인증 켜기 (끄기: 2fa disable)' 'Turn on two-step sign-in (off: 2fa disable)')"
     ui_field blocked "$(t '차단한 IP 보기' 'List blocked IP addresses')"
     ui_field "unblock IP" "$(t 'IP 차단 풀기' 'Release a blocked IP address')"
+    ui_field servers "$(t '서버 목록 보기' 'List the servers')"
+    ui_field "join CODE" "$(t '다른 서버에 연결해 함께 쓰기' 'Join another server')"
+    ui_field promote "$(t '메인 서버가 꺼졌을 때 이 서버를 메인으로' 'Make this the main server when the main one is down')"
     ui_field setup "$(t '도메인, 비밀번호, 포트 바꾸기' 'Change the domain, password or ports')"
     printf '\n' ;;
   *) ui_err "$(t "알 수 없는 명령입니다: $1" "Unknown command: $1")"; exit 2 ;;

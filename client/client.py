@@ -401,12 +401,33 @@ class Config:
             usage("토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.")
         self.connections = connections
         self.sessions: Set["Session"] = set()
+        self.servers: Dict[str, str] = {}  # 서버가 여러 대일 때 모두의 주소. 한 대뿐이면 비어 있다
+        self.stamp = [0, 0]
+        self.news: Any = None  # 이벤트 루프 안에서 만든다
         files = raise_file_limit()
         # 한쪽에 접속이 몰려도 다른 쪽은 계속 쓸 수 있게 절반씩 나눈다. 128개는 서버 연결과 로그 몫이다
         self.room = files // 2 if files else sys.maxsize  # TCP와 UDP
         self.web_room = max(64, files // 2 - 128) if files else 0  # 웹 요청과 웹소켓. 0은 제한 없음
         self.connector = str(uuid.uuid4())
         self.private_ip = ""
+
+    def learn(self, data: Dict[str, Any]) -> None:
+        """서버가 알려 준 서버 목록. 먼저 만들어진 목록이 늦게 오면 쓰지 않는다."""
+        listed, stamp = data.get("servers"), data.get("stamp")
+        if not isinstance(listed, list) or not isinstance(stamp, list):
+            return
+        if stamp < self.stamp and any(s.registered and s.server in self.servers for s in self.sessions):
+            return
+        secure = URL(self.ws_url).scheme == "wss"  # 토큰을 암호화하지 않은 연결로 보내지 않는다
+        found = {str(s["id"]): str(s["url"]) for s in listed[:10] if isinstance(s, dict) and "id" in s and "url" in s}
+        if any(URL(url).scheme != "wss" for url in found.values()) and secure:
+            return
+        self.stamp = stamp
+        if found != self.servers:
+            self.servers = found
+            if found:
+                log(f"[INFO] 서버 {len(found)}대에 모두 연결합니다")
+        self.news.set()
 
     def hello(self, index: int) -> Dict[str, Any]:
         return {"type": "connect", "tunnel": self.tunnel, "secret": self.secret, "connector": self.connector,
@@ -475,6 +496,7 @@ class Session:
         self.config, self.ws, self.origins, self.index = config, ws, origins, index
         self.registered = False
         self.rejected = False
+        self.server = ""
         self.peer_window = RECV_WINDOW
         self.streams: Dict[bytes, TcpStream] = {}
         self.flows: Dict[bytes, UdpFlow] = {}
@@ -558,6 +580,8 @@ class Session:
         kind = data.get("type")
         if kind == "register_result":
             self.on_registered(data)
+        elif kind == "servers":
+            self.config.learn(data)
         elif kind == "http_open":
             rid = sid_bytes(data.get("id"))
             exchange = self.http[rid] = HttpExchange(self, rid, data.get("request") or {})
@@ -594,12 +618,12 @@ class Session:
         host, _, port = str(data.get("target") or "").rpartition(":")
         return Target(str(data.get("name")), host.strip("[]"), int(port)) if host and port.isdigit() else None
 
-    async def drain(self) -> None:
+    async def drain(self, seconds: float = DRAIN_SECONDS) -> None:
         """새 통신은 다른 연결로 보내게 하고, 진행 중인 통신이 끝나기를 잠시 기다린다."""
         with contextlib.suppress(ConnectionError, RuntimeError):
             await self.send_json({"type": "drain"})
-            deadline = asyncio.get_running_loop().time() + DRAIN_SECONDS
-            while (self.streams or self.http) and asyncio.get_running_loop().time() < deadline:
+            deadline = asyncio.get_running_loop().time() + seconds
+            while (self.streams or self.http or (self.flows and seconds > DRAIN_SECONDS)) and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.05)
 
     def on_registered(self, data: Dict[str, Any]) -> None:
@@ -610,8 +634,11 @@ class Session:
             return
         self.registered = True
         self.peer_window = int(data.get("window") or RECV_WINDOW)
-        log(f"[OK] 터널 '{data.get('name')}'에 연결했습니다 (연결 {self.index + 1}/{self.config.connections}, "
+        self.server = str(data.get("server") or "")
+        log(f"[OK] 터널 '{data.get('name')}'에 연결했습니다 (연결 {self.index % HOME + 1}/{self.config.connections}, "
             f"등록된 경로 {data.get('routes')}개)")
+        self.config.learn(data)
+        self.config.news.set()
 
     # --- HTTP ---
     def local_request(self, req: Dict[str, Any], body: Any):
@@ -668,33 +695,45 @@ class Origins:
             await session.close()
 
 
-async def open_link(config: Config, remote: aiohttp.ClientSession) -> Any:
-    ws = await remote.ws_connect(config.ws_url, heartbeat=20, max_msg_size=WS_MAX_MSG)
+async def open_link(config: Config, remote: aiohttp.ClientSession, url: str) -> Any:
+    # 서버가 여러 대면 죽은 서버를 빨리 알아채야 한다
+    ws = await remote.ws_connect(url, heartbeat=10 if config.servers else 20, max_msg_size=WS_MAX_MSG)
     if not config.private_ip:
         name = ws.get_extra_info("sockname")
         config.private_ip = str(name[0]) if name else ""
     return ws
 
 
-async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp.ClientSession,
-                   stopping: "asyncio.Task[Any]") -> None:
-    """연결 하나를 종료 신호까지 유지한다. 끊기면 간격을 늘려 가며 다시 연결한다."""
+class Group:
+    """서버 하나와 맺는 연결들."""
+
+    def __init__(self, url: str, name: str):
+        self.url, self.name = url, name
+        self.stop = asyncio.Event()
+        self.linger = DRAIN_SECONDS  # 그만둘 때 진행 중인 통신을 기다려 주는 시간
+        self.task: Any = None
+
+
+async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp.ClientSession, group: Group) -> None:
+    """연결 하나를 그만두라고 할 때까지 유지한다. 끊기면 간격을 늘려 가며 다시 연결한다."""
+    stopping = asyncio.ensure_future(group.stop.wait())
+
     async def pause(seconds: float) -> None:
         await asyncio.wait({stopping}, timeout=seconds)
 
     backoff = 1.0
-    await pause(index * 0.1)  # 여러 연결이 한꺼번에 몰리지 않게 한다
+    await pause(index % HOME * 0.1)  # 여러 연결이 한꺼번에 몰리지 않게 한다
     while not stopping.done():
         session, error = None, None
         try:
-            ws = await open_link(config, remote)
+            ws = await open_link(config, remote, group.url)
             try:
                 session = Session(config, ws, origins, index)
                 running = asyncio.create_task(session.run())
                 await asyncio.wait({running, stopping}, return_when=asyncio.FIRST_COMPLETED)
                 if not running.done():
                     if session.registered:
-                        await session.drain()
+                        await session.drain(group.linger)
                     running.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await running
@@ -703,6 +742,7 @@ async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp
                     await asyncio.wait_for(ws.close(), 3)
         except (aiohttp.ClientError, OSError, asyncio.TimeoutError, RuntimeError) as exc:
             error = exc
+        config.news.set()
         if stopping.done():
             break
         if session and session.registered:
@@ -711,23 +751,80 @@ async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp
             backoff = MAX_BACKOFF  # 토큰이 틀렸다. 자주 시도해도 달라지지 않는다
         delay = backoff * random.uniform(0.8, 1.2)
         log(f"[WARN] {'연결 실패: ' + str(error or type(error).__name__) if error else '연결이 끊어졌습니다'}"
-            f" (연결 {index + 1}) - {delay:.0f}초 후 재시도합니다.")
+            f" ({group.name}연결 {index % HOME + 1}) - {delay:.0f}초 후 재시도합니다.")
         await pause(delay)
         backoff = min(backoff * 2, MAX_BACKOFF)
+    stopping.cancel()
+
+
+HOME = 100  # 토큰에 적힌 주소로 맺은 연결은 번호를 0부터, 서버마다의 주소로 맺은 연결은 100부터 쓴다
 
 
 async def run_client(config: Config, stop: Optional[asyncio.Event] = None) -> None:
-    """종료 신호를 받거나 stop이 켜질 때까지 연결을 유지한다."""
-    stop = stop or asyncio.Event()
+    """종료 신호를 받거나 stop이 켜질 때까지 연결을 유지한다.
+
+    처음에는 토큰에 적힌 주소로 연결한다. 서버가 여러 대라고 하면 모든 서버에 따로 연결하고 처음 연결은 정리한다.
+    어느 서버에도 연결할 수 없게 되면 토큰에 적힌 주소로 다시 시도한다.
+    """
+    stop, config.news = stop or asyncio.Event(), asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
     stopping = asyncio.create_task(stop.wait())
     origins = Origins(config.web_room)
+    groups: Dict[str, Group] = {}
+    leaving: Set["asyncio.Task[Any]"] = set()
+    reported, alone_since = 0.0, loop.time()
+
+    def start(key: str, url: str, remote: aiohttp.ClientSession) -> None:
+        group = groups[key] = Group(url, (URL(url).host or "") + " " if key else "")
+        base = HOME if key else 0
+        group.task = asyncio.ensure_future(asyncio.gather(*(
+            maintain(config, base + i, origins, remote, group) for i in range(config.connections))))
+
+    def leave(key: str, linger: float) -> None:
+        group = groups.pop(key)
+        group.linger = linger
+        group.stop.set()
+        leaving.add(group.task)
+        group.task.add_done_callback(leaving.discard)
+
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=30)) as remote:
-            await asyncio.gather(*(maintain(config, i, origins, remote, stopping) for i in range(config.connections)))
+            while not stopping.done():
+                config.news.clear()
+                up = {s.server for s in config.sessions if s.registered}
+                direct = any(s.registered and s.index >= HOME for s in config.sessions)
+                if direct or not config.servers:
+                    alone_since = loop.time()
+                for key, url in config.servers.items():
+                    if key in groups and groups[key].url != url:
+                        leave(key, DRAIN_SECONDS)
+                    if key not in groups:
+                        start(key, url, remote)
+                if "" not in groups and (not config.servers or loop.time() - alone_since > 15):
+                    start("", config.ws_url, remote)
+                home = any(s.registered and s.index < HOME for s in config.sessions)
+                if config.servers and direct and "" in groups:
+                    leave("", 600)
+                for key in [k for k in groups if k and k not in config.servers]:
+                    if home or direct and config.servers:
+                        leave(key, DRAIN_SECONDS)
+                if config.servers and loop.time() - reported > 9:  # 어느 서버가 죽었는지 서버들이 판단할 때 쓴다
+                    reported = loop.time()
+                    for session in [s for s in config.sessions if s.registered]:
+                        session.post_json({"type": "servers_up", "up": {key: key in up for key in config.servers}})
+                news = asyncio.ensure_future(config.news.wait())
+                await asyncio.wait({stopping, news}, timeout=3 if config.servers else 30, return_when=asyncio.FIRST_COMPLETED)
+                news.cancel()
+            for key in list(groups):
+                leave(key, DRAIN_SECONDS)
+            if leaving:
+                await asyncio.wait(leaving, timeout=DRAIN_SECONDS + 5)
+                for task in list(leaving):
+                    task.cancel()
+                await asyncio.gather(*leaving, return_exceptions=True)
     finally:
         await origins.close()
 

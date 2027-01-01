@@ -39,13 +39,15 @@ from typing import Any, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tu
 from urllib.parse import quote, urlsplit
 from weakref import WeakValueDictionary
 
-from aiohttp import WSCloseCode, WSMsgType, web
+from aiohttp import ClientError, ClientTimeout, WSCloseCode, WSMsgType, WSServerHandshakeError, web
+from multidict import CIMultiDict
 
 import access
 from access import AccessControl, AccessError, network_of
 from history import History
 from routes import host_matches, RouteError, RouteTable, clean_route
-from cloudflare import Cloudflare, CloudflareError
+from cloudflare import Cloudflare, CloudflareError, zone_of
+from cluster import Cluster, ClusterError, Hooks, SIGN_HEADERS, is_loopback
 from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
 from turn import TurnError, TurnService
 from twofactor import TwoFactor
@@ -122,6 +124,7 @@ UDP_START, UDP_END = parse_port_range(os.getenv("UDP_PORT_RANGE", "21000-21100")
 
 # 경로로 등록할 수 없고, 와일드카드 경로에도 걸리지 않는 주소
 DASHBOARD_HOSTS = {h for h in (BASE_DOMAIN, (urlsplit(PUBLIC_URL).hostname or "").rstrip(".")) if h}
+OWN_HOSTS = frozenset(DASHBOARD_HOSTS)  # 서버가 여러 대면 DASHBOARD_HOSTS에 서버마다의 주소가 더해진다
 
 # ===== 터널 프로토콜 =====
 F_TCP_DATA, F_TCP_EOF, F_UDP_DATA, F_WINDOW = 1, 2, 3, 4
@@ -312,6 +315,7 @@ def load_state() -> Dict[str, Any]:
 
 STATE = load_state()
 _state_dirty = False
+CLUSTER: Any = None  # 아래에서 만든다
 
 
 def save_state(now: bool = True) -> None:
@@ -319,12 +323,19 @@ def save_state(now: bool = True) -> None:
     global _state_dirty
     _state_dirty = True
     if now:
-        atomic_write(STATE_FILE, dump_json(STATE), backup=True)
-        _state_dirty = False
+        write_state()
+        CLUSTER.touch()
+
+
+def write_state() -> None:
+    global _state_dirty
+    atomic_write(STATE_FILE, dump_json(STATE), backup=True)
+    _state_dirty = False
 
 
 # ===== 기록 =====
 USAGE = JsonStore(USAGE_FILE, 10.0)
+TODAY = JsonStore(os.path.join(DATA_DIR, "today.json"), 10.0)  # 이 서버 혼자서 오늘 나른 양
 STORES = (USAGE,)
 HISTORY = History(HISTORY_FILE, HISTORY_DAYS, logger.warning, lambda ip: country_of(ip))
 HISTORY.import_json(*(os.path.join(DATA_DIR, name) for name in
@@ -337,8 +348,19 @@ def _date_keys(now: Optional[datetime.datetime] = None) -> Tuple[str, str, str]:
 
 
 def add_usage(sub: str, tx: int, rx: int) -> None:
+    now = datetime.datetime.now()
+    day = _date_keys(now)[0]
+    if TODAY.data.get("day") != day:
+        TODAY.data = {"day": day, "total": 0}
+    TODAY.data["total"] += tx + rx
+    TODAY.dirty = True
+    CLUSTER.note_usage(day, sub, tx, rx)
+    count_usage(sub, tx, rx, now)
+
+
+def count_usage(sub: str, tx: int, rx: int, when: datetime.datetime) -> None:
     usage = USAGE.data.setdefault(sub, {})
-    for period, key in zip(("daily", "weekly", "monthly"), _date_keys()):
+    for period, key in zip(("daily", "weekly", "monthly"), _date_keys(when)):
         item = usage.setdefault(period, {}).setdefault(key, {"tx": 0, "rx": 0})
         item["tx"] += tx
         item["rx"] += rx
@@ -522,7 +544,14 @@ def client_ip(request: web.Request) -> str:
     return ip
 
 
+def request_host(request: web.Request) -> str:
+    """방문자가 연 주소. 다른 서버가 넘긴 요청이면 그 서버가 받은 주소다."""
+    return request.get("host") or request.host
+
+
 def request_is_https(request: web.Request) -> bool:
+    if "https" in request:
+        return bool(request["https"])
     if trusted_proxy(peer_ip(request), request):
         proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
         if proto:
@@ -610,6 +639,7 @@ def note_suspicious(ip: str, signature: str, threshold: int) -> None:
     distinct = len({sig for _, sig in entries})
     if distinct >= threshold:
         BOT_IP_FLAGS[ip] = {"reason": f"scan:{distinct}", "expires_at": time.time() + BOT_BLOCK_SECONDS}
+        CLUSTER.tell("bot", ip, BOT_IP_FLAGS[ip])
         BOT_ACCESS_RECENT.pop(ip, None)
         ring_log(f"BOT FLAG {ip} scan:{distinct}")
         broadcast_refresh()
@@ -1052,6 +1082,8 @@ class Link:
         # UDP는 콜백에서 바로 보낼 수 없으므로 순서를 지키는 송신 큐를 둔다. 밀리면 버린다.
         self.pacer = Pacer(ws)
         self._outbox: asyncio.Queue = asyncio.Queue(maxsize=4096)
+        self.sees: Dict[str, bool] = {}  # 이 컴퓨터가 연결해 있는 서버
+        self.sees_at = float("-inf")
         self._sender = spawn(self._send_loop())
 
     async def send_json(self, data: Dict[str, Any]) -> None:
@@ -1164,15 +1196,21 @@ class Tunnel:
 
     def event(self, kind: str, link: Optional[Link] = None, **data: Any) -> None:
         """실시간 로그. 접속·요청 기록은 화면을 보고 있을 때만 만든다."""
-        if kind in ("tcp", "udp", "http") and self.sub not in WATCHED:
+        traffic = kind in ("tcp", "udp", "http")
+        if traffic and self.sub not in WATCHED and self.sub not in WATCHED_ELSEWHERE:
             return
         entry = {"at": now_iso(), "kind": kind, **data}
         if "ip" in data:
             entry["country"] = country_of(data["ip"])
         if link:
             entry["replica"] = link.info.get("hostname") or link.peer
-        if kind not in ("tcp", "udp", "http"):
+        if not traffic:
             self.events.append(entry)
+        elif self.sub in WATCHED_ELSEWHERE and not CLUSTER.is_main:
+            CLUSTER.tell("event", self.sub, entry)
+        self.publish(entry)
+
+    def publish(self, entry: Dict[str, Any]) -> None:
         for feed in ADMIN_FEEDS:
             if feed.watch == self.sub:
                 feed.put(json.dumps({"kind": "event", "tunnel": self.sub, "event": entry},
@@ -1495,6 +1533,7 @@ def record_registration_alert(peer: str, name: str, reason: str) -> None:
     alerts.append(entry)
     del alerts[:-REGISTRATION_ALERT_LIMIT]
     save_state(now=False)
+    CLUSTER.tell("alert", entry)
     ring_log(f"CONNECT FAIL tunnel={name[:64] or '-'} peer={peer} reason={reason}")
     broadcast({"kind": "registration_alert", "alert": entry})
 
@@ -1671,6 +1710,9 @@ async def on_message(link: Link, data: Dict[str, Any]) -> None:
     elif mtype == "drain":
         link.draining = True
         link.tunnel.lost_at = time.monotonic()
+    elif mtype == "servers_up" and isinstance(data.get("up"), dict):
+        link.sees = {k: bool(v) for k, v in list(data["up"].items())[:20] if isinstance(k, str)}
+        link.sees_at = time.monotonic()
     elif mtype == "log":
         tunnel.event("warning", link=link, message=str(data.get("message") or "")[:300])
 
@@ -1805,7 +1847,7 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
         return error_response(request, "forbidden")
     if not tunnel.policy_ok():
         return error_response(request, "quota")
-    gate = check_access(request, tunnel, route, ip)
+    gate = await check_access(request, tunnel, route, ip)
     if gate is not None:
         tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
                      status=gate.status, ms=0)
@@ -2004,8 +2046,10 @@ class LoginGuard:
         item = self.items.get(self.key(ip))
         return max(0, int(item[2] - time.monotonic() + 0.999)) if item else 0
 
-    def fail(self, ip: str) -> None:
+    def fail(self, ip: str, tell: bool = True) -> None:
         now, key = time.monotonic(), self.key(ip)
+        if tell:  # 서버마다 따로 세면 서버 수만큼 더 시도할 수 있다
+            CLUSTER.tell("fail", self.what, ip)
         count = self.items[key][0] if key in self.items and now - self.items[key][1] < self.WINDOW else 0
         count += 1
         lock = 0.0 if count < self.FREE else min(self.MAX_LOCK, 15.0 * 2 ** (count - self.FREE))
@@ -2081,12 +2125,53 @@ def login_block_items() -> List[Dict[str, Any]]:
 TURN_GUARD = LoginGuard("TURN API")
 
 
-def credentials_ok(user: str, password: str) -> bool:
-    if not ADMIN_USER or not ADMIN_PASS:
-        return False
-    user_ok = hmac.compare_digest(user.encode("utf-8"), ADMIN_USER.encode("utf-8"))
-    pass_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
-    return user_ok and pass_ok
+# 다른 서버에는 비밀번호를 보내지 않고 해시만 복사한다. 그래서 메인이 바뀌면 해시로 확인한다
+_proven = (secrets.token_bytes(32), b"")  # 해시로 확인한 적이 있는 값. 지표를 읽을 때마다 해시를 계산하지 않게 한다
+
+
+def admin_record() -> Dict[str, str]:
+    return CLUSTER.data.get("admin") or {}
+
+
+def admin_user() -> str:
+    return admin_record().get("user") or ADMIN_USER
+
+
+def admin_mark() -> str:
+    return hashlib.scrypt(f"{ADMIN_USER}\n{ADMIN_PASS}".encode(), salt=b"tunneler-env", n=2 ** 14, r=8, p=1, dklen=16).hex()
+
+
+def refresh_admin_record() -> None:
+    """설정 파일의 비밀번호가 바뀌었을 때만 공유하는 해시를 새로 만든다."""
+    if not CLUSTER.me or not CLUSTER.is_main or not ADMIN_USER or not ADMIN_PASS:
+        return
+    mark = admin_mark()
+    if CLUSTER.data.get("admin_mark") != mark:
+        salt = secrets.token_bytes(16)
+        CLUSTER.data.update(admin_mark=mark, admin={
+            "user": ADMIN_USER, "salt": salt.hex(), "hash": access._scrypt(ADMIN_PASS, salt)})
+        CLUSTER.save()
+        CLUSTER.touch()
+
+
+async def credentials_ok(user: str, password: str) -> bool:
+    global _proven
+    record = admin_record()
+    if not record:
+        if not ADMIN_USER or not ADMIN_PASS:
+            return False
+        user_ok = hmac.compare_digest(user.encode("utf-8"), ADMIN_USER.encode("utf-8"))
+        pass_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
+        return user_ok and pass_ok
+    proof = hmac.new(_proven[0], "\n".join((user, password, record["user"], record["hash"])).encode(), hashlib.sha256).digest()
+    if hmac.compare_digest(proof, _proven[1]):
+        return True
+    found = await asyncio.get_running_loop().run_in_executor(
+        PASSWORD_THREADS, access._scrypt, password[:1000], bytes.fromhex(record["salt"]))
+    if hmac.compare_digest(found, record["hash"]) and hmac.compare_digest(user.encode("utf-8"), record["user"].encode("utf-8")):
+        _proven = (_proven[0], proof)
+        return True
+    return False
 
 
 def session_key(token: str) -> str:
@@ -2120,7 +2205,7 @@ def admin_session_valid(request: web.Request, cookie_only: bool = False) -> bool
     return True
 
 
-def basic_auth_ok(request: web.Request) -> bool:
+async def basic_auth_ok(request: web.Request) -> bool:
     auth = request.headers.get("Authorization", "")
     # 2차 인증을 켜면 비밀번호만으로는 읽기 전용 지표(/metrics)만 볼 수 있다
     if not auth.startswith("Basic ") or (TWO_FACTOR.enabled and request.path != "/metrics"):
@@ -2132,7 +2217,7 @@ def basic_auth_ok(request: web.Request) -> bool:
         user, password = base64.b64decode(auth[6:]).decode("utf-8").split(":", 1)
     except ValueError:
         return False
-    if credentials_ok(user, password):
+    if await credentials_ok(user, password):
         if not TWO_FACTOR.enabled:  # 비밀번호를 아는 사람이 6자리 번호의 실패 횟수를 지우지 못하게 한다
             LOGIN_GUARD.success(ip)
         return True
@@ -2145,7 +2230,7 @@ def require_admin(handler):
     async def wrapper(request: web.Request):
         if not admin_ip_ok(client_ip(request)):
             return web.json_response({"ok": False, "reason": "forbidden_by_ip"}, status=403)
-        if admin_session_valid(request) or basic_auth_ok(request):
+        if admin_session_valid(request) or await basic_auth_ok(request):
             return await handler(request)
         return web.json_response({"ok": False, "reason": "unauthorized"}, status=401)
     return wrapper
@@ -2157,7 +2242,7 @@ def is_ip_literal(host: str) -> bool:
 
 
 def request_hostname(request: web.Request) -> str:
-    host = request.host.strip().lower()
+    host = request_host(request).strip().lower()
     host = host.split("]")[0] + "]" if host.startswith("[") else host.split(":")[0]
     return host.rstrip(".")
 
@@ -2170,7 +2255,7 @@ def same_origin(request: web.Request) -> bool:
     if origin is None:
         return True
     try:
-        return (urlsplit(origin).hostname or "") == (urlsplit("//" + request.host).hostname or "?")
+        return (urlsplit(origin).hostname or "") == (urlsplit("//" + request_host(request)).hostname or "?")
     except ValueError:
         return False
 
@@ -2199,10 +2284,18 @@ async def gateway(request: web.Request, handler):
         return await public_http_handler(request, TUNNELS[tunnel_id], route)
     if request.path == "/_ws":
         return await handler(request)
-    if BASE_DOMAIN and host.endswith("." + BASE_DOMAIN):  # 등록되지 않은 주소에서 관리 화면을 보여 주지 않는다
+    if request.path.startswith("/_cluster/"):
+        if request.path == "/_cluster/join" and CLUSTER.on and not CLUSTER.is_main:
+            return await pass_to_main(request) or fail("main_down", 503)
+        return await handler(request)
+    if BASE_DOMAIN and host not in DASHBOARD_HOSTS and host.endswith("." + BASE_DOMAIN):  # 등록되지 않은 주소에서 관리 화면을 보여 주지 않는다
         return await public_http_handler(request, None, None)
 
     unsafe = request.method not in ("GET", "HEAD", "OPTIONS")
+    if CLUSTER.on:
+        answer = await at_main(request, unsafe)
+        if answer is not None:
+            return answer
     if (unsafe or request.path == "/admin_ws") and not same_origin(request):
         ring_log(f"ADMIN REJECT cross-origin {client_ip(request)} {request.method} {request.path}")
         return web.json_response({"ok": False, "reason": "cross_origin"}, status=403)
@@ -2245,6 +2338,7 @@ class AdminFeed:
 RELEASES = "https://github.com/rhkr8521/Tunneler/releases/"
 ADMIN_FEEDS: Set[AdminFeed] = set()
 WATCHED: Set[str] = set()
+WATCHED_ELSEWHERE: Set[str] = set()  # 메인 서버의 대시보드에서 실시간 로그를 보고 있는 터널
 BW_HISTORY: Deque[Dict[str, Any]] = deque(maxlen=180)
 _refresh_wanted = False
 
@@ -2264,8 +2358,9 @@ def broadcast_refresh() -> None:
 
 def snapshot() -> Dict[str, Any]:
     now = time.time()
+    elsewhere = CLUSTER.others()
     return {
-        "ok": True, "version": APP_VERSION, "update": UPDATE.snapshot(), "base_domain": BASE_DOMAIN,
+        "ok": True, "servers": servers_payload(), "version": APP_VERSION, "update": UPDATE.snapshot(), "base_domain": BASE_DOMAIN,
         "tcp_range": [TCP_START, TCP_END], "udp_range": [UDP_START, UDP_END],
         "admin_ip_allow": STATE["admin_ip_allow"], "access_schedules": STATE["access_schedules"],
         "bot_blocking": STATE["bot_blocking"],
@@ -2277,7 +2372,8 @@ def snapshot() -> Dict[str, Any]:
         "country_rule": STATE["country_rule"], "geo": GEO.snapshot(),
         "turn": TURN.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
         "cloudflare": CLOUDFLARE.snapshot(),
-        "tunnels": [managed_payload(t) for t in TUNNELS.values()],
+        "tunnels": [managed_payload(t, [(s, live["tunnels"].get(t.sub)) for s, live in elsewhere if live["tunnels"].get(t.sub)])
+                    for t in TUNNELS.values()],
     }
 
 
@@ -2422,7 +2518,7 @@ async def login_page(request: web.Request) -> web.Response:
 async def dashboard_page(request: web.Request) -> web.Response:
     if not admin_ip_ok(client_ip(request)):
         return error_response(request, "forbidden")
-    if not admin_session_valid(request, cookie_only=True) and not basic_auth_ok(request):
+    if not admin_session_valid(request, cookie_only=True) and not await basic_auth_ok(request):
         raise web.HTTPFound("/login")
     return admin_page("dashboard.html")
 
@@ -2431,13 +2527,13 @@ async def api_login(request: web.Request) -> web.Response:
     ip = client_ip(request)
     if not admin_ip_ok(ip):
         return web.json_response({"ok": False, "reason": "forbidden_by_ip"}, status=403)
-    if not ADMIN_USER or not ADMIN_PASS:
+    if not admin_record() and not (ADMIN_USER and ADMIN_PASS):
         return web.json_response({"ok": False, "reason": "admin_not_configured"}, status=500)
     body = await request.json()
     if LOGIN_GUARD.blocked(ip):
         return fail("ip_blocked", 403, ip=ip)
     reason, code = "", str(body.get("code") or "").strip()
-    if not credentials_ok(str(body.get("username") or "").strip(), str(body.get("password") or "")):
+    if not await credentials_ok(str(body.get("username") or "").strip(), str(body.get("password") or "")):
         reason = "invalid_credentials"
     elif TWO_FACTOR.enabled:
         if not code:
@@ -2669,6 +2765,7 @@ async def api_bot_unblock(request: web.Request) -> web.Response:
     ip = str((await request.json()).get("ip") or "").strip()
     if BOT_IP_FLAGS.pop(ip, None) is None:
         return fail("not_found", 404)
+    CLUSTER.tell("unbot", ip)
     ring_log(f"ADMIN cleared bot flag {ip}")
     broadcast_refresh()
     return ok()
@@ -2694,8 +2791,10 @@ def sign_out_everyone() -> None:
 
 async def control_2fa(request: web.Request) -> web.Response:
     action = request.match_info.get("action", "status")
+    if action != "status" and not CLUSTER.is_main:
+        return fail("not_main", 409, main=CLUSTER.name(CLUSTER.main))
     if action == "begin":
-        return ok(**TWO_FACTOR.begin(ADMIN_USER, BASE_DOMAIN))
+        return ok(**TWO_FACTOR.begin(admin_user(), BASE_DOMAIN))
     if action == "confirm":
         if not TWO_FACTOR.confirm(str((await request.json()).get("code") or "")):
             return fail("invalid_code")
@@ -2736,6 +2835,8 @@ async def control_unblock(request: web.Request) -> web.Response:
     rules, bad = split_rules([(await request.json()).get("ip")])
     if bad or not rules:
         return fail("bad_rule")
+    if not CLUSTER.is_main:
+        return fail("not_main", 409, main=CLUSTER.name(CLUSTER.main))
     ip, removed, still = rules[0], [], []
     login_key = ip if "/" in ip else LoginGuard.key(ip)
     for item in block_list():
@@ -2745,6 +2846,7 @@ async def control_unblock(request: web.Request) -> web.Response:
                 LOGIN_GUARD.release(item["ip"])
             elif item["kind"] == "bot":
                 BOT_IP_FLAGS.pop(ip, None)
+                CLUSTER.tell("unbot", ip)
             else:
                 sub = item.get("sub", "")
                 kept, notes = deny_rules(sub)
@@ -2765,6 +2867,8 @@ async def start_control() -> Optional[web.AppRunner]:
     app.router.add_get("/blocked", control_blocked)
     app.router.add_get("/turn", control_turn)
     app.router.add_post("/unblock", control_unblock)
+    app.router.add_get("/servers", control_servers)
+    app.router.add_post("/servers/promote", control_promote)
     runner, path = web.AppRunner(app, access_log=None), os.path.join(DATA_DIR, "control.sock")
     await runner.setup()
     mask = os.umask(0o177)
@@ -2917,6 +3021,7 @@ MAX_REPLICAS = 25
 MAX_DENY_RULES = 5000
 RESTART_GRACE = 5.0  # 클라이언트가 재시작할 때 요청을 붙잡아 두는 시간(초)
 MAX_LINKS_PER_REPLICA = 8
+MAX_CHANGING_LINKS = 2 * MAX_LINKS_PER_REPLICA  # 서버를 추가하면 잠시 이전 연결과 새 연결이 함께 있다
 MAX_ROUTES = 200
 ROUTES = RouteTable()
 ROUTE_LOCK: Any = None  # 이벤트 루프 안에서 만든다
@@ -2947,7 +3052,10 @@ def publish_hostnames() -> None:
     한 줄에 호스트명 하나. Cloudflare에 연결된 도메인이면 뒤에 DNS로 인증받을 이름이 붙는다.
     """
     global _hosts_written, _hosts_nudges
-    lines = [f"{name} {CLOUDFLARE.group(name)}".rstrip() for name in sorted(public_hosts())]
+    names = public_hosts()
+    if CLUSTER.on:  # 서버마다의 주소와 공용 이름도 DNS로 인증받는다. HTTP 인증은 다른 서버로 갈 수 있다
+        names |= {h for h in (BASE_DOMAIN, *CLUSTER.hosts) if CLOUDFLARE.group(h)}
+    lines = [f"{name} {CLOUDFLARE.group(name)}".rstrip() for name in sorted(names)]
     text = "".join(f"{line}\n" for line in lines)
     if _https_retry:
         text += f"#retry {_https_retry}\n"
@@ -2982,6 +3090,7 @@ def https_status() -> Dict[str, str]:
 # ===== Cloudflare =====
 def cloudflare_changed() -> None:
     publish_hostnames()
+    CLUSTER.touch()
     broadcast_refresh()
 
 
@@ -2999,6 +3108,8 @@ async def api_cloudflare(request: web.Request) -> web.Response:
             await CLOUDFLARE.connect(str(body.get("token") or ""))
             retry_https()  # 이전 토큰으로 실패한 발급을 바로 다시 시도한다
         elif action == "disconnect":
+            if CLUSTER.on:
+                return fail("servers_need_cloudflare", 409)
             await CLOUDFLARE.disconnect()
         elif action == "proxied":
             await CLOUDFLARE.set_proxied(bool(body.get("on")))
@@ -3046,7 +3157,7 @@ def public_origin(request: web.Request) -> Tuple[bool, str]:
     if PUBLIC_URL:
         scheme, _, host = PUBLIC_URL.partition("://")
         return scheme == "https", host
-    host = request.host
+    host = BASE_DOMAIN if CLUSTER.on and BASE_DOMAIN else request_host(request)
     name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
     if BASE_DOMAIN and (name == "localhost" or is_ip_literal(name.strip("[]"))):
         host = BASE_DOMAIN
@@ -3092,7 +3203,7 @@ async def connect_managed(ws: Any, data: Dict[str, Any], peer: str) -> Optional[
             tunnel.drop_link(old)  # 같은 연결이 다시 맺어졌다. 끊긴 것을 아직 몰랐던 이전 연결은 버린다
             spawn(close_ws(old.ws, b"reconnected"))
         per = [k.info["connector"] for k in tunnel.links]
-        if not connector or per.count(connector) >= MAX_LINKS_PER_REPLICA or (
+        if not connector or per.count(connector) >= MAX_CHANGING_LINKS or (
                 connector not in per and len(set(per)) >= MAX_REPLICAS):
             reason = "too_many_replicas"
     if reason:
@@ -3107,7 +3218,8 @@ async def connect_managed(ws: Any, data: Dict[str, Any], peer: str) -> Optional[
         "started_at": text_field(data, "started_at", 40), "transport": getattr(ws, "transport_name", "websocket")})
     tunnel.add_link(link)
     await link.send_json({"type": "register_result", "ok": True, "window": RECV_WINDOW,
-                          "name": record["name"], "routes": len(record["routes"])})
+                          "name": record["name"], "routes": len(record["routes"]),
+                          "server": CLUSTER.me, "servers": CLUSTER.for_clients(), "stamp": CLUSTER.stamp})
     if not record.get("first_seen"):
         record["first_seen"] = now_iso()
         save_state(now=False)
@@ -3116,14 +3228,10 @@ async def connect_managed(ws: Any, data: Dict[str, Any], peer: str) -> Optional[
     return link
 
 
-def tunnel_status(t: Tunnel) -> str:
-    if not t.links:
+def tunnel_status(t: Tunnel, replicas: List[Dict[str, Any]]) -> str:
+    if not replicas:
         return "down" if t.record.get("first_seen") else "inactive"
-    counts: Dict[str, int] = {}
-    for link in t.links:
-        counts[link.info["connector"]] = counts.get(link.info["connector"], 0) + 1
-    full = any(counts[k.info["connector"]] >= k.info["expected"] for k in t.links)
-    return "healthy" if full else "degraded"
+    return "healthy" if any(r["links"] >= r["expected"] for r in replicas) else "degraded"
 
 
 def replica_items(t: Tunnel) -> List[Dict[str, Any]]:
@@ -3138,16 +3246,42 @@ def replica_items(t: Tunnel) -> List[Dict[str, Any]]:
              "connected_at": min(k.connected_at for k in ks)} for key, ks in groups.items()]
 
 
-def managed_payload(t: Tunnel) -> Dict[str, Any]:
-    replicas = replica_items(t)
-    routes = [{**r, "error": t.port_errors.get(r["id"]) or "", "last_error": t.route_errors.get(r["id"])}
-              for r in t.record["routes"]]
+def merged_replicas(t: Tunnel, elsewhere: List[Tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """같은 컴퓨터가 여러 서버에 연결해 있으면 하나로 합친다."""
+    found: Dict[str, Dict[str, Any]] = {}
+    for server, items in [(CLUSTER.me, replica_items(t)), *((s, live["replicas"]) for s, live in elsewhere)]:
+        for item in items:
+            have = found.setdefault(item["id"], {**item, "links": 0, "expected": 0, "load": 0, "transport": [], "servers": []})
+            for key in ("links", "expected", "load"):
+                have[key] += item[key]
+            have["connected_at"] = min(have["connected_at"], item["connected_at"])
+            have["transport"] = sorted({*have["transport"], *item["transport"]})
+            have["servers"].append(server)
+    return list(found.values())
+
+
+def managed_payload(t: Tunnel, elsewhere: List[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
+    replicas = merged_replicas(t, elsewhere)
+    errors, last, visitors = dict(t.port_errors), dict(t.route_errors), t.visitors()
+    for server, live in elsewhere:
+        errors = {**live["errors"], **errors}
+        for key, item in live["last_errors"].items():
+            last[key] = max(last.get(key) or item, item, key=lambda i: i["at"])
+        visitors += live["visitors"]
+    if elsewhere:
+        merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        for v in visitors:  # 같은 사람이 두 서버로 들어오면 한 줄로 보여 준다
+            have = merged.setdefault((v["ip"], v["kind"], str(v["place"])), {**v, "open": 0, "sockets": 0})
+            have.update(open=have["open"] + v["open"], sockets=have["sockets"] + v["sockets"], since=min(have["since"], v["since"]))
+        visitors = sorted(merged.values(), key=lambda v: v["since"], reverse=True)[:MAX_LISTED]
+    routes = [{**r, "error": errors.get(r["id"]) or "", "last_error": last.get(r["id"])} for r in t.record["routes"]]
     return {
-        "id": t.sub, "name": t.record["name"], "created_at": t.record["created_at"], "status": tunnel_status(t),
+        "id": t.sub, "name": t.record["name"], "created_at": t.record["created_at"], "status": tunnel_status(t, replicas),
         "last_seen": t.record.get("last_seen") or "", "replicas": replicas, "routes": routes,
         "connected_at": min((r["connected_at"] for r in replicas), default=""),
-        "connections": len(t.streams) + len(t.flows) + len(t.http), "visitors": t.visitors(),
-        "visitor_count": len({ip for ip, _, _ in t.present}),
+        "connections": len(t.streams) + len(t.flows) + len(t.http) + sum(live["connections"] for _, live in elsewhere),
+        "visitors": visitors,
+        "visitor_count": len({ip for ip, _, _ in t.present}.union(*(live["ips"] for _, live in elsewhere))),
         "blocked": len(STATE["per_tunnel_ip_deny"].get(t.sub) or []),
         "schedules": STATE["per_tunnel_schedules"].get(t.sub) or [],
         "country_rule": STATE["per_tunnel_countries"].get(t.sub),
@@ -3231,6 +3365,7 @@ async def api_managed_disconnect(request: web.Request, tunnel: Tunnel) -> web.Re
     replica = str((await request.json()).get("replica") or "")
     links = [k for k in tunnel.links if not replica or k.info["connector"] == replica]
     closed = close_links(tunnel, links, b"disconnected by admin")
+    CLUSTER.tell("disconnect", tunnel.sub, replica)
     if closed:
         tunnel.record["last_seen"] = now_iso()
         save_state(now=False)
@@ -3263,7 +3398,7 @@ async def api_managed_delete(request: web.Request, tunnel: Tunnel) -> web.Respon
 
 def prepare_route(tunnel: Tunnel, raw: Any, old: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     route = clean_route(raw, BASE_DOMAIN)
-    if route.get("hostname") in DASHBOARD_HOSTS:
+    if route.get("hostname") in DASHBOARD_HOSTS or (route.get("hostname") and route["hostname"] in CLUSTER.hosts):
         raise RouteError("hostname_is_dashboard")
     route["id"] = old["id"] if old else uuid.uuid4().hex[:12]
     if old and old["type"] != route["type"]:
@@ -3438,6 +3573,7 @@ async def ticker() -> None:
                 if tunnel.port_errors and count % 30 == 0 and not ROUTE_LOCK.locked():
                     async with ROUTE_LOCK:
                         await tunnel.apply_routes()  # 다른 프로그램이 쓰던 포트가 비었는지 다시 본다
+            add_elsewhere(items, total)
             sample = {"ts": int(time.time()), "total": total, "items": items}
             BW_HISTORY.append(sample)
             broadcast({"kind": "bandwidth", **sample})
@@ -3449,8 +3585,8 @@ async def ticker() -> None:
                     for feed in ADMIN_FEEDS:
                         feed.put('{"kind":"snapshot","snapshot":' + payload + "}")
             if _state_dirty and count % 5 == 0:
-                save_state()
-            for store in STORES:
+                write_state()
+            for store in (*STORES, TODAY):
                 await store.maybe_save()
             spawn(HISTORY.tick())
             if count % 5 == 0:
@@ -3504,6 +3640,7 @@ def note_token_use(token_id: str) -> None:
     token = ACCESS.state["tokens"][token_id]
     if time.time() - token["last_used"] > 60:
         token["last_used"] = time.time()
+        CLUSTER.tell("used", "tokens", token_id, token["last_used"])
         save_state(now=False)
 
 
@@ -3512,14 +3649,16 @@ def local_path(raw: str) -> str:
     return raw if re.match(r"/(?![/\\])", raw) and not re.search(r"[\x00-\x20\\]", raw) else "/"
 
 
-def check_access(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str
-                 ) -> Optional[web.StreamResponse]:
+async def check_access(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str
+                       ) -> Optional[web.StreamResponse]:
     """들어가도 되면 None, 아니면 대신 보낼 응답."""
     host = request_hostname(request)
     if request.path.startswith("/.tunneler/") and any(r.get("access") for r in ROUTES.rules.get(tunnel.sub, ())):
         network = network_of(ip)
         if request.path == "/.tunneler/callback":
-            data = ACCESS.redeem(request.query.get("code", ""), host)
+            data = ACCESS.read("code", request.query.get("code", ""), host)
+            if data and not await CLUSTER.claim(data["n"], data["e"]):
+                data = None  # 일회용이다
             response: web.Response = web.Response(status=302, headers={
                 "Location": local_path(request.query.get("next", "/")), "Cache-Control": "no-store"})
             if data:
@@ -3625,6 +3764,7 @@ async def check_login(request: web.Request, body: Dict[str, Any]) -> Any:
                                       "retry_after": ACCESS_GUARD.retry_after(ip)}, status=401)
         ACCESS_GUARD.success(ip)
     ACCESS.state["users"][name]["last_login"] = time.time()
+    CLUSTER.tell("used", "users", name, ACCESS.state["users"][name]["last_login"])
     save_state(now=False)
     return name
 
@@ -3900,6 +4040,10 @@ def turn_api(handler):
     @functools.wraps(handler)
     async def wrapper(request: web.Request) -> web.StreamResponse:
         ip = client_ip(request)
+        if CLUSTER.on and not TURN.running and "passed_by" not in request:
+            for server, live in CLUSTER.others():  # TURN은 켜 둔 서버에서만 돈다
+                if live["turn"]:
+                    return await pass_on(request, server) or web.json_response({"error": "turn_not_running"}, status=503)
         wait = TURN_GUARD.retry_after(ip)
         if wait:
             return web.json_response({"error": "too many attempts"}, status=429, headers={"Retry-After": str(wait)})
@@ -3933,6 +4077,10 @@ async def turn_generate(request: web.Request, key_id: str) -> web.Response:
 @turn_api
 async def turn_revoke(request: web.Request, key_id: str) -> web.Response:
     if not await TURN.revoke(key_id, request.match_info["username"]):
+        for server, live in CLUSTER.others() if "passed_by" not in request else ():
+            answer = await pass_on(request, server) if live["turn"] else None
+            if answer is not None and answer.status == 204:
+                return answer
         return web.json_response({"error": "not_found"}, status=404)
     return web.Response(status=204)
 
@@ -3989,13 +4137,500 @@ async def api_turn_test(request: web.Request) -> web.Response:
         return fail(str(exc))
 
 
+# ===== 서버 여러 대 (cluster.py) =====
+SHARED_KEYS = tuple(k for k in (*STATE_DEFAULTS, "bot_blocking") if k != "registration_alerts")
+JOIN_GUARD = LoginGuard("SERVER JOIN")
+
+
+class ServerHooks(Hooks):
+    @staticmethod
+    def live() -> Dict[str, Any]:
+        listed = any(CLUSTER.live_of(s).get("watched") for s in CLUSTER.peers)
+        day = _date_keys()[0]
+        return {"tunnels": {sub: {
+                    "replicas": replica_items(t), "visitors": t.visitors() if listed else [],
+                    "ips": sorted({ip for ip, _, _ in t.present})[:MAX_PRESENT] if listed else [],
+                    "connections": len(t.streams) + len(t.flows) + len(t.http), "errors": t.port_errors,
+                    "last_errors": t.route_errors, "tx": t.total_tx, "rx": t.total_rx} for sub, t in TUNNELS.items()},
+                "now": len({ip for t in TUNNELS.values() for ip, _, _ in t.present}), "turn": TURN.running,
+                "today": TODAY.data.get("total", 0) if TODAY.data.get("day") == day else 0,
+                "watched": bool(ADMIN_FEEDS), "watching": sorted(WATCHED)}
+
+    @staticmethod
+    def shared() -> Dict[str, Any]:
+        return {"state": {k: STATE[k] for k in SHARED_KEYS}, "cloudflare": CLOUDFLARE.data}
+
+    @staticmethod
+    async def apply(shared: Dict[str, Any], keep_mine: bool) -> None:
+        """메인의 설정을 이 서버에 그대로 적용한다. 다른 객체가 쥐고 있는 사전은 바꾸지 않고 내용만 갈아 끼운다."""
+        async with ROUTE_LOCK:
+            if keep_mine and os.path.exists(STATE_FILE):
+                with open(STATE_FILE, "rb") as f:
+                    atomic_write(f"{STATE_FILE}.before-{int(time.time())}", f.read())
+            await replace_state(shared["state"])
+            CLOUDFLARE.adopt(shared["cloudflare"])
+            write_state()
+            rebuild_routes()
+            for tunnel in list(TUNNELS.values()):
+                await tunnel.apply_routes()
+        drop_revoked()
+        drop_blocked_ips()
+        if any((r or {}).get("mode") in ("deny", "allow") for r in (STATE["country_rule"], *STATE["per_tunnel_countries"].values())):
+            spawn(fetch_countries())
+        broadcast_refresh()
+
+    @staticmethod
+    async def merge(server: str, batch: Dict[str, Any]) -> None:
+        for day, sub, tx, rx in batch["usage"]:
+            count_usage(str(sub), int(tx), int(rx), datetime.datetime.strptime(day, "%Y-%m-%d"))
+        HISTORY.merge(batch["rows"])
+        for event in batch["events"]:
+            hear(server, *event)
+
+    @staticmethod
+    async def reset() -> None:
+        """서버 목록에서 빠졌다. 복사해 둔 터널과 인증 정보를 지운다."""
+        sign_out_everyone()
+        async with ROUTE_LOCK:
+            await replace_state({k: {} if isinstance(STATE[k], dict) else [] for k in SHARED_KEYS})
+            STATE["bot_blocking"] = normalized_bot_blocking({}, fill_defaults=True)
+            STATE["access"].update(secret=secrets.token_hex(32), users={}, tokens={})
+            CLOUDFLARE.adopt({})
+            write_state()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(STATE_FILE + ".bak")
+            rebuild_routes()
+
+    @staticmethod
+    def changed() -> None:
+        cluster_changed()
+
+    @staticmethod
+    def reports() -> Dict[str, Tuple[int, int]]:
+        """연결한 컴퓨터들이 본 서버 상태. 터널 토큰 하나로 표를 여러 개 만들지 못하게 IP마다 한 표로 센다."""
+        votes: Dict[str, Dict[str, bool]] = {}
+        fresh = time.monotonic() - 40
+        for tunnel in TUNNELS.values():
+            for link in tunnel.links:
+                if link.sees_at > fresh:
+                    for server, up in link.sees.items():
+                        table = votes.setdefault(server, {})
+                        table[link.peer] = table.get(link.peer, False) or up
+        return {server: (sum(t.values()), len(t) - sum(t.values())) for server, t in votes.items()}
+
+    @staticmethod
+    def taken(host: str) -> bool:
+        return ROUTES.holder(host) is not None
+
+    @staticmethod
+    async def probe(token: str) -> Dict[str, Any]:
+        return await open_probe(token.encode())
+
+
+async def replace_state(new: Dict[str, Any]) -> None:
+    for key in [k for k in STATE["turn"].get("keys", {}) if k not in (new["turn"].get("keys") or {})]:
+        await TURN.delete_key(key)
+    limits = STATE["turn"].get("limits")
+    tunnels = new["managed_tunnels"]
+    for sub in [s for s in STATE["managed_tunnels"] if s not in tunnels]:
+        del STATE["managed_tunnels"][sub]
+        tunnel = TUNNELS.get(sub)
+        if tunnel:
+            links = list(tunnel.links)
+            tunnel.shutdown()
+            for link in links:
+                spawn(close_ws(link.ws, b"tunnel deleted", WSCloseCode.POLICY_VIOLATION))
+        if USAGE.data.pop(sub, None) is not None:
+            USAGE.dirty = True
+    for sub, record in tunnels.items():
+        mine = STATE["managed_tunnels"].setdefault(sub, {})
+        seen = {k: max(str(mine.get(k) or ""), str(record.get(k) or "")) for k in ("first_seen", "last_seen")}
+        mine.clear()
+        mine.update({**record, **{k: v for k, v in seen.items() if v}})
+        if sub not in TUNNELS:
+            TUNNELS[sub] = Tunnel(sub, mine)
+    for key in SHARED_KEYS:
+        if key == "managed_tunnels":
+            continue
+        value = new.get(key, STATE_DEFAULTS.get(key, {}))
+        if isinstance(STATE[key], dict):
+            STATE[key].clear()
+            STATE[key].update(value)
+        else:
+            STATE[key] = value
+    STATE["turn"].setdefault("keys", {})
+    if STATE["turn"].get("limits") != limits and TURN.restart_wanted:
+        TURN.restart()
+
+
+async def fetch_countries() -> None:
+    try:
+        await GEO.ensure()
+    except GeoError as exc:
+        ring_log(f"COUNTRY DATA {exc}")
+    drop_blocked_ips()
+
+
+def hear(server: str, kind: str, *args: Any) -> None:
+    """다른 서버에서 방금 일어난 일"""
+    if kind == "event" and args[0] in TUNNELS:
+        TUNNELS[args[0]].publish({**args[1], "server": server})
+    elif kind == "bot":
+        BOT_IP_FLAGS[str(args[0])] = {"reason": str(args[1]["reason"]), "expires_at": float(args[1]["expires_at"])}
+    elif kind == "unbot":
+        BOT_IP_FLAGS.pop(args[0], None)
+    elif kind == "alert":
+        STATE["registration_alerts"].append(args[0])
+        del STATE["registration_alerts"][:-REGISTRATION_ALERT_LIMIT]
+        broadcast({"kind": "registration_alert", "alert": args[0]})
+    elif kind == "fail":
+        guard = {g.what: g for g in (ACCESS_GUARD, TURN_GUARD, JOIN_GUARD)}.get(args[0])
+        if guard and normalize_ip(args[1]):
+            guard.fail(args[1], tell=False)
+    elif kind == "claimed":
+        CLUSTER.claimed(str(args[0]), float(args[1]))
+    elif kind == "disconnect" and args[0] in TUNNELS:
+        tunnel = TUNNELS[args[0]]
+        close_links(tunnel, [k for k in tunnel.links if not args[1] or k.info["connector"] == args[1]], b"disconnected by admin")
+    elif kind == "used" and args[0] in ("users", "tokens") and args[1] in ACCESS.state[args[0]]:
+        ACCESS.state[args[0]][args[1]]["last_login" if args[0] == "users" else "last_used"] = float(args[2])
+    broadcast_refresh()
+
+
+_sent_servers: List[Dict[str, str]] = []
+_seen_totals: Dict[Tuple[str, str], Tuple[int, int]] = {}
+
+
+def cluster_changed() -> None:
+    """서버 목록이나 상태가 바뀌었다."""
+    global _sent_servers
+    DASHBOARD_HOSTS.clear()
+    DASHBOARD_HOSTS.update(OWN_HOSTS, CLUSTER.hosts)
+    if not os.getenv("TURN_HOST"):  # 인증 정보는 만든 서버에만 있다. 공용 이름을 주면 다른 서버로 갈 수 있다
+        TURN.host = CLUSTER.host if CLUSTER.on else TURN.realm
+    publish_hostnames()
+    servers = CLUSTER.for_clients()
+    if servers != _sent_servers:
+        _sent_servers = servers
+        for tunnel in TUNNELS.values():
+            for link in tunnel.links:
+                link.post_json({"type": "servers", "servers": servers, "stamp": CLUSTER.stamp})
+    broadcast_refresh()
+
+
+def add_elsewhere(items: Dict[str, Dict[str, int]], total: Dict[str, int]) -> None:
+    """다른 서버가 나른 양을 실시간 그래프에 더한다. 메인은 누적 값만 받으므로 지난번과의 차이를 쓴다."""
+    now: Dict[Tuple[str, str], Tuple[int, int]] = {}
+    WATCHED_ELSEWHERE.clear()
+    for server, live in CLUSTER.others():
+        WATCHED_ELSEWHERE.update(live["watching"])
+        for sub, tunnel in live["tunnels"].items():
+            key = (server, sub)
+            now[key] = (tunnel["tx"], tunnel["rx"])
+            before = _seen_totals.get(key, now[key])
+            tx, rx = (max(0, a - b) for a, b in zip(now[key], before))
+            if tx or rx:
+                item = items.setdefault(sub, {"tx": 0, "rx": 0})
+                for way, amount in (("tx", tx), ("rx", rx)):
+                    item[way] += amount
+                    total[way] += amount
+    _seen_totals.clear()
+    _seen_totals.update(now)
+
+
+def servers_payload() -> Dict[str, Any]:
+    data = CLUSTER.snapshot()
+    data["available"] = bool(BASE_DOMAIN and zone_of(BASE_DOMAIN, CLOUDFLARE.zones))
+    mine = ServerHooks.live()
+    for item in data["items"]:
+        live = mine if item["id"] == CLUSTER.me else CLUSTER.live_of(item["id"])
+        item.update(now=live.get("now", 0), today=live.get("today", 0), turn=bool(live.get("turn")),
+                    computers=len({r["id"] for t in (live.get("tunnels") or {}).values() for r in t["replicas"]}))
+    data["computers"] = len({r["id"] for live in (mine, *(v for _, v in CLUSTER.others()))
+                             for t in live["tunnels"].values() for r in t["replicas"]})
+    return data
+
+
+# ----- 다른 서버로 넘기기 -----
+MAIN_PATHS = ("/login", "/dashboard", "/admin_ws", "/metrics", "/")
+AT_MEMBER = ("/api/login", "/api/logout")
+
+
+async def at_main(request: web.Request, unsafe: bool) -> Optional[web.StreamResponse]:
+    """대시보드는 메인 서버가 답한다. 메인이 죽었으면 이 서버가 보여 주되, 설정은 바꾸지 못한다."""
+    path = request.path
+    if request.headers.get(SIGN_HEADERS[3]):
+        try:
+            sender = CLUSTER.verify(request, request.raw_path, None)
+            visitor = json.loads(base64.b64decode(request.headers[SIGN_HEADERS[4]]))
+        except (ClusterError, ValueError):
+            return fail("bad_signature", 403)
+        request["passed_by"], request["client_ip"] = sender, str(ipaddress.ip_address(visitor["ip"]))
+        request["https"], request["host"] = bool(visitor["https"]), str(visitor["host"])
+        if CLUSTER.is_main or path.startswith("/v1/turn/"):
+            return None
+        answer = fail("main_down", 503)  # 메인이 막 바뀌었다. 다시 넘기면 요청이 맴돌 수 있다
+        answer.headers["X-Tunneler-Main"] = "no"
+        return answer
+    if CLUSTER.is_main or not (path in MAIN_PATHS or path.startswith(("/api/", "/assets/"))):
+        return None
+    if CLUSTER.sees(CLUSTER.main):
+        answer = await pass_to_main(request)
+        if answer is not None:
+            return answer
+    if unsafe and path not in AT_MEMBER and path != f"/api/servers/{CLUSTER.me}/promote":
+        return fail("main_down", 503)
+    return None
+
+
+async def pass_to_main(request: web.Request) -> Optional[web.StreamResponse]:
+    return await pass_on(request, CLUSTER.main)
+
+
+async def pass_on(request: web.Request, server: str) -> Optional[web.StreamResponse]:
+    """요청을 다른 서버에 그대로 넘긴다. 방문자의 IP는 서명한 헤더로 알린다. 연결하지 못하면 None."""
+    target = request.raw_path
+    if not target.startswith("/") or server not in CLUSTER.peers:
+        return None
+    visitor = base64.b64encode(dump_json({"ip": client_ip(request), "https": request_is_https(request),
+                                          "host": request_host(request)})).decode()
+    dropped = HOP_BY_HOP_HEADERS | FORWARDING_HEADERS | {"host", "content-length", *(h.lower() for h in SIGN_HEADERS)}
+    headers = CIMultiDict((k, v) for k, v in request.headers.items() if k.lower() not in dropped)
+    http, url = CLUSTER.session(server), CLUSTER.target(server, target)
+    signed = CLUSTER.sign_for(server, request.method, target, None, visitor)
+    if wants_websocket(request):
+        return await pass_websocket(request, http, url, headers, signed)
+    headers.update(signed)
+    length = request.headers.get("Content-Length")
+    if length:
+        headers["Content-Length"] = length
+    response: Optional[web.StreamResponse] = None
+    try:
+        async with http.request(request.method, url, headers=headers, allow_redirects=False,
+                                data=request.content.iter_chunked(CHUNK) if request.can_read_body else None,
+                                skip_auto_headers=("User-Agent", "Accept", "Accept-Encoding", "Content-Type"),
+                                timeout=ClientTimeout(total=120, connect=5)) as upstream:
+            if upstream.status == 503 and upstream.headers.get("X-Tunneler-Main") == "no":
+                return None
+            response = web.StreamResponse(status=upstream.status, headers=CIMultiDict(
+                (k, v) for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS))
+            await response.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await response.write(chunk)
+            await response.write_eof()
+    except (ClientError, OSError, asyncio.TimeoutError) as exc:
+        logger.warning("%s(으)로 넘기지 못했습니다: %s", CLUSTER.name(server), exc)
+        if response is None:
+            return fail("main_down", 503) if request.can_read_body else None
+        response.force_close()
+    return response
+
+
+async def pass_websocket(request: web.Request, http: Any, url: Any, headers: Any, signed: Dict[str, str]
+                         ) -> Optional[web.StreamResponse]:
+    offered = [p.strip() for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if p.strip()]
+    for name in [n for n in headers if n.lower().startswith("sec-websocket")]:
+        headers.popall(name, None)
+    headers.update(signed)
+    try:
+        upstream = await http.ws_connect(url, headers=headers, protocols=offered, max_msg_size=0, heartbeat=20.0)
+    except WSServerHandshakeError as exc:
+        return fail("unauthorized" if exc.status == 401 else "main_down", exc.status)
+    except (ClientError, OSError, asyncio.TimeoutError):
+        return None
+    ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=64 * 1024, timeout=3.0, protocols=offered[:1])
+    OPEN_SOCKETS.add(ws)
+
+    async def relay(source: Any, sink: Any) -> None:
+        async for msg in source:
+            if msg.type == WSMsgType.TEXT:
+                await sink.send_str(msg.data)
+            elif msg.type == WSMsgType.BINARY:
+                await sink.send_bytes(msg.data)
+    try:
+        await ws.prepare(request)
+        tasks = [asyncio.ensure_future(relay(ws, upstream)), asyncio.ensure_future(relay(upstream, ws))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        OPEN_SOCKETS.discard(ws)
+        await upstream.close()
+        await close_ws(ws, b"closed")
+    return ws
+
+
+# ----- 포트 확인 -----
+async def open_probe(token: bytes) -> Dict[str, Any]:
+    """빈 포트를 15초 동안 열어 메인 서버가 밖에서 접속해 보게 한다. 값이 맞을 때만, 받은 만큼만 답한다."""
+    loop, opened = asyncio.get_running_loop(), []
+    found: Dict[str, Any] = {"tcp": 0, "udp": 0}
+
+    async def greet(reader: Any, writer: Any) -> None:
+        with contextlib.suppress(OSError):
+            writer.write(token)
+            await writer.drain()
+            writer.close()
+
+    class Echo(asyncio.DatagramProtocol):
+        def connection_made(self, transport: Any) -> None:
+            self.transport = transport
+
+        def datagram_received(self, data: bytes, addr: Any) -> None:
+            if data == token:
+                self.transport.sendto(token, addr)
+    async with ROUTE_LOCK:
+        for proto in ("tcp", "udp"):
+            port = pick_port(proto, 0)
+            if port:
+                with contextlib.suppress(OSError):
+                    opened.append(await asyncio.start_server(greet, "0.0.0.0", port) if proto == "tcp" else
+                                  (await loop.create_datagram_endpoint(Echo, local_addr=("0.0.0.0", port)))[0])
+                    INUSE[proto].add(port)
+                    found[proto] = port
+
+    def close() -> None:
+        for item in opened:
+            item.close()
+        for proto, port in found.items():
+            INUSE[proto].discard(port)
+    loop.call_later(15, close)
+    return found
+
+
+# ----- 참가와 관리 -----
+async def cluster_join(request: web.Request) -> web.Response:
+    ip = client_ip(request)
+    if JOIN_GUARD.retry_after(ip):
+        return fail("too_many_attempts", 429)
+    try:
+        body = await request.json()
+        joined = await CLUSTER.join(body, ip)
+    except ClusterError as exc:
+        if exc.code in ("bad_code", "code_expired"):
+            JOIN_GUARD.fail(ip)
+        return fail(exc.code, exc.status, detail=exc.detail)
+    except CloudflareError as exc:
+        return fail(exc.code, 502, detail=exc.detail)
+    except (ValueError, AttributeError, TypeError):
+        return fail("bad_request")
+    return ok(**joined, env={"BASE_DOMAIN": BASE_DOMAIN, "TCP_PORT_RANGE": f"{TCP_START}-{TCP_END}",
+                             "UDP_PORT_RANGE": f"{UDP_START}-{UDP_END}"}, cloudflare=CLOUDFLARE.data, version=APP_VERSION)
+
+
+def server_handler(handler):
+    @require_admin
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        except ClusterError as exc:
+            return fail(exc.code, exc.status, detail=exc.detail)
+        except CloudflareError as exc:
+            return fail(exc.code, 502, detail=exc.detail)
+    return wrapper
+
+
+def code_origin(request: web.Request) -> str:
+    https, host = public_origin(request)
+    return f"{'https' if https else 'http'}://{host}"
+
+
+@server_handler
+async def api_server_add(request: web.Request) -> web.Response:
+    body, origin = await request.json(), code_origin(request)
+    parts = urlsplit(origin)
+    if parts.scheme != "https" and not is_loopback(parts.hostname or ""):
+        raise ClusterError("servers_need_https")
+    made = await CLUSTER.add(body.get("name"), body.get("host"), origin, PUBLIC_URL if is_loopback(parts.hostname or "") else "")
+    refresh_admin_record()
+    return ok(**made)
+
+
+@server_handler
+async def api_servers_mode(request: web.Request) -> web.Response:
+    mode = str((await request.json()).get("mode") or "")
+    await CLUSTER.set_mode(mode)
+    ring_log(f"ADMIN servers mode {mode}")
+    return ok()
+
+
+@server_handler
+async def api_server_check(request: web.Request) -> web.Response:
+    return ok(items=await CLUSTER.check(request.match_info["server"]),
+              ports={"tcp": f"{TCP_START}-{TCP_END}", "udp": f"{UDP_START}-{UDP_END}"})
+
+
+@server_handler
+async def api_server_action(request: web.Request) -> web.Response:
+    server, action, body = request.match_info["server"], request.match_info["action"], await request.json()
+    if action == "code":
+        return ok(**CLUSTER.renew_code(server, code_origin(request)))
+    if action == "serve":
+        await CLUSTER.serve(server, bool(body.get("on")))
+    elif action == "name":
+        CLUSTER.rename(server, body.get("name"))
+    elif server == CLUSTER.me:
+        CLUSTER.take_over()
+    else:
+        await CLUSTER.hand_over(server)
+    return ok()
+
+
+@server_handler
+async def api_server_remove(request: web.Request) -> web.Response:
+    await CLUSTER.remove(request.match_info["server"])
+    return ok()
+
+
+_challenges = 0
+
+
+async def acme_challenge(request: web.Request) -> web.Response:
+    """nginx가 이 서버에서 찾지 못한 인증 파일. 서버가 여러 대면 다른 서버가 발급받는 중일 수 있다."""
+    global _challenges
+    text = ""
+    if CLUSTER.on and _challenges < 16:  # 누구나 보낼 수 있는 요청이라 한꺼번에 묻는 수를 제한한다
+        _challenges += 1
+        try:
+            text = await CLUSTER.challenge(request.match_info["name"])
+        finally:
+            _challenges -= 1
+    return web.Response(text=text or "not found", status=200 if text else 404)
+
+
+async def control_servers(request: web.Request) -> web.Response:
+    return ok(**servers_payload())
+
+
+async def control_promote(request: web.Request) -> web.Response:
+    """이 서버를 메인으로 바꾼다. 메인이 살아 있으면 메인의 대시보드에서 바꿔야 한다."""
+    try:
+        CLUSTER.take_over()
+    except ClusterError as exc:
+        return fail(exc.code, exc.status)
+    return ok()
+
+
+CLUSTER = Cluster(os.path.join(DATA_DIR, "cluster.json"), APP_VERSION, BASE_DOMAIN, CLOUDFLARE, ServerHooks(),
+                  atomic_write, ring_log)
+CLOUDFLARE.active = lambda: CLUSTER.is_main
+HISTORY.share = CLUSTER.note_rows
+
+
 # ===== 앱 구성 =====
 async def on_startup(app: web.Application) -> None:
+    refresh_admin_record()
+    cluster_changed()
     await start_managed()
     await HISTORY.prune()
     prune_usage()
     await TURN.start()
     await CLOUDFLARE.start()
+    await CLUSTER.start()
     await GEO.start()
     await UPDATE.start()
     spawn(check_proxied())
@@ -4009,13 +4644,15 @@ async def on_shutdown(app: web.Application) -> None:
         await app["control"].cleanup()
     for tunnel in list(TUNNELS.values()):
         tunnel.shutdown()
+    HISTORY.flush()
+    await CLUSTER.stop()
     await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), UPDATE.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
 
 
 async def on_cleanup(app: web.Application) -> None:
     if _state_dirty:
-        save_state()
-    for store in STORES:
+        write_state()
+    for store in (*STORES, TODAY):
         store.save_now()
     HISTORY.close()
 
@@ -4095,6 +4732,21 @@ def make_app() -> web.Application:
     get("/api/admin/stats/turn", api_stats_turn)
     get("/api/logs/list", api_logs_list)
     get("/api/logs/get", api_logs_get)
+    post("/_cluster/join", cluster_join)
+    post("/_cluster/status", CLUSTER.handler(CLUSTER.on_status))
+    get("/_cluster/state", CLUSTER.handler(CLUSTER.on_state))
+    post("/_cluster/claim", CLUSTER.handler(CLUSTER.on_claim))
+    post("/_cluster/promote", CLUSTER.handler(CLUSTER.on_promote))
+    post("/_cluster/rekey", CLUSTER.handler(CLUSTER.on_rekey))
+    post("/_cluster/leave", CLUSTER.handler(CLUSTER.on_leave))
+    post("/_cluster/probe", CLUSTER.handler(CLUSTER.on_probe))
+    post("/_cluster/challenge", CLUSTER.handler(CLUSTER.on_challenge))
+    get("/.well-known/acme-challenge/{name:[A-Za-z0-9_-]{5,128}}", acme_challenge)
+    post("/api/servers", api_server_add)
+    post("/api/servers/mode", api_servers_mode)
+    get("/api/servers/{server}/check", api_server_check)
+    post("/api/servers/{server}/{action:code|serve|name|promote}", api_server_action)
+    delete("/api/servers/{server}", api_server_remove)
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)

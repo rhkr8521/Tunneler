@@ -65,6 +65,7 @@ class Cloudflare:
     def __init__(self, path: str, target: str, hosts: Callable[[], Iterable[str]], changed: Callable[[], None],
                  write: Callable[[str, bytes], None], log: Callable[[str], None]):
         self.path, self.target, self.hosts, self.changed, self.write, self.log = path, target, hosts, changed, write, log
+        self.active: Callable[[], bool] = lambda: True  # 서버가 여러 대면 메인만 웹 주소의 레코드를 맞춘다
         self.data: Dict[str, Any] = {}
         self.status: Dict[str, Dict[str, str]] = {}
         self.error = ""
@@ -120,7 +121,7 @@ class Cloudflare:
         loop = asyncio.get_running_loop()
         while True:
             self.wake.clear()
-            if self.data.get("token"):
+            if self.data.get("token") and self.active():
                 try:
                     async with self.lock:
                         if loop.time() - refreshed > REFRESH_SECONDS or not refreshed:
@@ -201,6 +202,55 @@ class Cloudflare:
             self.data["proxied"] = on
             self.save()
         self.kick()
+
+    def adopt(self, data: Dict[str, Any]) -> None:
+        """메인 서버의 연결 정보를 그대로 쓴다."""
+        if data == self.data:
+            return
+        self.data = data
+        if data:
+            self.save()
+            self.kick()
+        else:
+            self.status, self.error = {}, ""
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.path)
+
+    # ----- 서버 주소 (A, AAAA) -----
+    def _zone(self, name: str) -> Dict[str, str]:
+        zone = zone_of(name, self.zones)
+        if not zone or not self.data.get("token"):
+            raise CloudflareError("cf_not_connected")
+        return zone
+
+    async def records_of(self, name: str) -> List[Dict[str, Any]]:
+        return await self._existing(name, self._zone(name))
+
+    async def addresses(self, name: str) -> List[str]:
+        return [str(r["content"]) for r in await self.records_of(name) if r["type"] in ("A", "AAAA")]
+
+    async def set_addresses(self, name: str, want: Iterable[str], known: Iterable[str], strict: bool = False) -> None:
+        """name이 want를 가리키게 한다. known에 없는 주소는 사용자가 직접 넣은 것이므로 지우지 않는다."""
+        zone, want, known = self._zone(name), list(want), set(known)
+        path = f"/zones/{zone['id']}/dns_records"
+        found = await self._existing(name, zone)
+        if any(r["type"] == "CNAME" for r in found) or (strict and any(r["content"] not in known for r in found)):
+            raise CloudflareError("dns_record_exists", ", ".join(f"{r['type']} {r.get('content')}" for r in found[:4]))
+        if any(r.get("proxied") for r in found):
+            raise CloudflareError("shared_is_proxied", name)
+        have = {r["content"]: r for r in found}
+        for ip in want:  # 먼저 넣고 나중에 지운다. 잠깐이라도 주소가 없는 이름이 되지 않게 한다
+            if ip not in have:
+                await self._call("POST", path, json={"type": "AAAA" if ":" in ip else "A", "name": name, "content": ip,
+                                                     "ttl": 60, "proxied": False, "comment": MARK})
+                self.log(f"CLOUDFLARE {name} -> {ip}")
+            elif have[ip].get("ttl") != 60:
+                await self._call("PATCH", f"{path}/{have[ip]['id']}", json={"ttl": 60})
+        for ip, record in have.items():
+            if ip in known and ip not in want:
+                with contextlib.suppress(CloudflareError) if not want else contextlib.nullcontext():
+                    await self._call("DELETE", f"{path}/{record['id']}")
+                    self.log(f"CLOUDFLARE {name} no longer -> {ip}")
 
     # ----- DNS 맞추기 -----
     def _wanted(self, host: str, zone: Dict[str, str]) -> Dict[str, Any]:

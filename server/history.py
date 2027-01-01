@@ -38,6 +38,8 @@ class History:
         self.visits: Dict[Tuple[str, str, str], List[Any]] = {}  # 아직 쓰지 않은 것
         self.hours: Dict[Tuple[str, str, int], int] = {}
         self.sessions: Dict[int, Dict[str, Any]] = {}
+        self.foreign: List[List[Any]] = [[], [], []]  # 다른 서버에서 받은 방문, 접속, 시간대
+        self.share: Callable[[List[Tuple[str, List[Any]]]], None] = lambda rows: None  # 이 서버에서 생긴 것을 알린다
         self.pool = ThreadPoolExecutor(1, "history")  # DB는 이 스레드에서만 쓴다
         self.flushed_at = time.monotonic()
         self.busy = False
@@ -104,17 +106,29 @@ class History:
         sessions = [tuple(rec.values()) for rec in self.sessions.values()]
         hours = [(*key, count) for key, count in self.hours.items()]
         self.visits, self.sessions, self.hours = {}, {}, {}
-        return visits, sessions, hours
+        rows = [("v", list(v)) for v in visits] + [("s", list(s[1:])) for s in sessions if s[5]] + [("h", list(h)) for h in hours]
+        if rows:
+            self.share(rows)
+        foreign, self.foreign = self.foreign, [[], [], []]
+        return visits + foreign[0], sessions + foreign[1], hours + foreign[2]
+
+    def merge(self, rows: List[Any]) -> None:
+        """다른 서버에서 생긴 기록을 더한다. 접속 번호는 서버마다 따로이므로 새로 매긴다."""
+        for kind, values in rows:
+            if kind == "s":
+                values = [self.next_id, *values]
+                self.next_id += 1
+            self.foreign["vsh".index(kind)].append(tuple(values))
 
     def _write(self, batch: Batch) -> None:
         visits, sessions, hours = batch
-        if not visits and not sessions:
+        if not visits and not sessions and not hours:
             return
         try:
             with self.db:
                 self.db.executemany(
                     "INSERT INTO visits VALUES (?,?,?,?,?,?) ON CONFLICT (sub, day, ip) DO UPDATE SET "
-                    "count = count + excluded.count, last = excluded.last", visits)
+                    "count = count + excluded.count, first = min(first, excluded.first), last = max(last, excluded.last)", visits)
                 self.db.executemany("INSERT INTO hours VALUES (?,?,?,?) ON CONFLICT (day, sub, hour) DO UPDATE SET "
                                     "count = count + excluded.count", hours)
                 self.db.executemany("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?)", sessions)
@@ -127,7 +141,7 @@ class History:
             self.log(f"HISTORY cannot save: {exc}")
 
     async def tick(self) -> None:
-        if self.busy or time.monotonic() - self.flushed_at < FLUSH_SECONDS or not (self.visits or self.sessions):
+        if self.busy or time.monotonic() - self.flushed_at < FLUSH_SECONDS or not (self.visits or self.sessions or any(self.foreign)):
             return
         self.busy = True
         try:
@@ -146,9 +160,11 @@ class History:
                 self.log(f"HISTORY cannot prune: {exc}")
         await asyncio.get_running_loop().run_in_executor(self.pool, run)
 
+    def flush(self) -> None:
+        self.pool.submit(self._write, self._take()).result()
+
     def close(self) -> None:
-        batch = self._take()
-        self.pool.submit(self._write, batch).result()
+        self.flush()
         self.pool.shutdown()
         self.db.close()
 
