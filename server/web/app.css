@@ -334,7 +334,8 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .login-box .code { font-family: var(--mono); letter-spacing: .2em; }
 .login-box input { padding: .6rem .7rem; font-size: 1rem; }
 
-@media (max-width: 1160px) {
+@media (max-width: 1260px) { .top { gap: .7rem; } }
+@media (max-width: 1190px) {
   .top { flex-wrap: wrap; gap: 0 1rem; padding: 0 1rem; }
   .top > .brand { min-height: 50px; }
   #nav { order: 3; width: calc(100% + 2rem); margin: 0 -1rem; padding: 0 .4rem; min-height: 42px; border-top: 1px solid var(--line); }
