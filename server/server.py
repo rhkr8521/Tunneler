@@ -4208,6 +4208,11 @@ class ServerHooks(Hooks):
         cluster_changed()
 
     @staticmethod
+    def renew() -> None:
+        retry_https()
+        publish_hostnames()
+
+    @staticmethod
     def reports() -> Dict[str, Tuple[int, int]]:
         """연결한 컴퓨터들이 본 서버 상태. 터널 토큰 하나로 표를 여러 개 만들지 못하게 IP마다 한 표로 센다."""
         votes: Dict[str, Dict[str, bool]] = {}

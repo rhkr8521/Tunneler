@@ -103,12 +103,14 @@ save_join() {  # 메인 서버에서 받은 값으로 설정한다. 관리자 �
 }
 
 join_error() {
-  case "$(grep -oE '^(bad_code|code_expired|same_address|unreachable|too_many_attempts|dns_record_exists)\b' "$SETUP_LOG" | tail -n 1)" in
+  case "$(grep -oE '^(bad_code|code_expired|same_address|unreachable|too_many_attempts|dns_record_exists|token_refused|cf_[a-z_]+)\b' "$SETUP_LOG" | tail -n 1)" in
     bad_code|code_expired) t '코드가 맞지 않거나 시간이 지났습니다. 대시보드의 서버에서 명령을 다시 복사하세요.' 'The code is wrong or has expired. Copy the command again under Servers in the dashboard.' ;;
     same_address) t '지금 쓰는 서버와 공인 IP가 같습니다. 다른 공인 IP를 쓰는 서버에서 실행하세요.' 'This server has the same public IP as an existing one. Run it on a server with its own public IP.' ;;
     unreachable) t '메인 서버에 연결하지 못했습니다. 인터넷 연결과 메인 서버 상태를 확인하세요.' 'Could not reach the main server. Check the internet connection and the main server.' ;;
     too_many_attempts) t '여러 번 틀려 잠시 막혔습니다. 몇 분 뒤 다시 실행하세요.' 'Too many wrong attempts. Try again in a few minutes.' ;;
     dns_record_exists) t '이 서버의 이름으로 된 DNS 레코드가 이미 있습니다. Cloudflare에서 지우거나 다른 이름으로 추가하세요.' 'A DNS record with this server name already exists. Remove it in Cloudflare or add the server under another name.' ;;
+    token_refused) t 'Cloudflare가 이 서버에서는 토큰을 거절합니다. 토큰에 IP 제한이 걸려 있습니다.' 'Cloudflare refuses the token from this server. The token is limited to certain IP addresses.' ;;
+    cf_*) t '이 서버에서 Cloudflare에 연결하지 못했습니다. 인터넷 연결을 확인하고 같은 명령을 다시 실행하세요.' 'Could not reach Cloudflare from this server. Check the internet connection and run the same command again.' ;;
     *) t '메인 서버에서 설정을 받지 못했습니다.' 'Could not get the settings from the main server.' ;;
   esac
 }
@@ -756,6 +758,11 @@ ROLE="$(cluster_role)"
 if [[ $MODE == join ]]; then
   ui_step "$(t '메인 서버에서 설정 받기' 'Settings from the main server')" save_join || {
     ui_err "$(join_error)"
+    if refused="$(grep -E '^token_refused\b' "$SETUP_LOG" | tail -n 1)" && [[ -n "$refused" ]]; then
+      ui_note "$(t '1. Cloudflare > 프로필 > API 토큰에서 Tunneler 토큰을 편집합니다.' '1. At Cloudflare, open My Profile > API Tokens and edit the Tunneler token.')"
+      ui_note "$(t '2. 클라이언트 IP 주소 필터링에 추가합니다:' '2. Under Client IP Address Filtering, add:') ${refused#token_refused}"
+      ui_note "$(t '3. 같은 명령을 다시 실행합니다.' '3. Run the same command again.')"
+    fi
     [[ ! -f "$UNIT" ]] || systemctl start tunneler-server >>"$SETUP_LOG" 2>&1  # 쓰던 서버였다면 다시 켠다
     exit 1
   }
@@ -788,11 +795,13 @@ if [[ "$(env_get "$ENV_FILE" TURN_ENABLED)" == 1 ]]; then connect_turn_cert >>"$
 systemctl start --no-block tunneler-domains.service >>"$SETUP_LOG" 2>&1 || true
 ui_rule
 
-if [[ $MODE == join ]]; then
+if [[ $MODE == join ]] && ! find_cert; then
+  printf '  %s%s%s\n\n' "$C_BOLD" "$(t '설치했지만 인증서가 없어 아직 연결되지 않았습니다.' 'Installed, but not connected yet: there is no certificate.')" "$C_OFF"
+elif [[ $MODE == join ]]; then
   printf '  %s%s%s\n\n' "$C_BOLD" "$(t '서버를 추가했습니다. 대시보드의 서버에서 확인하고 트래픽 받기 시작을 누르세요.' 'The server was added. Check it under Servers in the dashboard, then press Start taking traffic.')" "$C_OFF"
 fi
 SCHEME=http
-[[ -n "$DOMAIN" ]] && find_cert && SCHEME=https
+if [[ $MODE == join ]] || { [[ -n "$DOMAIN" ]] && find_cert; }; then SCHEME=https; fi
 case "$MODE" in
   join) ;;
   upgrade) printf '  %s%s%s\n\n' "$C_BOLD" "$(t '업데이트가 끝났습니다. 설정과 터널은 그대로입니다.' 'Updated. Your settings and tunnels are unchanged.')" "$C_OFF" ;;

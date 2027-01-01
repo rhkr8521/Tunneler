@@ -170,6 +170,15 @@ def servers() -> None:
     show_table((t("이름", "Name"), t("주소", "Address"), t("상태", "State"), t("방문자", "Visitors"), t("버전", "Version")), [
         (i["name"] + (t(" (메인)", " (main)") if i["id"] == data["main"] else ""), i["host"], t(*states.get(i["state"], (i["state"],) * 2)),
          t("받는 중", "Taking") if i["taking"] else "-", i["version"] or "-") for i in data["items"]])
+    for i in data["items"]:
+        problem = i.get("problem") or {}
+        if problem.get("code") == "token_refused":
+            print("\n  ! " + t(f"{i['name']}에서 Cloudflare 토큰이 거절됩니다. Cloudflare의 API 토큰 편집에서 클라이언트 IP 주소 필터링에 이 IP를 추가하세요:",
+                               f"Cloudflare refuses the token from {i['name']}. Edit the API token at Cloudflare and add this IP under Client IP Address Filtering:"))
+            print("    " + (" ".join(problem["ips"]) or i["ip"]))
+        elif problem.get("code") == "not_reachable":
+            print("\n  ! " + t(f"{i['name']}의 TCP 443에 연결할 수 없습니다. 방화벽을 열고, 그 서버의 /etc/tunneler/domains.log에서 인증서 오류를 확인하세요.",
+                               f"TCP 443 on {i['name']} cannot be reached. Open the firewall, and look for certificate errors in /etc/tunneler/domains.log on it."))
 
 
 def promote() -> None:

@@ -36,6 +36,8 @@ class FakeCloudflare:
         def fail(status, message):
             return web.json_response({"success": False, "errors": [{"code": 1, "message": message}]}, status=status)
         self.calls.append(f"{request.method} /{request.match_info['path']}")
+        if request.match_info["path"] == "cdn-cgi/trace":
+            return web.Response(text="fl=1\nip=203.0.113.9\nts=1\n")
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             return fail(403, "Invalid API Token")
         parts, query = request.match_info["path"].split("/"), request.query

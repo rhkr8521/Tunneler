@@ -46,17 +46,18 @@ class Pair:
         assert status == want, data
         return data
 
-    async def enter(self, node, code, ip):
+    async def enter(self, node, code, ip, api="", url=""):
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(ROOT / "server/cluster.py"), "join", str(node.dir), stdout=-1, stderr=-1,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TUNNELER_JOIN": code,
-                 "TUNNELER_JOIN_EXTRA": json.dumps({"ip": ip, "url": node.url})})
+                 "CLOUDFLARE_API": api or self.a.extra["CLOUDFLARE_API"],
+                 "TUNNELER_JOIN_EXTRA": json.dumps({"ip": ip, "url": url or node.url})})
         out, err = await proc.communicate()
         return proc.returncode, (out or err).decode()
 
-    async def launch(self, node):
+    async def launch(self, node, api=""):
         """참가한 서버. 관리자 비밀번호는 이 서버의 설정 파일에 없다."""
-        node.extra = {"CLOUDFLARE_API": self.a.extra["CLOUDFLARE_API"], "BASE_DOMAIN": SHARED, "ADMIN_USERNAME": "",
+        node.extra = {"CLOUDFLARE_API": api or self.a.extra["CLOUDFLARE_API"], "BASE_DOMAIN": SHARED, "ADMIN_USERNAME": "",
                       "ADMIN_PASSWORD": "", "TCP_PORT_RANGE": "%d-%d" % self.a.tcp, **FAST}
         node.main = await node.server(**node.extra)
 
@@ -429,3 +430,63 @@ def test_client_keeps_its_secret_on_encrypted_connections(monkeypatch):
     for junk in ({}, {"servers": "x", "stamp": [3, 0]}, {"servers": good, "stamp": None}):
         c.learn(junk)
     assert len(c.servers) == 2 and c.stamp == [2, 5]
+
+
+def test_token_limited_to_other_addresses_is_explained(pair):
+    """Cloudflare 토큰에 IP 제한이 있어 새 서버에서만 거절될 때"""
+    async def body(p):
+        a, b = p.a, p.b
+        other = FakeCloudflare("example.com")  # 새 서버에서 보이는 Cloudflare
+        other.deny = "GET POST PUT PATCH DELETE"
+        runner = web.AppRunner(other.app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", a.port + 6).start()
+        a.runners.append(runner)
+        api = f"http://127.0.0.1:{a.port + 6}"
+        made = await p.add()
+        b.id = made["id"]
+        # 추가할 IP를 알려 주고, 아무것도 남기지 않고 멈춘다
+        code, text = await p.enter(b, made["code"], IPS[1], api)
+        assert code != 0 and "token_refused 203.0.113.9" in text
+        assert not (b.dir / "cluster.json").exists() and not (b.dir / "cloudflare.json").exists()
+        # 고친 뒤에는 같은 명령을 다시 쓸 수 있다
+        other.deny = ""
+        assert (await p.enter(b, made["code"], IPS[1], api))[0] == 0
+        other.deny = "GET POST PUT PATCH DELETE"
+        await p.launch(b, api)
+        p.nodes.append(b)
+
+        async def problem():
+            return next(i for i in (await p.servers())["items"] if i["id"] == b.id)["problem"]
+
+        async def refused():
+            return await problem() == {"code": "token_refused", "ips": ["203.0.113.9"]}
+        await a.until(refused, lambda: (b.dir / "server.out").read_text()[-2000:])
+        hosts = b.dir / "hostnames"
+        before = hosts.read_text()
+        other.deny = ""  # 토큰을 고치면 알아채고 인증서를 다시 받게 한다
+
+        async def fixed():
+            return await problem() == {}
+        await a.until(fixed, timeout=12)
+        assert "#retry" in hosts.read_text() and hosts.read_text() != before
+    pair(body, join=False)
+
+
+def test_server_that_cannot_be_reached_still_follows_the_rules(pair):
+    """새 서버의 443이 막혔거나 인증서가 없을 때: 메인은 연결하지 못하지만 그 서버는 메인에 연결한다"""
+    async def body(p):
+        a, b = p.a, p.b
+        made = await p.add()
+        b.id = made["id"]
+        assert (await p.enter(b, made["code"], IPS[1], url=f"http://127.0.0.1:{a.port + 7}"))[0] == 0
+        await p.launch(b)
+        p.nodes.append(b)
+
+        async def told():
+            item = next(i for i in (await p.servers())["items"] if i["id"] == b.id)
+            return item["state"] == "down" and item["problem"] == {"code": "not_reachable", "ips": []}
+        await a.until(told, lambda: (b.dir / "server.out").read_text()[-2000:])
+        tunnel, _ = await a.create("later")
+        await a.until(lambda: tunnel in (b.dir / "admin_state.json").read_text())
+    pair(body, join=False)

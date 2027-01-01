@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import aiohttp
+from yarl import URL
 
 API = os.getenv("CLOUDFLARE_API", "https://api.cloudflare.com/client/v4").rstrip("/")
 MARK = "Tunneler"  # 이 프로그램이 만든 레코드에 남기는 메모
@@ -47,6 +49,24 @@ async def call(http: aiohttp.ClientSession, token: str, method: str, path: str, 
     detail = "; ".join(str(e.get("message") or e.get("code")) for e in errors or [] if isinstance(e, dict))[:300]
     code = {401: "cf_forbidden", 403: "cf_forbidden", 404: "cf_not_found"}.get(status, "cf_error")
     raise CloudflareError(code, detail or f"HTTP {status}")
+
+
+async def check_token(token: str, zone: Dict[str, str]) -> None:
+    """이 컴퓨터에서 토큰을 쓸 수 있는지. 토큰에 IP 제한이 있으면 다른 서버에서는 거절될 수 있다."""
+    async with aiohttp.ClientSession() as http:
+        await call(http, token, "GET", f"/zones/{zone['id']}/dns_records", params={"per_page": "1"})
+
+
+async def my_addresses() -> List[str]:
+    """Cloudflare에 보이는 이 컴퓨터의 IP. 토큰의 IP 제한에 추가할 값이다."""
+    async def ask(family: int) -> str:
+        with contextlib.suppress(Exception):  # IPv6가 없는 컴퓨터 등. 안내에만 쓰는 값이라 못 얻어도 된다
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(family=family)) as http:
+                async with http.get(str(URL(API).origin()) + "/cdn-cgi/trace", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                    found = re.search(rb"^ip=([0-9a-fA-F.:]{3,45})$", await r.content.read(4096), re.M)
+                    return str(ipaddress.ip_address(found[1].decode())) if found else ""
+        return ""
+    return [ip for ip in await asyncio.gather(ask(socket.AF_INET), ask(socket.AF_INET6)) if ip]
 
 
 def zone_of(host: str, zones: Iterable[Dict[str, str]]) -> Optional[Dict[str, str]]:

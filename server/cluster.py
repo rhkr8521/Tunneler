@@ -32,13 +32,14 @@ from aiohttp import web
 from aiohttp.abc import AbstractResolver
 from yarl import URL
 
-from cloudflare import Cloudflare, CloudflareError, zone_of
+from cloudflare import Cloudflare, CloudflareError, check_token, my_addresses, zone_of
 
 INTERVAL = float(os.getenv("CLUSTER_INTERVAL") or 3)
 FRESH = max(1.0, INTERVAL * 4)  # 이 시간 안에 응답했으면 살아 있는 것으로 본다
 DOWN_AFTER = float(os.getenv("CLUSTER_DOWN_SECONDS") or 30)  # 이만큼 응답이 없으면 DNS에서 뺀다
 UP_AFTER = float(os.getenv("CLUSTER_UP_SECONDS") or 20)
 DNS_REFRESH = 300.0
+TOKEN_CHECK = 600.0  # 이 서버에서 Cloudflare 토큰을 쓸 수 있는지 확인하는 간격. 거절되면 더 자주 본다
 CODE_SECONDS = 3600
 CLOCK_SKEW = 120
 MAX_SERVERS = 5
@@ -171,6 +172,7 @@ class Peer:
         self.sees: Dict[str, bool] = {}  # 그 서버가 직접 연결할 수 있는 서버들
         self.sees_at = float("-inf")
         self.rev = self.version = self.error = ""
+        self.token: Dict[str, Any] = {}  # 그 서버에서 Cloudflare 토큰이 거절된 이유
         self.batch: Any = None        # 마지막으로 받은 묶음
         self.outbox = Outbox()
         self.http: Any = None
@@ -198,6 +200,7 @@ class Hooks:
     reports: Callable[[], Dict[str, Tuple[int, int]]]      # 클라이언트가 본 서버 상태: id -> (연결됨, 연결 안 됨)
     taken: Callable[[str], bool]                           # 경로로 쓰는 이름인지
     probe: Callable[[str], Any]                            # 시험용 포트를 잠깐 연다 (코루틴)
+    renew: Callable[[], None]                              # 실패한 인증서 발급을 바로 다시 시도한다
 
 
 class Cluster:
@@ -216,6 +219,8 @@ class Cluster:
         self.up_since: Dict[str, float] = {}
         self.down_since: Dict[str, float] = {}
         self.dns_error: Dict[str, str] = {}
+        self.token: Dict[str, Any] = {}      # 이 서버에서 Cloudflare 토큰이 거절된 이유
+        self._token_done: Tuple[str, float] = ("", float("-inf"))
         self._dns_done: Tuple[Any, float] = (None, 0.0)
         self._known_out = False
         self.started = time.monotonic()
@@ -394,7 +399,7 @@ class Cluster:
 
     def head(self) -> Dict[str, Any]:
         return {"cluster": 1, "id": self.me, "term": self.data.get("term", 0), "main": self.main, "rev": self.current_rev(),
-                "version": self.version, "sees": {s: self.sees(s) for s in self.servers},
+                "version": self.version, "token": self.token, "sees": {s: self.sees(s) for s in self.servers},
                 "out": self.out if self._known_out else None}
 
     def share(self) -> Dict[str, Any]:
@@ -406,6 +411,9 @@ class Cluster:
         if peer is None:
             return
         peer.rev, peer.version = str(head.get("rev") or ""), str(head.get("version") or "")[:40]
+        token = head.get("token")
+        peer.token = {"code": str(token.get("code"))[:40], "ips": [ip for ip in map(clean_ip, token.get("ips") or []) if ip][:4]} \
+            if isinstance(token, dict) and token.get("code") else {}
         peer.sees, peer.sees_at = {str(k): bool(v) for k, v in (head.get("sees") or {}).items()}, time.monotonic()
         term, main = int(head.get("term") or 0), str(head.get("main") or "")
         mine = self.data.get("term", 0)
@@ -535,11 +543,47 @@ class Cluster:
             await asyncio.sleep(INTERVAL)
             try:
                 if self.on:
+                    await self._check_token()
                     await self._judge()
             except CloudflareError as exc:
                 self._dns_failed(exc)
             except Exception as exc:
                 self.log(f"SERVERS check failed: {type(exc).__name__}: {exc}")
+
+    async def _check_token(self) -> None:
+        """메인이 죽으면 이 서버가 DNS를 바꾸고, 인증서도 직접 받는다. 여기서도 토큰을 쓸 수 있어야 한다."""
+        token, zone, now = self.cloudflare.data.get("token") or "", zone_of(self.shared, self.cloudflare.zones), time.monotonic()
+        main = self.peers.get(self.main)
+        if self.is_main or not token or not zone or not main or main.sees_at == float("-inf"):
+            return
+        before, at = self._token_done
+        if token == before and now - at < (max(10.0, INTERVAL) if self.token else TOKEN_CHECK) * min(1.0, INTERVAL):
+            return
+        self._token_done = (token, now)
+        try:
+            await check_token(token, zone)
+            found: Dict[str, Any] = {}
+        except CloudflareError as exc:
+            if exc.code != "cf_forbidden":
+                return  # 잠깐의 통신 오류일 수 있다
+            found = {"code": "token_refused", "ips": await my_addresses()}
+        if found and not self.token:
+            self.log(f"SERVERS Cloudflare refuses the token from this server ({', '.join(found['ips'])})")
+        if not found and (self.token or (token != before and not main.sees.get(self.me))):
+            self.hooks.renew()
+        if found != self.token:
+            self.token = found
+            self.hooks.changed()
+
+    def problem(self, server: str) -> Dict[str, Any]:
+        """화면에서 고치는 방법을 알려 줄 문제"""
+        if server == self.me:
+            return self.token
+        peer = self.peers.get(server)
+        if not peer or time.monotonic() - peer.status_at > FRESH:
+            return {}
+        # 그 서버는 나에게 연결하는데 나는 연결하지 못한다. 443이 막혔거나 인증서가 없다
+        return peer.token or ({"code": "not_reachable", "ips": []} if peer.error == "unreachable" else {})
 
     def _dns_failed(self, exc: CloudflareError) -> None:
         if self.dns_error.get("code") != exc.code:
@@ -895,7 +939,7 @@ class Cluster:
             pending = (self.data.get("pending") or {}).get(server)
             items.append({
                 "id": server, "name": info["name"], "host": info["host"], "ip": ", ".join(info["ips"]), "state": state,
-                "error": peer.error if peer and not up else "", "serving": bool(info.get("serving")),
+                "error": peer.error if peer and not up else "", "problem": self.problem(server), "serving": bool(info.get("serving")),
                 "taking": server in taking, "out_at": self.out.get(server) or 0,
                 "version": self.version if server == self.me else peer.version if peer else "",
                 "synced": server == self.main or (peer.rev if peer else self.rev) == newest,
@@ -1059,6 +1103,14 @@ async def join(data_dir: str, code: str, extra: Dict[str, str]) -> Dict[str, str
     if not HOSTNAME.fullmatch(env["BASE_DOMAIN"]) or not HOSTNAME.fullmatch(host) or not all(
             re.fullmatch(r"\d{1,5}-\d{1,5}", env[k]) for k in ("TCP_PORT_RANGE", "UDP_PORT_RANGE")):
         raise ClusterError("bad_reply")
+    zone = zone_of(env["BASE_DOMAIN"], data["cloudflare"].get("zones") or [])
+    try:  # 여기서 멈추면 코드를 아직 쓰지 않은 것이라, 고친 뒤 같은 명령을 다시 실행할 수 있다
+        if zone:
+            await check_token(data["cloudflare"]["token"], zone)
+    except CloudflareError as exc:
+        if exc.code == "cf_forbidden":
+            raise ClusterError("token_refused", " ".join(await my_addresses())) from None
+        raise ClusterError(exc.code, exc.detail) from None
     os.makedirs(data_dir, exist_ok=True)
     for name, content in (("cloudflare.json", data["cloudflare"]), ("cluster.json", data["cluster"])):
         path = os.path.join(data_dir, name)
