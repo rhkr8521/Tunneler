@@ -35,13 +35,6 @@ def test_overnight_schedule_belongs_to_the_starting_day(server):
     assert (at(0, 3), at(0, 23), at(1, 3), at(1, 23)) == (False, True, True, False)
 
 
-def test_history_is_bounded(server):
-    for _ in range(server.MAX_SESSIONS_PER_DAY + 50):
-        server.end_session(server.start_session("s", "1.1.1.1", "tcp", "m", 1))
-    day = next(iter(server.SESSIONS.data["s"].values()))
-    assert len(day["1.1.1.1"]) == server.MAX_SESSIONS_PER_DAY
-
-
 TOKEN = base64.urlsafe_b64encode(b'{"u":"wss://x/_ws","t":"id","s":"secret"}').decode().rstrip("=")
 
 

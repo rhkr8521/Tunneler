@@ -15,7 +15,7 @@
 -   **Cloudflare 도메인 연결**: 이름과 도메인만 고르면 DNS 레코드와 HTTPS 인증서까지 자동으로 준비됩니다.
 -   **자동 HTTPS**: 등록한 도메인마다 인증서를 받아 적용하고 갱신합니다.
 -   **TURN 서버**: 화상 통화 앱용 중계와 임시 인증 발급 API. Cloudflare TURN과 같은 형식입니다.
--   **접근 정책과 기록**: IP 차단과 허용, 봇 차단, 허용 시간, 일/주/월 대역폭 한도, 실시간 로그, Prometheus 지표
+-   **접근 정책과 기록**: IP와 국가별 차단, 대시보드 허용 IP, 봇 차단, 허용 시간, 일/주/월 대역폭 한도, 실시간 로그, Prometheus 지표
 
 ## 🚀 작동 원리
 
@@ -32,7 +32,8 @@
 ```
 .
 ├─ server/                서버 프로그램과 대시보드(web/)
-│  └─ server.py  routes.py(경로)  access.py(로그인)  turn.py(TURN)  cloudflare.py(DNS 연동)
+│  ├─ server.py  routes.py(경로)  access.py(로그인)  turn.py(TURN)
+│  └─ cloudflare.py(DNS 연동)  geo.py(국가)  history.py(접속 기록)
 ├─ client/                클라이언트 프로그램(client.py)
 │  ├─ install.sh install.ps1 run.py   대시보드가 안내하는 설치 명령이 내려받는 파일
 │  ├─ tunneler-client service.sh      설치한 뒤 쓰는 관리 명령
@@ -139,6 +140,20 @@ Cloudflare에 없는 도메인은 경로를 추가할 때 **직접 입력**을 �
 
 프로그램은 **서비스 토큰**을 만들어 `X-Tunneler-Client-Id`, `X-Tunneler-Client-Secret` 헤더로 보냅니다. 로그인한 사용자 이름은 `X-Tunneler-User` 헤더로 서비스에 전달됩니다.
 
+### 국가별로 막거나 허용하기
+
+**접근 정책**에서 정하면 모든 터널에 적용되고, 터널의 **사용량과 접근**에서 정하면 그 터널에만 전체 설정 대신 적용됩니다. 고른 국가를 막거나, 고른 국가만 허용할 수 있습니다.
+
+-   웹, TCP, UDP, 비공개 네트워크에 모두 적용되고, 저장하면 해당 국가에서 열어 둔 연결도 끊깁니다. 대시보드 로그인과 TURN에는 적용되지 않습니다.
+-   IP가 등록된 국가로 판단하므로 VPN을 쓰는 방문자는 VPN 서버의 국가로 보입니다. 사설 IP는 막지 않습니다.
+-   국가 데이터는 [ip-location-db](https://github.com/sapics/ip-location-db)의 `geo-whois-asn-country`(CC0)입니다. 국가 규칙을 처음 저장할 때 서버가 `cdn.jsdelivr.net`에서 내려받고 일주일마다 새로 받습니다. 방문자의 IP는 밖으로 보내지 않습니다.
+
+### 서비스에서 방문자의 IP 보기
+
+-   **웹 주소**: `X-Forwarded-For`와 `X-Real-IP` 헤더로 항상 전달합니다.
+-   **TCP 포트**: 경로에서 **접속자 IP를 서비스에 전달**을 켜면 PROXY protocol v1로 전달합니다. 서비스에서도 켜야 합니다. nginx라면 `listen 8443 ssl proxy_protocol;`처럼 설정합니다. SSH처럼 지원하지 않는 서비스에서 켜면 접속이 안 됩니다.
+-   **UDP 포트**: 전달하지 않습니다. 대시보드의 접속 기록에서 확인하세요.
+
 ### 비공개 네트워크에 접속하기
 
 경로 종류를 **비공개 네트워크**로 정하고 `192.168.0.0/24`처럼 범위를 등록합니다. 접속할 컴퓨터(Linux, macOS)에서는 다음을 실행합니다. TCP만 지원합니다.
@@ -204,7 +219,8 @@ curl https://example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-servers 
 
 -   **클라이언트가 대시보드에 안 보일 때**: 클라이언트 로그에서 `[ERR]`나 `[WARN]` 줄을 확인하세요. 대시보드의 **거부된 연결**에도 이유가 나옵니다.
 -   **포트가 안 열릴 때**: 클라우드/호스팅 방화벽에서 설치 시 입력한 TCP/UDP 포트 범위를 허용했는지 확인하세요.
--   **웹 주소가 403/404/502**: `403`은 IP, 봇, 시간 제한, `404`는 맞는 경로가 없음, `502`는 클라이언트가 서비스에 연결하지 못했음을 뜻합니다. 자세한 이유는 터널의 **실시간 로그**에 나옵니다.
+-   **웹 주소가 403/404/502**: `403`은 IP, 국가, 봇, 시간 제한, `404`는 맞는 경로가 없음, `502`는 클라이언트가 서비스에 연결하지 못했음을 뜻합니다. 자세한 이유는 터널의 **실시간 로그**에 나옵니다.
+-   **Cockpit에 로그인하면 바로 연결이 끊길 때**: Cockpit이 모르는 주소의 웹소켓을 403으로 거부하는 것입니다. 경로의 서비스를 `https://localhost:9090`으로 바꾸고 **추가 설정**에서 인증서 검사를 끄세요. `http`로 두려면 Cockpit 컴퓨터의 `/etc/cockpit/cockpit.conf`에서 `[WebService]` 아래에 `ProtocolHeader = X-Forwarded-Proto`를 넣고 `sudo systemctl restart cockpit`을 실행하세요.
 -   **HTTPS가 적용되지 않을 때**: **경로** 화면의 안내를 확인하세요. 자세한 기록은 `/etc/tunneler/domains.log`에 있습니다.
 
 ## 🔒 보안 권장사항
