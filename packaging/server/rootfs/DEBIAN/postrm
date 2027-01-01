@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+CONF=/etc/nginx/conf.d/tunneler.conf
+case "$1" in
+  remove)
+    rm -f /etc/systemd/system/tunneler-server.service /etc/systemd/system/tunneler-domains.service /etc/systemd/system/tunneler-domains.path /etc/systemd/system/tunneler-domains.timer /etc/nginx/conf.d/tunneler-domains.conf /etc/letsencrypt/renewal-hooks/deploy/tunneler
+    if [ -f "$CONF" ]; then
+      mkdir -p /etc/tunneler && chmod 700 /etc/tunneler
+      mv -f "$CONF" /etc/tunneler/nginx.removed.conf
+    fi
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      systemctl try-reload-or-restart nginx || true
+    fi
+    ;;
+  purge)
+    rm -rf /etc/default/tunneler-server /etc/tunneler /var/lib/tunneler /var/lib/tunneler-acme /var/lib/tunneler-tls /var/log/tunneler /opt/tunneler
+    rm -f "$CONF" /etc/default/tunneler-server.bak.*
+    if getent passwd tunneler >/dev/null; then userdel tunneler || true; fi
+    if [ -e /usr/share/debconf/confmodule ]; then
+      . /usr/share/debconf/confmodule
+      db_purge || true
+    fi
+    ;;
+esac
+exit 0

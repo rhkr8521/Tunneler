@@ -1,11 +1,17 @@
 Package: tunneler-server
-Version: 1.2.1
+Version: 0.0.0
 Section: net
 Priority: optional
 Architecture: all
 Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
-Depends: bash, nginx, ufw, curl, jq, python3, python3-venv, python3-pip, ca-certificates, systemd, debconf
-Recommends: certbot, python3-certbot-nginx
-Description: Tunneler Server with auto nginx/ufw/ssl setup
- Installs Tunneler server and configures nginx/ufw and optional Let's Encrypt SSL.
-
+Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, debconf (>= 0.5) | debconf-2.0
+Recommends: python3-certbot-nginx, ufw | iptables-persistent | netfilter-persistent
+Suggests: coturn
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Self-hosted TCP/UDP/HTTP tunnel server with a web dashboard
+ Publishes services that sit behind NAT or a firewall. Clients connect out to
+ this server over a WebSocket, and the server opens public ports and subdomains
+ for them.
+ .
+ The package sets up the systemd service, nginx and, optionally, HTTPS through
+ Let's Encrypt.

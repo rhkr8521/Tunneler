@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Tunneler</title>
+  <link rel="icon" href="/assets/favicon.svg?v={{ASSET}}" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css?v={{ASSET}}">
+</head>
+<body class="login">
+  <main class="login-box">
+    <h1 class="brand"><img src="/assets/favicon.svg?v={{ASSET}}" alt="" width="32" height="32">Tunneler</h1>
+    <form id="login" class="stack" novalidate>
+      <label class="field"><span data-t="username"></span>
+        <input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
+      <label class="field"><span data-t="password"></span>
+        <input name="password" type="password" autocomplete="current-password" required></label>
+      <p id="error" class="form-error" role="alert" hidden></p>
+      <button class="btn primary wide" type="submit" data-t="signin"></button>
+    </form>
+  </main>
+  <script src="/assets/login.js?v={{ASSET}}"></script>
+</body>
+</html>

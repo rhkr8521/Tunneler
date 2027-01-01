@@ -1,113 +1,145 @@
-name: build-and-publish
+# v3.0.0 같은 태그를 올리면 테스트 -> APT 저장소와 설치 페이지 -> GitHub Release -> 공개된 주소에서 설치 확인
+name: release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: gh-pages
+  cancel-in-progress: false
 
 jobs:
-  # 1. 빌드 Job: 서버와 클라이언트 .deb 패키지를 생성
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: version
+        name: Check version and changelog
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::태그는 v3.0.0 형식이어야 합니다: $GITHUB_REF_NAME"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::main에 합친 커밋에만 태그를 붙이세요."; exit 1; }
+          packaging/release_notes.sh "$VER" >/dev/null
+          # 다시 실행할 때는 이미 배포된 같은 버전이 있을 수 있다. 내용이 다르면 배포 단계에서 거부한다
+          git show origin/gh-pages:repo/dists/stable/main/binary-all/Packages | sed -n 's/^Version: //p' | while read -r old; do
+            dpkg --compare-versions "$VER" ge "$old" || { echo "::error::$VER은 이미 배포된 $old보다 낮습니다."; exit 1; }
+          done
+          echo "version=$VER" >>"$GITHUB_OUTPUT"
+
+  test:
+    needs: check
+    uses: ./.github/workflows/test.yml
+
   build:
+    needs: [check, test]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Build All .deb Packages
+      - name: Build packages
         run: |
-          # 태그에서 버전 추출 (v1.2.3 -> 1.2.3)
-          VER="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-
-          # 실행 권한 부여
-          chmod +x packaging/server/rootfs/scripts/build_deb.sh
-          chmod +x packaging/client/rootfs/scripts/build_deb.sh
-
-          # 1) 서버 패키지 빌드
-          echo "[BUILD] Building Tunneler Server v$VER..."
-          packaging/server/rootfs/scripts/build_deb.sh "$VER"
-
-          # 2) 클라이언트 패키지 빌드
-          echo "[BUILD] Building Tunneler Client v$VER..."
-          packaging/client/rootfs/scripts/build_deb.sh "$VER"
-
-          ls -al dist
-
-      - name: Upload dist artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-debs
-          path: dist/*.deb
-
-      - name: GitHub Release (attach debs)
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.deb
-
-  # 2. 배포 Job: 빌드된 패키지들을 APT 레포지토리(gh-pages)에 등록
-  publish-apt:
-    runs-on: ubuntu-24.04
-    needs: build
-    steps:
-      # 1) main 체크아웃: 배포 스크립트 실행용
-      - name: Checkout main
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
-      # 2) 빌드된 .deb 파일들 다운로드
-      - name: Download dist artifact
+          for kind in server client; do packaging/build_deb.sh "$kind" "${{ needs.check.outputs.version }}" dist; done
+      - name: Windows installer
         uses: actions/download-artifact@v4
         with:
-          name: dist-debs
+          name: windows-setup
           path: dist
+      - name: Checksums
+        run: cd dist && sha256sum ./*.deb TunnelerSetup.exe | sed 's#\./##' | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
 
-      # 3) APT 관리 도구 설치
-      - name: Install repo tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y dpkg-dev apt-utils gnupg
-
-      # 4) GPG 키 import (Secrets에 설정된 값 사용)
-      - name: Import GPG key
+  publish-apt:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Install repository tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends dpkg-dev apt-utils gnupg
+      - name: Publish to gh-pages
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
         run: |
-          test -n "$APT_GPG_PRIVATE_KEY"
-          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
-          gpg --list-secret-keys --keyid-format LONG
-
-      # 5) gh-pages 브랜치 준비 (작업 트리에 연결)
-      - name: Prepare gh-pages worktree
-        run: |
-          git fetch origin gh-pages:gh-pages
-          git worktree add gh-pages-wt gh-pages
-
-      # 6) APT 레포지토리 업데이트 스크립트 실행
-      # 이 스크립트가 dist/*.deb를 스캔하여 amd64, arm64, all 인덱스를 모두 생성합니다.
-      - name: Publish All debs into APT repo
-        run: |
-          chmod +x packaging/server/rootfs/scripts/apt_repo_publish.sh
-          
-          # dist 폴더 내의 모든 패키지를 gh-pages-wt/repo 경로로 배포
-          # 배포 스크립트 내부에서 dpkg-scanpackages와 apt-ftparchive가 돌아갑니다.
-          packaging/server/rootfs/scripts/apt_repo_publish.sh dist gh-pages-wt/repo
-
-          # index.html 유지 (웹 접속 확인용)
-          if [ ! -f gh-pages-wt/index.html ]; then
-            echo "# Tunneler APT Repository" > gh-pages-wt/index.html
-          fi
-
-      # 7) 변경사항을 gh-pages 브랜치에 푸시
-      - name: Commit & push gh-pages
-        working-directory: gh-pages-wt
-        run: |
+          [[ -n "$APT_GPG_PRIVATE_KEY" ]] || { echo "::error::저장소 시크릿 APT_GPG_PRIVATE_KEY가 없습니다."; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
+          install -d -m 0700 "$GNUPGHOME"
+          gpg --batch --quiet --import <<<"$APT_GPG_PRIVATE_KEY"
+          git fetch -q --depth 1 origin gh-pages
+          git worktree add -q pages FETCH_HEAD
+          packaging/publish_pages.sh dist pages
+          cd pages
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          
-          git add repo index.html
-          # 변경 사항이 있을 때만 커밋
-          git commit -m "apt: publish v${GITHUB_REF_NAME}" || exit 0
-          git push origin gh-pages
+          git add -A
+          git diff --cached --quiet || git commit -q -m "apt: publish $GITHUB_REF_NAME"
+          git push origin HEAD:gh-pages
+
+  release:
+    needs: [check, publish-apt]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packaging/release_notes.sh "${{ needs.check.outputs.version }}" >notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Tunneler ${{ needs.check.outputs.version }}" --notes-file notes.md
+          fi
+
+  # 사용자가 하는 그대로 공개된 주소에서 받아 본다
+  verify:
+    needs: [check, release]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "debian:13"]
+    steps:
+      - name: Wait for GitHub Pages
+        env:
+          SITE: https://rhkr8521.github.io/Tunneler
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          for _ in {1..60}; do
+            curl -fsSL "$SITE/repo/dists/stable/main/binary-all/Packages" | grep -x "Version: $VERSION" >/dev/null && exit 0
+            sleep 15
+          done
+          echo "::error::15분이 지나도 GitHub Pages에 $VERSION이 보이지 않습니다."; exit 1
+      - name: Install with the public script
+        run: |
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive -e VERSION="${{ needs.check.outputs.version }}" "${{ matrix.image }}" bash -euo pipefail -c '
+            apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl
+            for kind in server client; do
+              curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | bash -s -- "$kind"
+              [[ "$(dpkg-query -W -f "\${Version}" "tunneler-$kind")" == "$VERSION" ]]
+            done'
+      - name: Windows download
+        run: curl -fsSLI -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/TunnelerSetup.exe"

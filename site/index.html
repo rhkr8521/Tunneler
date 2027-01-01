@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tunneler 설치</title>
+<meta name="description" content="공유기 뒤에 있는 컴퓨터의 웹사이트, SSH, 게임 서버를 내 도메인으로 공개하는 터널 서버">
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero band">
+  <nav>
+    <a class="brand" href="./"><img src="favicon.svg" alt="" width="28" height="28">Tunneler</a>
+    <span class="links"><a href="https://github.com/rhkr8521/Tunneler">GitHub</a><button id="language" type="button">English</button></span>
+  </nav>
+  <div class="intro">
+    <div>
+      <h1><span lang="ko">공유기 뒤의 컴퓨터를 내&nbsp;도메인으로 공개합니다</span><span lang="en">Publish the computer behind your router on your own domain</span></h1>
+      <p><span lang="ko">내 서버에 설치하는 터널입니다. 포트를 열지 않고 웹사이트, SSH, 게임 서버를 공개하고 모두 웹 대시보드에서 관리합니다.</span><span lang="en">A tunnel you host yourself. Publish websites, SSH and game servers without opening a port at home, and manage all of it in a web dashboard.</span></p>
+      <p class="go"><a class="btn light" href="#install"><span lang="ko">설치하기</span><span lang="en">Install</span></a><a class="version" href="https://github.com/rhkr8521/Tunneler/releases/latest"><span lang="ko">{{VERSION}} 버전에서 바뀐 점</span><span lang="en">What’s new in {{VERSION}}</span></a></p>
+    </div>
+    <svg viewBox="0 0 560 400" role="img" aria-label="https://rb.example.com → localhost:8888">
+      <defs><clipPath id="ground"><rect x="-2000" width="4560" height="330"/></clipPath>
+        <linearGradient id="light" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4cf87"/><stop offset="1" stop-color="#e0a64e"/></linearGradient></defs>
+      <g clip-path="url(#ground)">
+        <circle cx="330" cy="300" r="262" fill="#1b5f3f"/><circle cx="330" cy="300" r="206" fill="#f6f8f4"/>
+        <path d="M330 94a206 206 0 0 1 206 206v30h-26v-30A180 180 0 0 0 330 120z" fill="#cfdcd2"/>
+        <circle cx="330" cy="300" r="166" fill="#10402a"/><circle cx="330" cy="300" r="118" fill="url(#light)"/>
+        <path d="M330 182a118 118 0 0 1 118 118v30h-18v-30A100 100 0 0 0 330 200z" fill="#c58a2e"/>
+      </g>
+      <path d="M-2000 330h4560v70h-4560z" fill="#0c3221"/><path d="M-2000 330h4560v5h-4560z" fill="#2f8159"/>
+      <g fill="none" stroke="#f4cf87" stroke-width="4" stroke-linecap="round" stroke-dasharray="1 15"><path d="M-1990 366h4540"/></g>
+      <g><rect x="262" y="226" width="136" height="88" rx="8" fill="#14261c"/><rect x="270" y="234" width="120" height="72" rx="3" fill="#f6f8f4"/><path d="M308 314h44l8 16h-60z" fill="#0c1912"/><text x="330" y="275" text-anchor="middle" class="m" fill="#18231d">localhost:8888</text></g>
+      <g><rect x="8" y="236" width="206" height="94" rx="10" fill="#fff"/><path d="M8 246a10 10 0 0 1 10-10h186a10 10 0 0 1 10 10v16H8z" fill="#dbe6de"/><circle cx="24" cy="249" r="4" fill="#8ea598"/><circle cx="38" cy="249" r="4" fill="#8ea598"/><circle cx="52" cy="249" r="4" fill="#8ea598"/>
+        <rect x="20" y="276" width="182" height="34" rx="17" fill="#eef2ee"/><path d="M33 292v-4a5 5 0 0 1 10 0v4" fill="none" stroke="#1f6b47" stroke-width="2.4"/><rect x="31" y="291" width="14" height="10" rx="2" fill="#1f6b47"/><text x="52" y="298" class="m" fill="#18231d">rb.example.com</text></g>
+    </svg>
+  </div>
+</header>
+
+<main id="install" class="band">
+  <ol class="steps">
+    <li>
+      <h2><span lang="ko">서버 설치</span><span lang="en">Install the server</span></h2>
+      <p><span lang="ko">공인 IP가 있는 Ubuntu 20.04, Debian 12 이상에서 실행하세요. 도메인과 관리자 계정을 차례로 묻습니다.</span><span lang="en">Run this on Ubuntu 20.04, Debian 12 or later with a public IP address. It asks for your domain and an admin account.</span></p>
+      <div class="command"><pre id="c-server">sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- server</pre><button type="button" class="btn" data-copy="c-server"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
+      <p class="muted"><span lang="ko">먼저 도메인의 DNS에서 <code>example.com</code>과 <code>*.example.com</code>이 서버를 가리키게 하고, 80과 443 포트를 여세요.</span><span lang="en">First point <code>example.com</code> and <code>*.example.com</code> to the server in DNS, and open ports 80 and 443.</span></p>
+    </li>
+    <li>
+      <h2><span lang="ko">터널 만들기</span><span lang="en">Create a tunnel</span></h2>
+      <p><span lang="ko">설치가 끝나면 나오는 대시보드 주소로 들어가 <strong>터널 만들기</strong>를 누르세요. 컴퓨터를 연결할 토큰이 나옵니다.</span><span lang="en">Open the dashboard address shown at the end and choose <strong>Create tunnel</strong>. It gives you a token for the computer.</span></p>
+    </li>
+    <li>
+      <h2><span lang="ko">공개할 컴퓨터 연결</span><span lang="en">Connect the computer to publish</span></h2>
+      <div class="ways">
+        <section>
+          <h3>Windows</h3>
+          <p><span lang="ko">설치한 뒤 열리는 창에 토큰을 붙여 넣으세요. Windows 10 이상, 64비트.</span><span lang="en">Paste the token into the window that opens after setup. 64-bit Windows 10 or later.</span></p>
+          <a class="btn primary" href="https://github.com/rhkr8521/Tunneler/releases/download/v{{VERSION}}/TunnelerSetup.exe"><span lang="ko">설치 파일 내려받기</span><span lang="en">Download the installer</span></a>
+          <p class="muted"><span lang="ko">코드 서명이 없어 Windows가 경고를 보일 수 있습니다.</span><span lang="en">It is not code-signed, so Windows may show a warning.</span></p>
+        </section>
+        <section>
+          <h3>Ubuntu, Debian</h3>
+          <p><span lang="ko">설치 중에 토큰을 묻습니다. apt로 업데이트됩니다.</span><span lang="en">Setup asks for the token. Updates come through apt.</span></p>
+          <div class="command"><pre id="c-client">sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- client</pre><button type="button" class="btn" data-copy="c-client"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
+        </section>
+        <section>
+          <h3><span lang="ko">macOS, Docker, 다른 Linux</span><span lang="en">macOS, Docker, other Linux</span></h3>
+          <p><span lang="ko">터널을 만들면 대시보드에 바로 쓸 수 있는 명령이 나옵니다.</span><span lang="en">The dashboard shows a ready-made command once you create a tunnel.</span></p>
+        </section>
+      </div>
+    </li>
+  </ol>
+</main>
+
+<section class="band sunken">
+  <div class="cols">
+    <div>
+      <h2><span lang="ko">업데이트와 제거</span><span lang="en">Update and remove</span></h2>
+      <pre>sudo apt update &amp;&amp; sudo apt upgrade</pre>
+      <pre>sudo apt remove tunneler-server</pre>
+      <p class="note"><span lang="ko"><strong>2.1.1 이하에서 올리기 전에 확인하세요.</strong> 3.0부터는 이전 설정과 클라이언트를 이어받지 않습니다. 기존 터널이 끊기며, 서버를 다시 설정하고 컴퓨터마다 새 토큰으로 연결해야 합니다.</span><span lang="en"><strong>Before upgrading from 2.1.1 or earlier:</strong> version 3.0 does not carry over old settings or clients. Existing tunnels stop until you set the server up again and connect every computer with a new token.</span></p>
+    </div>
+    <div>
+      <h2><span lang="ko">저장소 직접 등록</span><span lang="en">Add the repository yourself</span></h2>
+      <p><span lang="ko">설치 스크립트를 쓰지 않으려면 이 명령을 차례로 실행하세요.</span><span lang="en">If you would rather not use the script, run these in order.</span></p>
+      <div class="command"><pre id="c-manual">sudo curl -fsSLo /usr/share/keyrings/tunneler-archive-keyring.gpg https://rhkr8521.github.io/Tunneler/tunneler-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/tunneler-archive-keyring.gpg] https://rhkr8521.github.io/Tunneler/repo stable main" | sudo tee /etc/apt/sources.list.d/tunneler.list
+sudo apt update
+sudo apt install tunneler-server</pre><button type="button" class="btn" data-copy="c-manual"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <h2><span lang="ko">{{VERSION}} 파일</span><span lang="en">Files in {{VERSION}}</span></h2>
+  <table>
+    <thead><tr><th><span lang="ko">파일</span><span lang="en">File</span></th><th><span lang="ko">크기</span><span lang="en">Size</span></th><th>SHA-256</th></tr></thead>
+    <tbody>{{PACKAGES}}</tbody>
+  </table>
+  <p class="muted"><span lang="ko">저장소 서명 키 지문:</span><span lang="en">Repository signing key fingerprint:</span> <code>{{FINGERPRINT}}</code></p>
+</section>
+
+<footer class="band"><a href="https://github.com/rhkr8521/Tunneler#readme"><span lang="ko">사용 설명서</span><span lang="en">Documentation</span></a><a href="https://github.com/rhkr8521/Tunneler/releases"><span lang="ko">모든 버전</span><span lang="en">All releases</span></a><a href="https://github.com/rhkr8521/Tunneler/issues"><span lang="ko">문제 알리기</span><span lang="en">Report a problem</span></a></footer>
+<script src="page.js"></script>
+</body>
+</html>

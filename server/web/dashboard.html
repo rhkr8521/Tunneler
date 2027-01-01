@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Tunneler</title>
+  <link rel="icon" href="/assets/favicon.svg?v={{ASSET}}" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css?v={{ASSET}}">
+</head>
+<body>
+  <a class="skip" href="#view" id="skip"></a>
+  <header class="top">
+    <a class="brand" href="#/"><img src="/assets/favicon.svg?v={{ASSET}}" alt="" width="26" height="26">Tunneler</a>
+    <nav id="nav"></nav>
+    <div class="top-tools" id="tools"></div>
+  </header>
+  <div id="banner" class="banner" role="status" hidden></div>
+  <main id="view" tabindex="-1"></main>
+  <footer class="foot">Tunneler {{VERSION}}</footer>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <script src="/assets/app.js?v={{ASSET}}"></script>
+</body>
+</html>

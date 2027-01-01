@@ -1,387 +1,657 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# Tunneler 서버 설정. 질문은 하지 않고 환경 변수로 값을 받는다.
+#
+#   TUN_MODE=fresh        새로 설치. TUN_* 값으로 설정을 만든다
+#   TUN_MODE=reconfigure  TUN_* 값으로 설정을 바꾼다. 터널과 정책은 건드리지 않는다
+#   TUN_MODE=upgrade      기존 설정을 그대로 두고 프로그램만 바꾼다. 방화벽도 건드리지 않는다
+set -uo pipefail
+umask 022
 
-detect_ui_lang() {
-  local locale="${LC_ALL:-${LANG:-${LANGUAGE:-en}}}"
-  locale="$(printf '%s' "$locale" | tr '[:upper:]' '[:lower:]')"
-  [[ "$locale" == ko* ]] && printf 'ko' || printf 'en'
+APP=/opt/tunneler
+DATA=/var/lib/tunneler
+LOGS=/var/log/tunneler
+ETC=/etc/tunneler               # root만 쓰는 설치 기록과 백업
+ACME=/var/lib/tunneler-acme
+ENV_FILE=/etc/default/tunneler-server
+SETUP_CONF=$ETC/setup.conf
+UNIT=/etc/systemd/system/tunneler-server.service
+NGINX_CONF=/etc/nginx/conf.d/tunneler.conf
+FW_RECORD=$ETC/firewall.rules
+TLS_DIR=/var/lib/tunneler-tls    # 서비스 계정이 읽을 수 있는 인증서 사본 (TURN용). 폴더는 root가 관리한다
+HOSTS_FILE=$DATA/hostnames       # 서버가 쓰는 공개 호스트명 목록. 서비스 계정이 쓰므로 내용을 믿지 않는다
+HOSTS_STATUS=$ACME/status.json   # 호스트명별 HTTPS 상태. 대시보드가 읽는다
+DOMAINS_CONF=/etc/nginx/conf.d/tunneler-domains.conf
+DOMAINS_DIR=$ETC/domains         # 발급 기록: 호스트명마다 파일 하나(실패 횟수와 다음 시도 시각)
+DOMAINS_UNIT=/etc/systemd/system/tunneler-domains
+CERT_HOOK=/etc/letsencrypt/renewal-hooks/deploy/tunneler
+SERVICE_USER=tunneler
+
+[[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }
+install -d -m 0700 "$ETC"
+SETUP_LOG=$ETC/setup.log
+case "${1:-}" in --sync-domains) SETUP_LOG=$ETC/domains.log ;; --renew-cert) SETUP_LOG=$ETC/renew.log ;; esac
+: >"$SETUP_LOG"; chmod 600 "$SETUP_LOG"
+# shellcheck source=/dev/null
+. "$APP/ui.sh"
+
+MODE="${TUN_MODE:-upgrade}"
+VERSION="$(cat "$APP/VERSION" 2>/dev/null || echo dev)"
+WARNINGS=()
+
+die() { ui_err "$1"; ui_log_tail 12; exit 1; }
+
+backup() {
+  [[ -f "$1" ]] || return 0
+  install -d -m 0700 "$ETC/backup"
+  cp -p "$1" "$ETC/backup/$(basename "$1").$(date +%Y%m%d-%H%M%S)"
 }
-UI_LANG="$(detect_ui_lang)"
-trmsg() {
-  if [[ "$UI_LANG" == "ko" ]]; then
-    printf '%s' "$1"
-  else
-    printf '%s' "$2"
-  fi
+
+# ===== 계정과 폴더 =====
+prepare_system() {
+  getent passwd "$SERVICE_USER" >/dev/null ||
+    useradd --system --user-group --no-create-home --home-dir "$DATA" --shell /usr/sbin/nologin "$SERVICE_USER" || return 1
+  install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$DATA" "$LOGS" || return 1
+  install -d -m 0755 "$ACME"
 }
 
-if [[ $EUID -ne 0 ]]; then
-  echo "$(trmsg "root로 실행하세요." "Run as root.")"
-  exit 1
-fi
+# ===== 설정 저장 =====
+save_fresh() {
+  backup "$ENV_FILE"
+  local tmp
+  tmp="$(mktemp "$ETC/env.XXXXXX")" || return 1
+  env_write "$tmp" BIND 127.0.0.1 && env_write "$tmp" PORT "$TUN_APP_PORT" &&
+    env_write "$tmp" BASE_DOMAIN "$TUN_DOMAIN" && env_write "$tmp" DATA_DIR "$DATA" &&
+    env_write "$tmp" TCP_PORT_RANGE "$TUN_TCP_RANGE" && env_write "$tmp" UDP_PORT_RANGE "$TUN_UDP_RANGE" &&
+    env_write "$tmp" ADMIN_USERNAME "$TUN_ADMIN_ID" && env_write "$tmp" ADMIN_PASSWORD "$TUN_ADMIN_PW" &&
+    env_write "$tmp" LOG_LEVEL INFO || return 1
+  mv -f "$tmp" "$ENV_FILE"  # DATA_DIR이 있으면 설정이 끝난 서버로 본다
+}
 
-DOMAIN=""
-WCSUB="Y"
-APP_PORT="8080"
-TCP_RANGE="20000-20100"
-UDP_RANGE="21000-21100"
-TOKENS=""
-ADMIN_ID=""
-ADMIN_PW=""
-USE_LE="N"
-LE_EMAIL=""
+save_reconfigure() {
+  backup "$ENV_FILE"
+  env_write "$ENV_FILE" PORT "$TUN_APP_PORT" && env_write "$ENV_FILE" BASE_DOMAIN "$TUN_DOMAIN" &&
+    env_write "$ENV_FILE" DATA_DIR "$DATA" && env_write "$ENV_FILE" TCP_PORT_RANGE "$TUN_TCP_RANGE" &&
+    env_write "$ENV_FILE" UDP_PORT_RANGE "$TUN_UDP_RANGE" && env_write "$ENV_FILE" ADMIN_USERNAME "$TUN_ADMIN_ID" || return 1
+  [[ -z "${TUN_ADMIN_PW:-}" ]] || env_write "$ENV_FILE" ADMIN_PASSWORD "$TUN_ADMIN_PW"
+}
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --domain)    DOMAIN="${2:-}"; shift 2 ;;
-    --wildcard)  WCSUB="${2:-Y}"; shift 2 ;;
-    --app-port)  APP_PORT="${2:-8080}"; shift 2 ;;
-    --tcp-range) TCP_RANGE="${2:-20000-20100}"; shift 2 ;;
-    --udp-range) UDP_RANGE="${2:-21000-21100}"; shift 2 ;;
-    --tokens)    TOKENS="${2:-}"; shift 2 ;;
-    --admin-id)  ADMIN_ID="${2:-}"; shift 2 ;;
-    --admin-pw)  ADMIN_PW="${2:-}"; shift 2 ;;
-    --use-le)    USE_LE="${2:-N}"; shift 2 ;;
-    --le-email)  LE_EMAIL="${2:-}"; shift 2 ;;
-    *)
-      echo "$(trmsg "[오류] 알 수 없는 인자: $1" "[ERROR] Unknown argument: $1")"
-      exit 1
-      ;;
-  esac
-done
-
-if [[ -z "$DOMAIN" ]]; then
-  echo "$(trmsg "[오류] --domain 이 필요합니다" "[ERROR] --domain is required")"
-  exit 1
-fi
-if [[ -z "$ADMIN_ID" || -z "$ADMIN_PW" ]]; then
-  echo "$(trmsg "[오류] --admin-id / --admin-pw 가 필요합니다" "[ERROR] --admin-id and --admin-pw are required")"
-  exit 1
-fi
-
-# HTTPS 사용 시 이메일 필수 (setup_full.sh는 절대 입력창 띄우지 않음)
-if [[ "${USE_LE^^}" == "Y" && -z "$LE_EMAIL" ]]; then
-  echo "$(trmsg "[오류] Let's Encrypt 사용 시 --le-email 이 필요합니다" "[ERROR] --le-email is required when Let's Encrypt is enabled")"
-  exit 1
-fi
-
-if ! [[ "$APP_PORT" =~ ^[0-9]+$ ]]; then
-  echo "$(trmsg "[오류] app-port가 숫자가 아닙니다: $APP_PORT" "[ERROR] app-port must be numeric: $APP_PORT")"
-  exit 1
-fi
-if ! [[ "$TCP_RANGE" =~ ^[0-9]+-[0-9]+$ ]]; then
-  echo "$(trmsg "[오류] tcp-range 형식이 아닙니다(예: 20000-20100): $TCP_RANGE" "[ERROR] tcp-range must match the form 20000-20100: $TCP_RANGE")"
-  exit 1
-fi
-if ! [[ "$UDP_RANGE" =~ ^[0-9]+-[0-9]+$ ]]; then
-  echo "$(trmsg "[오류] udp-range 형식이 아닙니다(예: 21000-21100): $UDP_RANGE" "[ERROR] udp-range must match the form 21000-21100: $UDP_RANGE")"
-  exit 1
-fi
-
-TCP_START="${TCP_RANGE%-*}"; TCP_END="${TCP_RANGE#*-}"
-UDP_START="${UDP_RANGE%-*}"; UDP_END="${UDP_RANGE#*-}"
-
-echo "$(trmsg "=== Tunneler 서버 세팅 시작 ===" "=== Starting Tunneler Server Setup ===")"
-
-INSTALL_DIR="/opt/tunneler"
-mkdir -p "$INSTALL_DIR"
-
-# 패키지에 반드시 포함돼 있어야 함
-if [[ ! -f "$INSTALL_DIR/server.py" || ! -f "$INSTALL_DIR/requirements.txt" ]]; then
-  echo "$(trmsg "[오류] $INSTALL_DIR/server.py 및 requirements.txt가 없습니다. 패키지 설치 상태를 확인하세요." "[ERROR] $INSTALL_DIR/server.py and requirements.txt are missing. Check the package installation.")"
-  exit 1
-fi
-
-# 로그 디렉터리
-install -d -m 0755 /var/log/tunneler
-
-# 토큰 파일 (값 반영)
-install -d -m 0755 /opt/tunneler
-printf "%s\n" "${TOKENS}" > /opt/tunneler/tokens.txt
-chmod 600 /opt/tunneler/tokens.txt
-
-# admin_state.json (없을 때만 생성)
-if [[ ! -f /opt/tunneler/admin_state.json ]]; then
-  cat > /opt/tunneler/admin_state.json <<'JSON'
-{"admin_ip_allow":[]}
-JSON
-  chmod 600 /opt/tunneler/admin_state.json
-fi
-
-# ==========================================================
-#  /etc/default/tunneler-server는 "설치 입력값이 이김"
-# - 기존 파일이 있더라도(예: 이전 테스트 설치) 이번 설치값으로 갱신
-# - 대신 백업을 남겨서 사용자가 원하면 복구 가능
-# ==========================================================
-ENV_FILE="/etc/default/tunneler-server"
-mkdir -p /etc/default
-
-if [[ -f "$ENV_FILE" ]]; then
-  TS="$(date +%Y%m%d-%H%M%S)"
-  cp -a "$ENV_FILE" "${ENV_FILE}.bak.${TS}" || true
-  echo "$(trmsg "[INFO] 기존 $ENV_FILE 백업: ${ENV_FILE}.bak.${TS}" "[INFO] Existing $ENV_FILE backed up to ${ENV_FILE}.bak.${TS}")"
-fi
-
-cat > "$ENV_FILE" <<EOF
-BIND=0.0.0.0
-PORT=${APP_PORT}
-TCP_PORT_RANGE=${TCP_RANGE}
-UDP_PORT_RANGE=${UDP_RANGE}
-ADMIN_USERNAME=${ADMIN_ID}
-ADMIN_PASSWORD=${ADMIN_PW}
-TOK_FILE=/opt/tunneler/tokens.txt
-ADMIN_STATE_FILE=/opt/tunneler/admin_state.json
-LOG_LEVEL=INFO
-EOF
-chmod 600 "$ENV_FILE"
-
-# systemd 서비스 파일(없으면 생성)
-SERVICE_FILE="/etc/systemd/system/tunneler-server.service"
-if [[ ! -f "$SERVICE_FILE" ]]; then
-  cat > "$SERVICE_FILE" <<'EOF'
+# ===== 서비스 =====
+write_unit() {
+  local tmp
+  tmp="$(mktemp "$ETC/unit.XXXXXX")" || return 1
+  cat >"$tmp" <<UNIT_EOF
+# Tunneler가 관리합니다. 바꾸려면 'systemctl edit tunneler-server'를 사용하세요.
 [Unit]
-Description=Tunneler Server (Dashboard + WS)
+Description=Tunneler Server
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
-EnvironmentFile=/etc/default/tunneler-server
-WorkingDirectory=/opt/tunneler
-ExecStart=/opt/tunneler/.venv/bin/python /opt/tunneler/server.py
+User=$SERVICE_USER
+Group=$SERVICE_USER
+EnvironmentFile=$ENV_FILE
+WorkingDirectory=$DATA
+ExecStart=$APP/.venv/bin/python $APP/server.py
 Restart=always
 RestartSec=3
-User=root
+TimeoutStopSec=20
 LimitNOFILE=65535
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=$DATA $LOGS
 
 [Install]
 WantedBy=multi-user.target
-EOF
-fi
+UNIT_EOF
+  chmod 644 "$tmp"
+  cmp -s "$tmp" "$UNIT" || backup "$UNIT"
+  mv -f "$tmp" "$UNIT"
+  # 대시보드에서 호스트명을 등록하면 인증서를 받아 nginx에 연결한다
+  cat >"$DOMAINS_UNIT.service" <<UNIT_EOF
+# Tunneler가 관리합니다
+[Unit]
+Description=Tunneler HTTPS for registered hostnames
+After=network-online.target nginx.service
 
-# venv + deps
-if [[ ! -d "$INSTALL_DIR/.venv" ]]; then
-  python3 -m venv "$INSTALL_DIR/.venv"
-fi
-source "$INSTALL_DIR/.venv/bin/activate"
-pip install -U pip
-pip install -r "$INSTALL_DIR/requirements.txt"
-deactivate
+[Service]
+Type=oneshot
+ExecStart=$APP/setup_full.sh --sync-domains
+TimeoutStartSec=1800
+UNIT_EOF
+  cat >"$DOMAINS_UNIT.path" <<UNIT_EOF
+# Tunneler가 관리합니다
+[Unit]
+Description=Tunneler registered hostnames
 
-systemctl daemon-reload
-systemctl enable --now tunneler-server || true
+[Path]
+PathChanged=$HOSTS_FILE
 
-# ===== Nginx =====
-CONF="/etc/nginx/conf.d/tunneler.conf"
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+  cat >"$DOMAINS_UNIT.timer" <<UNIT_EOF
+# Tunneler가 관리합니다
+[Unit]
+Description=Retry HTTPS for registered hostnames
 
-SERVER_NAME="${DOMAIN} .${DOMAIN}"
-[[ "${WCSUB^^}" == "N" ]] && SERVER_NAME="${DOMAIN}"
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=600
 
-# conf.d include 보장
-if ! grep -q "conf.d/\*\.conf" /etc/nginx/nginx.conf; then
-  sed -i 's@http {@http {\n    include /etc/nginx/conf.d/*.conf;@' /etc/nginx/nginx.conf
-fi
-
-cat > "$CONF" <<EOF
-map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
-upstream tunnel_app { server 127.0.0.1:${APP_PORT}; }
-
-server {
-  listen 80;
-  server_name ${SERVER_NAME};
-
-  location /_ws {
-    proxy_pass http://tunnel_app;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade \$http_upgrade;
-    proxy_set_header Connection \$connection_upgrade;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header X-Forwarded-Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header Forwarded "for=\$remote_addr;proto=\$scheme;host=\$host";
-    proxy_read_timeout 3600s;
-  }
-
-  location /admin_ws  {
-    proxy_pass http://tunnel_app/admin_ws;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade \$http_upgrade;
-    proxy_set_header Connection \$connection_upgrade;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header X-Forwarded-Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header Forwarded "for=\$remote_addr;proto=\$scheme;host=\$host";
-  }
-
-  location /dashboard {
-    proxy_pass http://tunnel_app/dashboard;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header X-Forwarded-Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header Forwarded "for=\$remote_addr;proto=\$scheme;host=\$host";
-  }
-  location /api/ {
-    proxy_pass http://tunnel_app/api/;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header X-Forwarded-Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header Forwarded "for=\$remote_addr;proto=\$scheme;host=\$host";
-  }
-
-  location / {
-    proxy_pass http://tunnel_app;
-    proxy_http_version 1.1;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header X-Forwarded-Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header Forwarded "for=\$remote_addr;proto=\$scheme;host=\$host";
-    proxy_read_timeout 3600s;
-    client_max_body_size 64m;
-  }
-
-  location = /_health {
-    proxy_set_header Authorization \$http_authorization;
-    proxy_pass http://tunnel_app/_health;
-  }
+[Install]
+WantedBy=timers.target
+UNIT_EOF
 }
-EOF
 
-nginx -t
-systemctl reload nginx
+start_service() {
+  write_unit || return 1
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA" "$LOGS" || return 1
+  systemctl daemon-reload || return 1
+  systemctl enable tunneler-server || return 1
+  systemctl restart tunneler-server || return 1
+  systemctl enable --now tunneler-domains.path tunneler-domains.timer || return 1
+  local port code
+  port="$(env_get "$ENV_FILE" PORT)"
+  for _ in $(seq 1 40); do
+    code="$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:${port:-8080}/login")"
+    [[ "$code" != 000 ]] && return 0
+    sleep 0.3
+  done
+  journalctl -u tunneler-server -n 15 --no-pager 2>/dev/null
+  return 1
+}
 
-# ==========================================================
-# ===== 방화벽: UFW만 사용 + iptables "복원/관리" 서비스 끄기 =====
-# ==========================================================
-echo "$(trmsg "[FW] 정책: UFW만 사용(iptables 직접 관리/복원 서비스 비활성화)" "[FW] Policy: use UFW only (iptables persistence/restore services disabled)")"
-echo "[FW] Open 80,443,${APP_PORT}; TCP ${TCP_START}-${TCP_END}; UDP ${UDP_START}-${UDP_END}"
-
-if ! command -v ufw >/dev/null 2>&1; then
-  echo "$(trmsg "[WARN] ufw가 없습니다. 패키지 Depends에 ufw가 있어야 합니다." "[WARN] ufw is missing. The package dependencies should include ufw.")"
-  echo "$(trmsg "       수동 설치: sudo apt-get update && sudo apt-get install -y ufw" "       Install manually: sudo apt-get update && sudo apt-get install -y ufw")"
-else
-  # 1) iptables 규칙을 부팅 시 자동 복원하는 서비스 비활성화/마스킹(정석)
-  if systemctl list-unit-files | grep -q '^netfilter-persistent\.service'; then
-    systemctl stop netfilter-persistent.service || true
-    systemctl disable netfilter-persistent.service || true
-    systemctl mask netfilter-persistent.service || true
-    echo "$(trmsg "[FW] netfilter-persistent.service disabled/masked" "[FW] netfilter-persistent.service disabled/masked")"
+# ===== nginx =====
+# 사용자가 직접 고친 설정은 덮어쓰지 않는다
+nginx_conf_is_ours() {
+  [[ -f "$NGINX_CONF" && $MODE != fresh ]] || return 0
+  if [[ "$(head -n 1 "$NGINX_CONF")" == '# tunneler-managed '* ]]; then
+    [[ "$(head -n 1 "$NGINX_CONF" | awk '{print $3}')" == "$(tail -n +2 "$NGINX_CONF" | sha256sum | cut -d' ' -f1)" ]]
+    return
   fi
-  if systemctl list-unit-files | grep -q '^iptables-persistent\.service'; then
-    systemctl stop iptables-persistent.service || true
-    systemctl disable iptables-persistent.service || true
-    systemctl mask iptables-persistent.service || true
-    echo "$(trmsg "[FW] iptables-persistent.service disabled/masked" "[FW] iptables-persistent.service disabled/masked")"
+  return 1
+}
+
+cert_covers() { [[ "$(openssl x509 -in "$CERT" -noout -checkhost "$1" 2>/dev/null)" == *'does match'* ]]; }
+
+find_cert() {  # 쓸 수 있는 인증서를 CERT, KEY에 담는다
+  CERT='' KEY=''
+  if [[ -f "$NGINX_CONF" ]]; then
+    CERT="$(sed -nE 's/^[[:space:]]*ssl_certificate[[:space:]]+([^;]+);.*/\1/p' "$NGINX_CONF" | head -n 1)"
+    KEY="$(sed -nE 's/^[[:space:]]*ssl_certificate_key[[:space:]]+([^;]+);.*/\1/p' "$NGINX_CONF" | head -n 1)"
   fi
-
-  # 2) "외부가 안 들어오는" 꼬임이 있을 때만 정리 (무작정 flush 최소화)
-  NEED_CLEAN="N"
-  if command -v iptables >/dev/null 2>&1; then
-    # policy DROP이거나, INPUT에 icmp-host-prohibited 류의 REJECT가 앞단에 박혀 있으면 정리 필요
-    if iptables -S INPUT 2>/dev/null | head -n 1 | grep -q '\-P INPUT DROP'; then
-      NEED_CLEAN="Y"
-    fi
-    if iptables -S INPUT 2>/dev/null | grep -q 'icmp-host-prohibited'; then
-      NEED_CLEAN="Y"
-    fi
+  local live="/etc/letsencrypt/live/$DOMAIN"
+  if [[ ! -s "$CERT" || ! -s "$KEY" ]] || ! cert_covers "$DOMAIN"; then
+    CERT="$live/fullchain.pem" KEY="$live/privkey.pem"
   fi
-  if command -v nft >/dev/null 2>&1; then
-    if nft list ruleset 2>/dev/null | grep -q 'hook input priority filter; policy drop'; then
-      NEED_CLEAN="Y"
-    fi
+  [[ -s "$CERT" && -s "$KEY" ]] || { CERT='' KEY=''; return 1; }
+}
+
+
+nginx_style() {  # 이 서버의 nginx 버전과 IPv6 여부에 맞춘다
+  local ver
+  V6=0 H2_LISTEN='' H2_LINE=''
+  [[ -s /proc/net/if_inet6 ]] && V6=1
+  ver="$(nginx -v 2>&1 | sed -nE 's#.*nginx/([0-9.]+).*#\1#p')"
+  if [[ "$(printf '1.25.1\n%s\n' "$ver" | sort -V | head -n 1)" == 1.25.1 ]]; then H2_LINE='  http2 on;'; else H2_LISTEN=' http2'; fi
+}
+listen() { printf '  listen %s;\n' "$1"; [[ $V6 == 0 ]] || printf '  listen [::]:%s;\n' "$1"; }
+redirect() { printf '  location / { return 301 https://$host$request_uri; }\n'; }
+proxy() {  # 파일을 디스크에 모으지 않고 바로 전달한다
+  cat <<'NGINX_EOF'
+  client_max_body_size 0;
+  location / {
+    proxy_pass http://tunneler_app;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $tunneler_connection;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+NGINX_EOF
+}
+https_server() {  # 이름들, 인증서, 키
+  printf '\nserver {\n'; listen "443 ssl$H2_LISTEN"
+  [[ -z "$H2_LINE" ]] || printf '%s\n' "$H2_LINE"
+  printf '  server_name %s;\n  ssl_certificate %s;\n  ssl_certificate_key %s;\n' "$1" "$2" "$3"
+  printf '  ssl_protocols TLSv1.2 TLSv1.3;\n  ssl_session_cache shared:tunneler:10m;\n  ssl_session_timeout 1d;\n'
+  proxy
+  printf '}\n'
+}
+http_server() {  # 이름, 동작(redirect 또는 proxy)
+  printf '\nserver {\n'; listen 80
+  printf '  server_name %s;\n  location ^~ /.well-known/acme-challenge/ { root %s; }\n' "$1" "$ACME"
+  "$2"
+  printf '}\n'
+}
+
+render_nginx() {
+  local port https_sub=0
+  port="$(env_get "$ENV_FILE" PORT)"
+  nginx_style
+  cat <<NGINX_EOF
+# 직접 고쳐도 됩니다. 고친 파일은 업데이트할 때 덮어쓰지 않습니다.
+map \$http_upgrade \$tunneler_connection { default upgrade; '' ''; }
+upstream tunneler_app { server 127.0.0.1:${port:-8080}; keepalive 32; }
+NGINX_EOF
+  [[ -n "$CERT" ]] && cert_covers "any.$DOMAIN" && https_sub=1
+  if [[ -n "$CERT" ]]; then http_server "$DOMAIN" redirect; else http_server "$DOMAIN" proxy; fi
+  if [[ $https_sub == 1 ]]; then http_server "*.$DOMAIN" redirect; else http_server "*.$DOMAIN" proxy; fi
+  [[ -z "$CERT" ]] || https_server "$DOMAIN *.$DOMAIN" "$CERT" "$KEY"
+}
+
+apply_nginx() {
+  local body old='' tmp
+  find_cert || true
+  body="$(render_nginx)" || return 1
+  tmp="$(mktemp "$ETC/nginx.XXXXXX")" || return 1
+  { printf '# tunneler-managed %s\n' "$(printf '%s\n' "$body" | sha256sum | cut -d' ' -f1)"; printf '%s\n' "$body"; } >"$tmp"
+  chmod 644 "$tmp"
+  if [[ -f "$NGINX_CONF" ]] && ! cmp -s "$tmp" "$NGINX_CONF"; then
+    backup "$NGINX_CONF"
+    old="$(mktemp "$ETC/nginx-old.XXXXXX")"; cp -p "$NGINX_CONF" "$old"
   fi
+  mv -f "$tmp" "$NGINX_CONF"
+  if ! nginx -t; then  # 다른 사이트까지 멈추지 않도록 되돌린다
+    if [[ -n "$old" ]]; then mv -f "$old" "$NGINX_CONF"; else mv -f "$NGINX_CONF" "$ETC/nginx.failed.conf"; fi
+    return 1
+  fi
+  [[ -z "$old" ]] || rm -f "$old"
+  systemctl enable nginx
+  systemctl reload-or-restart nginx
+}
 
-  if [[ "$NEED_CLEAN" == "Y" ]]; then
-    echo "$(trmsg "[FW] 감지: iptables/nft 꼬임(정책 DROP/REJECT). UFW 적용을 위해 정리합니다." "[FW] Detected conflicting iptables/nft policy (DROP/REJECT). Cleaning up before applying UFW.")"
+setup_nginx() {
+  if [[ -z "$DOMAIN" ]]; then
+    WARNINGS+=("$(t '도메인을 알 수 없어 nginx 설정을 건너뛰었습니다.' 'Skipped nginx because the domain is unknown.')|sudo dpkg-reconfigure tunneler-server")
+    return
+  fi
+  if ! nginx_conf_is_ours; then
+    ui_ok "$(t 'nginx - 직접 고친 설정을 그대로 사용' 'nginx - kept your customized config')"
+    return
+  fi
+  ui_step "$(t 'nginx 연결' 'nginx')" apply_nginx ||
+    WARNINGS+=("$(t 'nginx 설정을 적용하지 못해 이전 상태로 되돌렸습니다.' 'Could not apply the nginx config, so it was rolled back.')|sudo nginx -t")
+}
 
-    # nft policy drop 꼬임이면 flush ruleset (UFW가 다시 세팅)
-    if command -v nft >/dev/null 2>&1; then
-      if nft list ruleset 2>/dev/null | grep -q 'hook input priority filter; policy drop'; then
-        nft flush ruleset || true
-      fi
+request_cert() {
+  certbot certonly --webroot -w "$ACME" -d "$DOMAIN" -m "$TUN_LE_EMAIL" --agree-tos --non-interactive \
+    --keep-until-expiring --deploy-hook 'systemctl reload nginx' && apply_nginx
+}
+
+setup_https() {
+  [[ "${TUN_HTTPS:-N}" == Y ]] || return 0
+  nginx_conf_is_ours || return 0
+  if find_cert; then return 0; fi
+  if ! command -v certbot >/dev/null; then
+    WARNINGS+=("$(t 'certbot이 없어 HTTPS를 설정하지 못했습니다.' 'HTTPS was skipped because certbot is missing.')|sudo apt install certbot && sudo dpkg-reconfigure tunneler-server")
+  elif ! ui_step "$(t 'HTTPS 인증서 발급' 'HTTPS certificate')" request_cert; then
+    ui_note "$(t "$DOMAIN 이 이 서버를 가리키는지, 80 포트가 열려 있는지 확인하세요." "Check that $DOMAIN points to this server and port 80 is reachable.")"
+    WARNINGS+=("$(t 'HTTPS 없이 설치했습니다. DNS를 확인한 뒤 다시 설정하세요.' 'Installed without HTTPS. Check your DNS and configure again.')|sudo dpkg-reconfigure tunneler-server")
+  fi
+}
+
+# ===== 등록한 호스트명의 HTTPS =====
+registered_hosts() {  # '호스트명 기준이름' 또는 '호스트명 -'. 서비스 계정이 쓴 목록이므로 모양이 맞는 줄만 쓴다
+  [[ -f "$HOSTS_FILE" && ! -L "$HOSTS_FILE" ]] || return 0
+  local name='([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?'
+  head -c 131072 "$HOSTS_FILE" | grep -xE "(\*\.)?$name( $name)?" | awk -v main="$DOMAIN" '
+    { parent = $1; sub(/^[^.]*\./, "", parent)
+      group = ($2 != "" && ($2 == parent || $2 == $1)) ? $2 : "-"
+      if (length($1) <= 253 && $1 != main) print $1, group }' | sort -u | head -n 200
+}
+
+addresses() { getent ahosts "$1" 2>/dev/null | awk '{print $1}' | sort -u; }
+
+host_points_here() {  # 실패한 발급 시도는 횟수가 제한되므로 먼저 확인한다
+  local name body="$RANDOM$RANDOM$RANDOM" ok=1
+  name="check-$body"
+  install -d -m 0755 "$ACME/.well-known/acme-challenge"
+  printf '%s' "$body" >"$ACME/.well-known/acme-challenge/$name"
+  [[ "$(curl -s -m 8 --max-filesize 100 "http://$1/.well-known/acme-challenge/$name")" == "$body" ]] && ok=0
+  rm -f "$ACME/.well-known/acme-challenge/$name"
+  # 공유기 안쪽 서버는 자기 공인 주소로 접속하지 못할 수 있다. 대시보드와 같은 주소를 가리키면 맞는 것으로 본다
+  [[ $ok == 0 ]] || [[ -n "$(comm -12 <(addresses "$1") <(addresses "$DOMAIN"))" ]]
+}
+
+render_domains() {  # 호스트명마다 HTTPS_OF에 담긴 상태로 만든다
+  local host live
+  nginx_style
+  printf '# Tunneler가 관리합니다. 대시보드에서 경로를 바꾸면 다시 만들어집니다.\n'
+  for host in "${HOSTS[@]}"; do
+    live="/etc/letsencrypt/live/${LIVE_OF[$host]:-}"
+    case "${HTTPS_OF[$host]}" in
+      main) http_server "$host" redirect; https_server "$host" "$CERT" "$KEY" ;;
+      ok) http_server "$host" redirect; https_server "$host" "$live/fullchain.pem" "$live/privkey.pem" ;;
+      *) http_server "$host" proxy ;;
+    esac
+  done
+}
+
+apply_domains() {
+  local tmp old=''
+  tmp="$(mktemp "$ETC/domains.XXXXXX")" || return 1
+  render_domains >"$tmp"; chmod 644 "$tmp"
+  if cmp -s "$tmp" "$DOMAINS_CONF"; then rm -f "$tmp"; return 0; fi
+  if [[ -f "$DOMAINS_CONF" ]]; then old="$ETC/nginx-domains.old"; cp -p "$DOMAINS_CONF" "$old"; fi
+  mv -f "$tmp" "$DOMAINS_CONF"
+  if ! nginx -t; then
+    if [[ -n "$old" ]]; then mv -f "$old" "$DOMAINS_CONF"; else rm -f "$DOMAINS_CONF"; fi
+    return 1
+  fi
+  rm -f "$ETC/nginx-domains.old"
+  systemctl reload-or-restart nginx
+}
+
+write_hosts_status() {
+  local host tmp sep=''
+  install -d -m 0755 "$ACME"
+  tmp="$(mktemp "$ACME/status.XXXXXX")" || return 1
+  { printf '{'; for host in "${HOSTS[@]}"; do printf '%s"%s":"%s"' "$sep" "$host" "${HTTPS_OF[$host]/main/ok}"; sep=,; done; printf '}\n'; } >"$tmp"
+  chmod 644 "$tmp"; mv -f "$tmp" "$HOSTS_STATUS"
+}
+
+sync_until_settled() {  # systemd는 작업이 도는 동안 바뀐 목록을 알려 주지 않는다
+  local before code=0
+  for _ in {1..20}; do
+    before="$(cksum "$HOSTS_FILE" 2>/dev/null)"
+    sync_domains || code=$?
+    [[ "$(cksum "$HOSTS_FILE" 2>/dev/null)" != "$before" ]] || break
+  done
+  return "$code"
+}
+
+has_cert() {  # 곧 만료될 인증서는 없는 것으로 보고 새로 받는다 (이 작업은 매시간 돈다)
+  local live="/etc/letsencrypt/live/$1"
+  [[ -s "$live/privkey.pem" ]] && openssl x509 -in "$live/fullchain.pem" -noout -checkend 7200 >/dev/null 2>&1
+}
+
+issue_by_http() {  # 호스트명 하나
+  certbot certonly --webroot -w "$ACME" -d "$1" --cert-name "$1" --non-interactive --agree-tos \
+    --keep-until-expiring --deploy-hook 'systemctl reload nginx'
+}
+
+issue_by_dns() {  # 기준 이름과 그 아래 이름 전부. 연결된 Cloudflare로 도메인 소유를 증명한다
+  local hook="$APP/.venv/bin/python $APP/cloudflare.py" old=()
+  [[ "$(certbot --help manual 2>/dev/null)" != *--manual-public-ip-logging-ok* ]] || old=(--manual-public-ip-logging-ok)
+  certbot certonly --manual --preferred-challenges dns -d "$1" -d "*.$1" --cert-name "_$1" --non-interactive --agree-tos \
+    --manual-auth-hook "$hook dns-auth $DATA/cloudflare.json" --manual-cleanup-hook "$hook dns-cleanup $DATA/cloudflare.json" \
+    "${old[@]}" --keep-until-expiring --deploy-hook 'systemctl reload nginx'
+}
+
+sync_domains() {
+  local host other group name record tries next last now retry
+  declare -gA HTTPS_OF=() LIVE_OF=() GROUP_OF=()
+  local -A used=()
+  exec 9>"$ETC/domains.lock"; flock 9 || return 1
+  DOMAIN="$(env_get "$ENV_FILE" BASE_DOMAIN)"
+  [[ -n "$DOMAIN" ]] && command -v nginx >/dev/null || return 0
+  grep -q '^upstream tunneler_app ' "$NGINX_CONF" 2>/dev/null || { echo "nginx is not managed by Tunneler"; return 0; }
+  install -d -m 0700 "$DOMAINS_DIR"
+  find_cert || true
+  HOSTS=()
+  while read -r host group; do
+    # Cloudflare에 연결하지 않은 와일드카드는 받아 둔 인증서가 있을 때만 맡는다
+    [[ "$group" != - || "$host" != \** ]] || has_cert "_${host#*.}" || continue
+    HOSTS+=("$host"); [[ "$group" == - ]] || GROUP_OF[$host]="$group"
+  done < <(registered_hosts)
+  # 대시보드에서 다시 시도를 누르면 번호가 바뀐다. 기다리던 시간을 없앤다
+  retry="$(sed -nE 's/^#retry ([0-9]{1,12})$/\1/p' "$HOSTS_FILE" 2>/dev/null | tail -n 1)"
+  if [[ -n "$retry" && "$retry" != "$(cat "$ETC/domains.retry" 2>/dev/null)" ]]; then
+    printf '%s\n' "$retry" >"$ETC/domains.retry"
+    while IFS= read -r record; do : >"$record"; done < <(find "$DOMAINS_DIR" -type f -size +0)
+  fi
+  now="$(date +%s)"
+  for host in "${HOSTS[@]}"; do
+    group="${GROUP_OF[$host]:-}"
+    if [[ -n "$CERT" ]] && cert_covers "${host/#\*/any}"; then HTTPS_OF[$host]=main; continue; fi
+    for name in "_$host" "_${host#*.}" "$host"; do  # 연결을 해제해도 받아 둔 인증서는 만료될 때까지 쓴다
+      has_cert "$name" || continue
+      HTTPS_OF[$host]=ok LIVE_OF[$host]="$name" used[$name]=1
+      touch "$DOMAINS_DIR/$name"
+      break
+    done
+    [[ -z "${HTTPS_OF[$host]:-}" ]] || continue
+    # 설치할 때 HTTPS를 고르지 않았다면(약관에 동의한 계정이 없으면) 대신 발급받지 않는다
+    if ! command -v certbot >/dev/null || ! compgen -G '/etc/letsencrypt/accounts/*/*/*/regr.json' >/dev/null; then HTTPS_OF[$host]=off
+    else HTTPS_OF[$host]=pending; fi
+  done
+  apply_domains || { echo "nginx rejected the hostname config"; return 1; }
+  write_hosts_status
+  for host in "${HOSTS[@]}"; do
+    [[ "${HTTPS_OF[$host]}" == pending ]] || continue
+    group="${GROUP_OF[$host]:-}"
+    name="${group:+_}${group:-$host}"
+    record="$DOMAINS_DIR/$name"
+    used[$name]=1
+    read -r tries next last < <(cat "$record" 2>/dev/null; echo) || true
+    tries="${tries:-0}"
+    if ((now < ${next:-0})); then HTTPS_OF[$host]="${last:-failed}"; continue; fi
+    if [[ -z "$group" ]] && ! host_points_here "$host"; then
+      HTTPS_OF[$host]=dns  # 인증기관에 묻기 전이라 횟수 제한과 상관없다. 매시간 다시 확인한다
+    elif if [[ -n "$group" ]]; then issue_by_dns "$group"; else issue_by_http "$host"; fi; then
+      : >"$record"
+      for other in "${HOSTS[@]}"; do  # 같은 인증서를 쓰는 이름을 한꺼번에 켠다
+        [[ "${HTTPS_OF[$other]}" == pending ]] || continue
+        [[ "$other" == "$host" || ( -n "$group" && "${GROUP_OF[$other]:-}" == "$group" ) ]] || continue
+        HTTPS_OF[$other]=ok LIVE_OF[$other]="$name"
+      done
+      apply_domains || true
+    else
+      HTTPS_OF[$host]=failed
+      printf '%s %s failed\n' "$((tries + 1))" "$((now + (tries < 4 ? 3600 << tries : 86400)))" >"$record"
     fi
+    write_hosts_status
+  done
+  write_hosts_status
+  # 한 달 넘게 쓰지 않은 인증서는 갱신하지 않도록 지운다
+  while IFS= read -r record; do
+    name="${record##*/}"
+    [[ -z "${used[$name]:-}" ]] || continue
+    [[ ! -d "/etc/letsencrypt/live/$name" ]] || certbot delete --non-interactive --cert-name "$name" || continue
+    rm -f "$record"
+  done < <(find "$DOMAINS_DIR" -type f -mtime +30)
+  return 0
+}
 
-    # iptables 쪽 꼬임 정리 (iptables-nft 환경에서도 효과)
-    if command -v iptables >/dev/null 2>&1; then
-      iptables -F || true
-      iptables -X || true
-      iptables -t nat -F || true
-      iptables -t nat -X || true
-      iptables -t mangle -F || true
-      iptables -t mangle -X || true
-      iptables -P INPUT ACCEPT || true
-      iptables -P FORWARD ACCEPT || true
-      iptables -P OUTPUT ACCEPT || true
-    fi
+# ===== 방화벽: 기존 규칙은 지우지 않고 필요한 포트만 추가한다 =====
+fw_wanted() {
+  printf '80/tcp\n443/tcp\n%s/tcp\n%s/udp\n' "$(env_get "$ENV_FILE" TCP_PORT_RANGE | tr - :)" \
+    "$(env_get "$ENV_FILE" UDP_PORT_RANGE | tr - :)"
+  if [[ "$(env_get "$ENV_FILE" TURN_ENABLED)" == 1 ]]; then
+    local port tls
+    port="$(env_get "$ENV_FILE" TURN_PORT)" tls="$(env_get "$ENV_FILE" TURN_TLS_PORT)"
+    printf '%s/tcp\n%s/udp\n%s/tcp\n%s/udp\n' "$port" "$port" "$tls" "$(env_get "$ENV_FILE" TURN_RELAY_RANGE | tr - :)"
+  fi
+}
+
+fw_persist() { ! command -v netfilter-persistent >/dev/null || netfilter-persistent save; }
+
+fw_remove() {  # 이 스크립트가 추가한 규칙만 회수한다
+  [[ -f "$FW_RECORD" ]] || return 0
+  local tool rule ipt=0
+  while read -r tool rule; do
+    [[ "$rule" =~ ^[0-9]+(:[0-9]+)?/(tcp|udp)$ ]] || continue
+    case "$tool" in
+      ufw) ufw delete allow "$rule" ;;
+      iptables|ip6tables)
+        "$tool" -D INPUT -p "${rule#*/}" --dport "${rule%/*}" -m comment --comment tunneler -j ACCEPT; ipt=1 ;;
+    esac
+  done <"$FW_RECORD"
+  rm -f "$FW_RECORD"
+  [[ $ipt == 0 ]] || fw_persist
+}
+
+fw_open() {
+  local rule tool added
+  fw_remove
+  if command -v ufw >/dev/null && [[ "$(LC_ALL=C ufw status)" == 'Status: active'* ]]; then
+    added="$(ufw show added)"
+    while read -r rule; do
+      grep -qE "^ufw allow $rule( |\$)" <<<"$added" && continue
+      ufw allow "$rule" comment tunneler && echo "ufw $rule" >>"$FW_RECORD"
+    done < <(fw_wanted)
+    return 0
+  fi
+  for tool in iptables ip6tables; do
+    command -v "$tool" >/dev/null || continue
+    # 기본 정책이나 규칙으로 막고 있을 때만 추가한다 (Oracle Cloud 이미지 등)
+    grep -qE '^-P INPUT DROP|-j (REJECT|DROP)' <<<"$("$tool" -S INPUT 2>/dev/null)" || continue
+    while read -r rule; do
+      "$tool" -C INPUT -p "${rule#*/}" --dport "${rule%/*}" -m comment --comment tunneler -j ACCEPT 2>/dev/null && continue
+      "$tool" -I INPUT 1 -p "${rule#*/}" --dport "${rule%/*}" -m comment --comment tunneler -j ACCEPT &&
+        echo "$tool $rule" >>"$FW_RECORD"
+    done < <(fw_wanted)
+  done
+  [[ ! -f "$FW_RECORD" ]] || fw_persist
+  return 0
+}
+
+# ===== TURN =====
+copy_cert() {  # certbot의 개인 키는 root만 읽을 수 있어 서비스 계정용 사본을 둔다
+  DOMAIN="$(env_get "$ENV_FILE" TURN_HOST)"
+  [[ -n "$DOMAIN" ]] || DOMAIN="$(env_get "$ENV_FILE" BASE_DOMAIN)"
+  find_cert || return 1
+  install -d -o root -g "$SERVICE_USER" -m 0750 "$TLS_DIR" || return 1
+  install -o root -g "$SERVICE_USER" -m 0640 "$KEY" "$TLS_DIR/privkey.pem" &&
+    install -o root -g "$SERVICE_USER" -m 0640 "$CERT" "$TLS_DIR/fullchain.pem"
+}
+
+write_cert_hook() {  # 인증서가 갱신되면 사본도 바꾼다. 서버가 알아채고 coturn에 다시 읽힌다
+  install -d -m 0755 "$(dirname "$CERT_HOOK")" || return 1
+  printf '#!/bin/sh\n# Tunneler가 관리합니다\n[ ! -x %s/setup_full.sh ] || %s/setup_full.sh --renew-cert\n' "$APP" "$APP" >"$CERT_HOOK"
+  chmod 755 "$CERT_HOOK"
+}
+
+coturn_untouched() {  # 배포판 coturn이 설치된 그대로인지 (사용자가 쓰는 coturn은 건드리지 않는다)
+  local want
+  want="$(dpkg-query -W -f '${Conffiles}\n' coturn 2>/dev/null | awk '$1 == "/etc/turnserver.conf" {print $2}')"
+  [[ -n "$want" && "$(md5sum /etc/turnserver.conf 2>/dev/null | cut -d' ' -f1)" == "$want" ]]
+}
+
+install_coturn() {
+  command -v turnserver >/dev/null && return 0
+  apt-get update -q; DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends coturn
+}
+
+stop_default_coturn() { ! coturn_untouched || systemctl disable --now coturn || true; }
+
+save_turn() {
+  env_write "$ENV_FILE" TURN_ENABLED 1 && env_write "$ENV_FILE" TURN_PORT 3478 && env_write "$ENV_FILE" TURN_TLS_PORT 5349 || return 1
+  [[ -n "$(env_get "$ENV_FILE" TURN_RELAY_RANGE)" ]] || env_write "$ENV_FILE" TURN_RELAY_RANGE 49160-50159 || return 1
+  [[ -z "$TURN_HOST" ]] || env_write "$ENV_FILE" TURN_HOST "$TURN_HOST" || return 1
+  [[ -z "$TURN_EXTERNAL_IP" ]] || env_write "$ENV_FILE" TURN_EXTERNAL_IP "$TURN_EXTERNAL_IP" || return 1
+  env_write "$ENV_FILE" TURN_TLS_CERT "$TLS_DIR/fullchain.pem" && env_write "$ENV_FILE" TURN_TLS_KEY "$TLS_DIR/privkey.pem"
+}
+
+turn_enable() {
+  TURN_HOST='' TURN_EXTERNAL_IP=''
+  while (($#)); do
+    case "$1" in
+      --host) TURN_HOST="${2:-}"; shift 2 || die "--host <name>"; [[ "$TURN_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || die "--host <name>" ;;
+      --external-ip) TURN_EXTERNAL_IP="${2:-}"; shift 2 || die "--external-ip <IP>"; python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$TURN_EXTERNAL_IP" 2>/dev/null || die "--external-ip <IPv4>" ;;
+      *) die "$(t "알 수 없는 옵션입니다: $1" "Unknown option: $1")" ;;
+    esac
+  done
+  [[ -f "$ENV_FILE" ]] || die "$(t '먼저 서버를 설정하세요: sudo dpkg-reconfigure tunneler-server' 'Configure the server first: sudo dpkg-reconfigure tunneler-server')"
+  ui_title "Tunneler TURN" "$VERSION"
+  ui_step "$(t '중계 프로그램(coturn) 설치' 'Relay program (coturn)')" install_coturn || die "$(t 'coturn을 설치하지 못했습니다.' 'Could not install coturn.')"
+  ui_step "$(t '설정 저장' 'Configuration')" save_turn || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
+  stop_default_coturn >>"$SETUP_LOG" 2>&1
+  if copy_cert >>"$SETUP_LOG" 2>&1; then
+    write_cert_hook && ui_ok "$(t 'TLS 인증서 연결' 'TLS certificate')"
   else
-    echo "$(trmsg "[FW] iptables/nft 심각한 꼬임 미감지: flush 생략" "[FW] No severe iptables/nft conflict detected: skipping flush")"
+    ui_warn "$(t '인증서가 없어 TLS 없이 켭니다' 'No certificate, so TLS stays off')"
   fi
+  if [[ "$(env_get "$SETUP_CONF" FIREWALL)" != N ]]; then ui_step "$(t '방화벽 포트 허용' 'Firewall ports')" fw_open; fi
+  ui_step "$(t '서비스 다시 시작' 'Restart the service')" start_service || die "$(t '서비스가 시작되지 않았습니다.' 'The service did not start.')"
+  ui_rule
+  printf '  %s%s%s\n\n' "$C_BOLD" "$(t 'TURN 서버를 켰습니다. 대시보드의 TURN에서 키를 만드세요.' 'The TURN server is on. Create a key under TURN in the dashboard.')" "$C_OFF"
+  ui_field "$(t '열어 둘 포트' 'Ports to allow')" "TCP 3478, 5349 / UDP 3478, $(env_get "$ENV_FILE" TURN_RELAY_RANGE)"
+  ui_note "$(t '클라우드 서버라면 보안 그룹에서도 이 포트를 허용하세요.' 'On a cloud server, allow these in its security group too.')"
+  ui_note "$(t '도메인에 CDN이나 프록시를 쓴다면 프록시를 거치지 않는 이름을 --host로 지정하세요.' 'If the domain is behind a CDN or proxy, give a name that is not proxied with --host.')"
+  printf '\n'
+}
 
-  # 3) UFW를 "UFW만" 상태로 재구성
-  ufw --force reset || true
-  ufw default deny incoming || true
-  ufw default allow outgoing || true
+turn_disable() {
+  ui_title "Tunneler TURN" "$VERSION"
+  env_write "$ENV_FILE" TURN_ENABLED 0 || exit 1
+  rm -f "$CERT_HOOK"; rm -rf "$TLS_DIR"
+  if [[ "$(env_get "$SETUP_CONF" FIREWALL)" != N ]]; then ui_step "$(t '방화벽 포트 회수' 'Firewall ports')" fw_open; fi
+  ui_step "$(t '서비스 다시 시작' 'Restart the service')" start_service
+  ui_ok "$(t 'TURN 서버를 껐습니다. 키는 그대로 남아 있습니다.' 'The TURN server is off. Your keys are kept.')"
+}
 
-  # 원격이면 SSH는 필수
-  ufw allow 22/tcp || true
+# ===== 실행 =====
+case "${1:-}" in
+  --remove-firewall) fw_remove >>"$SETUP_LOG" 2>&1; exit 0 ;;
+  --renew-cert) copy_cert; exit 0 ;;
+  --sync-domains) sync_until_settled 2>&1 | tee -a "$SETUP_LOG"; exit "${PIPESTATUS[0]}" ;;
+  --turn-enable) shift; turn_enable "$@"; exit 0 ;;
+  --turn-disable) turn_disable; exit 0 ;;
+esac
 
-  # 요구 포트 오픈
-  ufw allow 80/tcp || true
-  ufw allow 443/tcp || true
-  ufw allow "${APP_PORT}/tcp" || true
-  ufw allow "${TCP_START}:${TCP_END}/tcp" || true
-  ufw allow "${UDP_START}:${UDP_END}/udp" || true
-
-  ufw --force enable || true
-  ufw reload || true
-
-  echo "[FW] UFW status:"
-  ufw status verbose || true
+ui_title "Tunneler Server" "$VERSION"
+ui_step "$(t '계정과 폴더 준비' 'Account and folders')" prepare_system || die "$(t '시스템 준비에 실패했습니다.' 'Could not prepare the system.')"
+ui_step "$(t 'Python 환경 준비' 'Python environment')" prepare_venv "$APP" ||
+  die "$(t '필요한 Python 패키지를 설치하지 못했습니다. 인터넷 연결을 확인한 뒤 "sudo dpkg --configure -a"로 다시 시도하세요.' \
+          'Could not install the Python packages. Check the internet connection and retry with "sudo dpkg --configure -a".')"
+if [[ $MODE != upgrade ]]; then
+  ui_step "$(t '설정 저장' 'Configuration')" "save_$MODE" || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
 fi
+chmod 600 "$ENV_FILE"
 
-# ===== HTTPS(선택) =====
-# - USE_LE=Y면 이메일은 필수(위에서 이미 검증)
-# - certbot 없으면 설치하지 않고 경고만 (dpkg lock 방지)
-if [[ "${USE_LE^^}" == "Y" ]]; then
-  if ! command -v certbot >/dev/null 2>&1; then
-    echo "$(trmsg "[WARN] certbot이 설치되어 있지 않습니다. HTTPS 자동 설정을 건너뜁니다." "[WARN] certbot is not installed. Skipping automatic HTTPS setup.")"
-    echo "$(trmsg "       (권장) sudo apt install certbot python3-certbot-nginx" "       Recommended: sudo apt install certbot python3-certbot-nginx")"
-  else
-    echo "$(trmsg "[LE] 사전 점검: nginx 80 리스닝 확인" "[LE] Pre-check: verifying nginx is listening on port 80")"
-    if ! ss -lntp | grep -q ':80 '; then
-      echo "$(trmsg "[ERROR] nginx가 80 포트를 리슨하지 않습니다. certbot을 진행할 수 없습니다." "[ERROR] nginx is not listening on port 80. certbot cannot continue.")"
-      exit 1
-    fi
+DOMAIN="$(env_get "$ENV_FILE" BASE_DOMAIN)"
+[[ $MODE == upgrade ]] || env_write "$SETUP_CONF" FIREWALL "${TUN_FIREWALL:-Y}"
+# 업데이트 때는 방화벽을 건드리지 않는다. 패키지를 지웠다가 다시 설치했을 때만 회수한 규칙을 되돌린다
+OPEN_FIREWALL=N
+if [[ $MODE != upgrade || ! -f "$UNIT" ]]; then OPEN_FIREWALL="$(env_get "$SETUP_CONF" FIREWALL)"; fi
 
-    certbot --nginx \
-      -d "${DOMAIN}" \
-      -m "${LE_EMAIL}" \
-      --agree-tos \
-      --non-interactive \
-      --redirect || true
-
-    systemctl reload nginx || true
-  fi
+ui_step "$(t '서비스 시작' 'Service')" start_service ||
+  { ui_log_tail 12; WARNINGS+=("$(t '서비스가 응답하지 않습니다.' 'The service is not responding.')|sudo journalctl -u tunneler-server -n 50"); }
+if [[ $OPEN_FIREWALL == Y ]]; then
+  ui_step "$(t '방화벽 포트 허용' 'Firewall ports')" fw_open || true
 fi
+setup_nginx
+setup_https
+systemctl start --no-block tunneler-domains.service >>"$SETUP_LOG" 2>&1 || true
+ui_rule
 
-# ===== 헬스 체크 =====
-echo "$(trmsg "[CHECK] 백엔드 헬스 확인..." "[CHECK] Verifying backend health...")"
-if curl -fsS "http://127.0.0.1:${APP_PORT}/login" >/dev/null 2>&1; then
-  echo "$(trmsg "[OK] 백엔드 응답 정상" "[OK] Backend responded successfully")"
-else
-  echo "$(trmsg "[WARN] 백엔드 200 응답 없음. 다음을 확인:" "[WARN] Backend did not return HTTP 200. Check the following:")"
-  echo "  - systemctl status tunneler-server -l"
-  echo "  - journalctl -u tunneler-server -n 200"
+SCHEME=http
+[[ -n "$DOMAIN" ]] && find_cert && SCHEME=https
+case "$MODE" in
+  upgrade) printf '  %s%s%s\n\n' "$C_BOLD" "$(t '업데이트가 끝났습니다. 설정과 터널은 그대로입니다.' 'Updated. Your settings and tunnels are unchanged.')" "$C_OFF" ;;
+  *) printf '  %s%s%s\n\n' "$C_BOLD" "$(t '서버가 준비되었습니다.' 'Your server is ready.')" "$C_OFF" ;;
+esac
+[[ -z "$DOMAIN" ]] || ui_field "$(t '대시보드' 'Dashboard')" "$SCHEME://$DOMAIN/dashboard"
+ui_field "$(t '관리자' 'Admin')" "$(env_get "$ENV_FILE" ADMIN_USERNAME)"
+ui_field "$(t '설정 변경' 'Reconfigure')" "sudo dpkg-reconfigure tunneler-server"
+if [[ $MODE == fresh ]]; then
+  ui_field "$(t '열어 둘 포트' 'Ports to allow')" "TCP 80, 443, $(env_get "$ENV_FILE" TCP_PORT_RANGE) / UDP $(env_get "$ENV_FILE" UDP_PORT_RANGE)"
+  ui_note "$(t '클라우드 서버라면 보안 그룹에서도 이 포트를 허용하세요.' 'On a cloud server, allow these in its security group too.')"
+  printf '\n'
+  ui_note "$(t '이제 대시보드에서 터널을 만드세요. 다른 컴퓨터를 연결하는 명령이 나옵니다.' 'Now create a tunnel in the dashboard. It gives you the command that connects another computer.')"
 fi
-
-echo "$(trmsg "=== Tunneler 서버 세팅 완료 ===" "=== Tunneler Server Setup Complete ===")"
-echo "$(trmsg "- 관리자 대시보드: http://${DOMAIN}/dashboard (또는 https) 로 접속하십시오." "- Admin dashboard: open http://${DOMAIN}/dashboard (or https).")"
-echo "$(trmsg "- 클라이언트 터널 접속 URI : ${DOMAIN}" "- Client tunnel endpoint: ${DOMAIN}")"
+if ((${#WARNINGS[@]})); then
+  printf '\n'
+  for item in "${WARNINGS[@]}"; do
+    ui_warn "${item%%|*}"
+    [[ -z "${item#*|}" ]] || ui_note "${item#*|}"
+  done
+fi
+printf '\n'
+exit 0

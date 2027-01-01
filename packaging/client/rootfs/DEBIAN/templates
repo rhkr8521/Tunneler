@@ -1,36 +1,33 @@
-Template: tunneler-client/server_url
-Type: string
-Default: example.com
-Description: Tunneler server address (domain or IP)
-Description-ko.UTF-8: Tunneler 서버 주소 (도메인 또는 IP)
+Template: tunneler-client/title
+Type: title
+Description: Tunneler Client setup
+Description-ko.UTF-8: Tunneler 클라이언트 설정
 
-Template: tunneler-client/use_ssl
-Type: boolean
-Default: false
-Description: Use SSL (HTTPS/WSS)?
-Description-ko.UTF-8: SSL(HTTPS/WSS)을 사용합니까?
+Template: tunneler-client/tunnel_token
+Type: password
+Description: Tunnel token:
+ Create a tunnel in the dashboard and paste its token here. It starts with
+ "eyJ". Hostnames and ports are added in the dashboard afterwards.
+ .
+ Leave it empty to install now and connect later.
+Description-ko.UTF-8: 터널 토큰:
+ 대시보드에서 터널을 만들고 그 토큰을 붙여 넣으세요. "eyJ"로 시작합니다.
+ 공개할 웹 주소와 포트는 연결한 뒤 대시보드에서 추가합니다.
+ .
+ 비워 두면 설치만 하고 나중에 연결할 수 있습니다.
 
-Template: tunneler-client/subdomain
-Type: string
-Description: Subdomain to use (for example: mybox)
-Description-ko.UTF-8: 사용할 서브도메인 (예: mybox)
+Template: tunneler-client/tunnel_token_keep
+Type: password
+Description: New tunnel token:
+ Leave this empty to keep the current token.
+Description-ko.UTF-8: 새 터널 토큰:
+ 지금 토큰을 그대로 쓰려면 비워 두세요.
 
-Template: tunneler-client/token
-Type: string
-Description: Authentication token (leave empty if unused)
-Description-ko.UTF-8: 인증 토큰 (없으면 비워두세요)
-
-Template: tunneler-client/http_base
-Type: string
-Description: Local HTTP base (for example: http://127.0.0.1:8000, leave empty if unused)
-Description-ko.UTF-8: 로컬 HTTP 베이스 (예: http://127.0.0.1:8000, 없으면 비워두세요)
-
-Template: tunneler-client/tcp_maps
-Type: string
-Description: TCP mappings (for example: ssh=127.0.0.1:22,db=127.0.0.1:5432)
-Description-ko.UTF-8: TCP 매핑 (예: ssh=127.0.0.1:22,db=127.0.0.1:5432)
-
-Template: tunneler-client/udp_maps
-Type: string
-Description: UDP mappings (for example: dns=127.0.0.1:53)
-Description-ko.UTF-8: UDP 매핑 (예: dns=127.0.0.1:53)
+Template: tunneler-client/err_token
+Type: error
+Description: That token is not valid
+ A tunnel token starts with "eyJ" and is more than 60 characters long. Copy all
+ of it from the dashboard.
+Description-ko.UTF-8: 토큰이 올바르지 않습니다
+ 터널 토큰은 "eyJ"로 시작하고 60자가 넘습니다. 대시보드에서 전체를 다시
+ 복사하세요.

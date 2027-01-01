@@ -2,556 +2,969 @@
 # -*- coding: utf-8 -*-
 """
 Tunneler Client
-- 제어/데이터 채널: WebSocket
-- 기능:
-  * TCP 터널: server의 할당 포트 <-> local name=HOST:PORT
-  * UDP 터널: server의 flow_id <-> local name=HOST:PORT (flow별 소켓)
-  * HTTP 프록시: HTTP_BASE가 있으면 / (대시보드/서브도메인용) 요청을 로컬로 프록시
-- 인자:
-  client.py WS_URL SUBDOMAIN TOKEN [--http URL] [--tcp name=host:port]* [--udp name=host:port]*
-  예) python client.py ws://example.com/_ws mybox SECRET \
-        --tcp ssh=127.0.0.1:22 --udp dns=127.0.0.1:53 --http http://127.0.0.1:8080
+
+  공개할 주소와 포트는 대시보드에서 등록한다. 여기서는 토큰만 쓴다
+    client.py run --token TOKEN [--connections 4]
+
+  설치된 서비스 (설정 파일 또는 환경 변수의 TUNNEL_TOKEN을 사용한다)
+    client.py service [--env-file PATH] [--log-file PATH]
+
+  비공개 네트워크 접속
+    client.py access login|tcp|socks ...
+
+--token을 생략하거나 '-'를 쓰면 환경 변수 TUNNEL_TOKEN을 사용한다 (프로세스 목록에 토큰이 보이지 않는다).
 """
+from __future__ import annotations
+
 import asyncio
 import base64
 import contextlib
+import getpass
 import json
 import os
+import platform
+import random
+import re
 import signal
+import socket
+import ssl
 import sys
-from typing import Dict, Optional, Tuple
+import uuid
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import aiohttp
+from yarl import URL
 
 APP_NAME = "tunneler-client"
 
+F_TCP_DATA, F_TCP_EOF, F_UDP_DATA, F_WINDOW = 1, 2, 3, 4
+F_HTTP_REQ, F_HTTP_REQ_END, F_HTTP_RES, F_HTTP_RES_END = 5, 6, 7, 8
+CHUNK = 64 * 1024
+RECV_WINDOW = 2 * 1024 * 1024
+WS_MAX_MSG = 96 * 1024 * 1024
+CONNECT_TIMEOUT = 10
+MAX_BACKOFF = 30.0
+DRAIN_SECONDS = float(os.environ.get("GRACE_PERIOD") or 5)  # 종료할 때 진행 중인 통신을 기다리는 시간(초)
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+              "host"}
+
+
 def app_version(default: str = "dev") -> str:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.getenv("TUNNELER_VERSION_FILE", "").strip(),
-        os.path.join(base_dir, "VERSION"),
-    ]
-    for candidate in candidates:
-        if not candidate:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.getenv("TUNNELER_VERSION_FILE", "").strip(), os.path.join(here, "VERSION")):
+        if not path:
             continue
-        try:
-            with open(candidate, "r", encoding="utf-8") as f:
+        with contextlib.suppress(OSError):
+            with open(path, "r", encoding="utf-8") as f:
                 value = f.read().strip()
             if value:
                 return value
-        except Exception:
-            continue
     return default
+
 
 APP_VERSION = app_version()
 
 
-def usage():
-    print("Usage: client.py WS_URL SUBDOMAIN TOKEN [--http URL] [--tcp name=host:port]* [--udp name=host:port]*")
-    sys.exit(1)
+def log(message: str) -> None:
+    print(message, flush=True)
 
 
-def b64e(b: bytes) -> str:
-    return base64.b64encode(b).decode("ascii")
+_tasks: Set[asyncio.Task] = set()
 
 
-def b64d(s: str) -> bytes:
-    return base64.b64decode(s.encode("ascii"))
+def spawn(coro) -> asyncio.Task:
+    task = asyncio.get_running_loop().create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
 
 
-class TCPMap:
-    def __init__(self, name: str, host: str, port: int):
-        self.name = name
-        self.host = host
-        self.port = port
-
-
-class UDPFlow:
-    def __init__(self, name: str, sock: asyncio.DatagramTransport):
-        self.name = name
-        self.sock = sock
-
-
-class UDPMap:
-    def __init__(self, name: str, host: str, port: int):
-        self.name = name
-        self.host = host
-        self.port = port
-        self.flows: Dict[str, UDPFlow] = {}
-
-
-async def open_udp_flow(loop: asyncio.AbstractEventLoop, target_host: str, target_port: int, on_recv):
-    class CliUDP(asyncio.DatagramProtocol):
-        def connection_made(self, transport: asyncio.DatagramTransport):
-            self.transport = transport
-
-        def datagram_received(self, data: bytes, addr):
-            asyncio.create_task(on_recv(data))
-
-        def error_received(self, exc):
-            pass
-
-    transport, _ = await loop.create_datagram_endpoint(
-        lambda: CliUDP(),
-        remote_addr=(target_host, target_port),
-    )
-    return transport
-
-
-def normalize_mapping_payload(raw: dict) -> Optional[dict]:
-    if not isinstance(raw, dict):
-        return None
-    name = (raw.get("name") or "").strip()
-    host = (raw.get("host") or "").strip()
-    port = int(raw.get("port") or 0)
-    remote_port = int(raw.get("remote_port") or 0)
-    if not name or not host or port <= 0 or port > 65535:
-        return None
-    return {"name": name, "host": host, "port": port, "remote_port": remote_port}
-
-
-def registration_issue_message(issue: str) -> str:
-    messages = {
-        "missing_name": "이름이 비어 있습니다.",
-        "invalid_name": "이름은 영문/숫자/밑줄만 사용할 수 있고 숫자로 시작할 수 없습니다.",
-        "duplicate_name": "같은 이름이 중복되어 있습니다.",
-    }
-    return messages.get(issue, issue or "알 수 없는 오류")
-
-
-def print_registration_failure(payload: dict):
-    reason = str(payload.get("reason") or "register_failed")
-    message = str(payload.get("message") or reason)
-    if message and message != reason:
-        print(f"[ERR] register failed: {message} ({reason})")
-    else:
-        print(f"[ERR] register failed: {reason}")
-    details = payload.get("details") or {}
-    if "subdomain" in details:
-        subdomain = str(details.get("subdomain") or "").strip() or "(empty)"
-        print(f"  - subdomain: {subdomain}")
-    for proto in ("tcp", "udp"):
-        for item in details.get(proto) or []:
-            name = str(item.get("name") or "").strip() or "(empty)"
-            issue = registration_issue_message(str(item.get("issue") or ""))
-            print(f"  - {proto.upper()} {name}: {issue}")
-
-
-async def cleanup_runtime(
-    tcp_streams: Dict[str, Tuple[asyncio.StreamReader, asyncio.StreamWriter]],
-    udp_groups: Tuple[Dict[str, UDPMap], ...],
-):
-    for _, writer in list(tcp_streams.values()):
-        with contextlib.suppress(Exception):
-            writer.close()
-        with contextlib.suppress(Exception):
-            await writer.wait_closed()
-    tcp_streams.clear()
-
-    for udp_map in udp_groups:
-        for mapping in udp_map.values():
-            for flow in list(mapping.flows.values()):
-                with contextlib.suppress(Exception):
-                    flow.sock.close()
-            mapping.flows.clear()
-
-
-async def run_client(
-    ws_url: str,
-    subdomain: str,
-    token: str,
-    http_base: Optional[str],
-    tcp_map: Dict[str, TCPMap],
-    udp_map: Dict[str, UDPMap],
-):
-    backoff = 1.0
-    stop_event = asyncio.Event()
-    hold_mode = False
-    restart_requested = False
-
-    def handle_sig():
-        stop_event.set()
-
+def sid_bytes(value: Any) -> bytes:
     try:
-        loop = asyncio.get_running_loop()
-        loop.add_signal_handler(signal.SIGINT, handle_sig)
-        loop.add_signal_handler(signal.SIGTERM, handle_sig)
-    except NotImplementedError:
+        return uuid.UUID(str(value)).bytes
+    except ValueError:
+        return b""
+
+
+class StreamClosed(Exception):
+    pass
+
+
+EOF, CLOSE = object(), object()
+
+
+class Inbox:
+    """서버가 보낸 데이터를 로컬 서비스의 소비 속도에 맞춰 넘겨주는 버퍼."""
+
+    def __init__(self) -> None:
+        self.items: Deque[Any] = deque()
+        self._ready = asyncio.Event()
+
+    def put(self, item: Any) -> None:
+        self.items.append(item)
+        self._ready.set()
+
+    async def get(self) -> Any:
+        while not self.items:
+            self._ready.clear()
+            await self._ready.wait()
+        return self.items.popleft()
+
+class RawFeed:
+    """업그레이드된 HTTP 연결의 원시 바이트. aiohttp가 파서 대신 이 객체에 데이터를 넘긴다."""
+
+    HIGH = 256 * 1024
+
+    def __init__(self, protocol: Any):
+        self.protocol, self.paused, self.ended = protocol, False, False
+        self.buffer = bytearray()
+        self._ready = asyncio.Event()
+
+    def feed_data(self, data: bytes) -> Tuple[bool, bytes]:
+        self.buffer += data
+        self._ready.set()
+        if len(self.buffer) > self.HIGH and not self.paused:
+            self.paused = True
+            self.protocol.pause_reading()
+        return False, b""
+
+    def feed_eof(self, *_: Any) -> None:
+        self.ended = True
+        self._ready.set()
+
+    set_exception = feed_eof
+
+    async def read(self, limit: int) -> bytes:
+        while not self.buffer:
+            if self.ended:
+                return b""
+            self._ready.clear()
+            await self._ready.wait()
+        chunk = bytes(self.buffer[:limit])
+        del self.buffer[:limit]
+        if self.paused and len(self.buffer) < self.HIGH // 2:
+            self.paused = False
+            self.protocol.resume_reading()
+        return chunk
+
+
+class SendWindow:
+    def __init__(self, size: int):
+        self.available = size
+        self._event = asyncio.Event()
+
+    def credit(self, amount: int) -> None:
+        self.available += amount
+        self._event.set()
+
+    async def wait(self) -> int:
+        while self.available <= 0:
+            self._event.clear()
+            await self._event.wait()
+        return min(CHUNK, self.available)
+
+
+class Target:
+    """연결할 서비스의 주소."""
+
+    def __init__(self, name: str, host: str, port: int):
+        self.name, self.host, self.port = name, host, port
+
+    def __str__(self) -> str:
+        return f"{self.host}:{self.port}"
+
+
+class TcpStream:
+    def __init__(self, session: "Session", sid: bytes, target: Target):
+        self.session, self.id, self.target = session, sid, target
+        self.inbox = Inbox()
+        self.window = SendWindow(session.peer_window)
+        self.server_closed = False
+        self.eof_done = False
+        self.task: Optional[asyncio.Task] = None
+
+    async def run(self) -> None:
+        session, writer = self.session, None
+        jobs: Set[asyncio.Task] = set()
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(self.target.host, self.target.port, limit=256 * 1024), CONNECT_TIMEOUT)
+            jobs = {asyncio.create_task(self._to_server(reader)), asyncio.create_task(self._to_local(writer))}
+            pending = set(jobs)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if any(t.exception() for t in done):
+                    break
+        except (OSError, asyncio.TimeoutError) as exc:
+            log(f"[WARN] {self.target.name}: 로컬 서비스 {self.target} 연결 실패 ({exc or 'timeout'})")
+        except (asyncio.CancelledError, StreamClosed, RuntimeError):
+            pass
+        finally:
+            for job in jobs:
+                job.cancel()
+            session.streams.pop(self.id, None)
+            if writer:
+                with contextlib.suppress(Exception):
+                    writer.close()
+            if not self.server_closed:
+                session.post_json({"type": "tcp_close", "stream_id": str(uuid.UUID(bytes=self.id)), "who": "client"})
+
+    def close_from_server(self) -> None:
+        self.server_closed = True
+        if self.eof_done and self.task:  # 받을 데이터가 더 없으므로 바로 끝낸다
+            self.task.cancel()
+        else:
+            self.inbox.put(CLOSE)
+
+    async def _to_server(self, reader: asyncio.StreamReader) -> None:
+        session = self.session
+        while True:
+            chunk = await reader.read(await self.window.wait())
+            if not chunk:
+                await session.send_frame(F_TCP_EOF, self.id)
+                return
+            self.window.available -= len(chunk)
+            await session.send_frame(F_TCP_DATA, self.id, chunk)
+
+    async def _to_local(self, writer: asyncio.StreamWriter) -> None:
+        credit = 0
+        while True:
+            item = await self.inbox.get()
+            if item is CLOSE:
+                await writer.drain()
+                raise StreamClosed
+            if item is EOF:
+                self.eof_done = True
+                if writer.can_write_eof():
+                    writer.write_eof()
+                return
+            writer.write(item)
+            await writer.drain()
+            credit += len(item)
+            if credit >= RECV_WINDOW // 4:
+                await self.session.send_frame(F_WINDOW, self.id, credit.to_bytes(4, "big"))
+                credit = 0
+
+
+class UdpFlow(asyncio.DatagramProtocol):
+    def __init__(self, session: "Session", fid: bytes):
+        self.session, self.id = session, fid
+        self.transport: Optional[asyncio.DatagramTransport] = None
+        self.early: List[bytes] = []  # 소켓이 열리기 전에 도착한 데이터
+
+    async def open(self, target: Target) -> None:
+        try:
+            await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: self, remote_addr=(target.host, target.port))
+        except OSError as exc:
+            log(f"[WARN] {target.name}: UDP {target} 연결 실패 ({exc})")
+            self.session.flows.pop(self.id, None)
+            self.session.post_json({"type": "udp_close", "flow_id": str(uuid.UUID(bytes=self.id)), "who": "client"})
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+        if self.session.flows.get(self.id) is not self:
+            transport.close()
+            return
+        for data in self.early:
+            transport.sendto(data)
+        self.early.clear()
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        self.session.post(bytes((F_UDP_DATA,)) + self.id + data)
+
+    def error_received(self, exc) -> None:
         pass
 
-    while not stop_event.is_set():
-        if hold_mode:
-            print("[INFO] 연결이 관리자에 의해 중단되었습니다. 프로세스 재시작 전까지 대기합니다.")
-            await stop_event.wait()
-            break
+    def send(self, data: bytes) -> None:
+        if self.transport:
+            self.transport.sendto(data)
+        elif len(self.early) < 64:
+            self.early.append(data)
 
-        managed_tcp_map: Dict[str, TCPMap] = {}
-        managed_udp_map: Dict[str, UDPMap] = {}
-        disabled_tcp_names = set()
-        disabled_udp_names = set()
-        tcp_streams: Dict[str, Tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
-        error: Optional[Exception] = None
+    def close(self) -> None:
+        if self.transport:
+            self.transport.close()
 
+
+class HttpExchange:
+    def __init__(self, session: "Session", rid: bytes, request: Dict[str, Any]):
+        self.session, self.id, self.request = session, rid, request
+        self.inbox = Inbox()
+        self.window = SendWindow(session.peer_window)
+        self.task: Optional[asyncio.Task] = None
+
+    async def _body(self):
+        credit = 0
+        while True:
+            item = await self.inbox.get()
+            if item is EOF:
+                return
+            yield item
+            credit += len(item)
+            if credit >= RECV_WINDOW // 4:
+                await self.session.send_frame(F_WINDOW, self.id, credit.to_bytes(4, "big"))
+                credit = 0
+
+    async def _relay(self, resp: aiohttp.ClientResponse) -> None:
+        """101 이후의 바이트를 양방향으로 그대로 옮긴다."""
+        conn = resp.connection
+        protocol, transport = conn.protocol, conn.transport
+        feed = RawFeed(protocol)
+        protocol.set_parser(feed, feed)
+
+        async def to_app() -> None:
+            async for data in self._body():
+                transport.write(data)
+                await protocol._drain_helper()
+
+        sender = asyncio.create_task(to_app())
+        sender.add_done_callback(lambda t: (t.cancelled() or t.exception(), feed.feed_eof()))
         try:
-            timeout = aiohttp.ClientTimeout(total=None, sock_read=None, sock_connect=30)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.ws_connect(ws_url, heartbeat=20) as ws:
-                    print(f"[INFO] WS connected to {ws_url}")
-                    await ws.send_json({
-                        "type": "register",
-                        "subdomain": subdomain,
-                        "auth_token": token,
-                        "tcp_configs": [{"name": m.name, "remote_port": 0} for m in tcp_map.values()],
-                        "udp_configs": [{"name": m.name, "remote_port": 0} for m in udp_map.values()],
-                    })
-
-                    assigned_once = False
-
-                    def resolve_tcp(name: str) -> Optional[TCPMap]:
-                        if name in disabled_tcp_names:
-                            return None
-                        return tcp_map.get(name) or managed_tcp_map.get(name)
-
-                    def resolve_udp(name: str) -> Optional[UDPMap]:
-                        if name in disabled_udp_names:
-                            return None
-                        return udp_map.get(name) or managed_udp_map.get(name)
-
-                    def close_udp_mapping(name: str):
-                        mapping = managed_udp_map.get(name) or udp_map.get(name)
-                        if not mapping:
-                            return
-                        for flow in list(mapping.flows.values()):
-                            with contextlib.suppress(Exception):
-                                flow.sock.close()
-                        mapping.flows.clear()
-
-                    def sync_managed_maps(proto: str, raw_items):
-                        target = managed_tcp_map if proto == "tcp" else managed_udp_map
-                        base = tcp_map if proto == "tcp" else udp_map
-                        target.clear()
-                        for raw in raw_items or []:
-                            cfg = normalize_mapping_payload(raw)
-                            if not cfg or cfg["name"] in base:
-                                continue
-                            if proto == "tcp":
-                                target[cfg["name"]] = TCPMap(cfg["name"], cfg["host"], cfg["port"])
-                            else:
-                                target[cfg["name"]] = UDPMap(cfg["name"], cfg["host"], cfg["port"])
-
-                    async def send_ack(req_id: str, ok: bool, reason: str = ""):
-                        if not req_id or ws.closed:
-                            return
-                        try:
-                            await ws.send_json({"type": "control_ack", "id": req_id, "ok": ok, "reason": reason})
-                        except Exception:
-                            pass
-
-                    async def do_proxy(req: dict) -> dict:
-                        if not http_base:
-                            return {"status": 502, "headers": [], "body_b64": b64e(b"HTTP base not configured")}
-                        method = req.get("method", "GET")
-                        path_qs = req.get("path_qs", "/")
-                        headers = req.get("headers", [])
-                        body = b64d(req.get("body_b64", ""))
-
-                        if http_base.endswith("/") and path_qs.startswith("/"):
-                            url = http_base[:-1] + path_qs
-                        else:
-                            url = http_base + path_qs
-
-                        hdict = {}
-                        for key, value in headers:
-                            if key.lower() in ("host", "content-length", "connection", "upgrade"):
-                                continue
-                            hdict[key] = value
-
-                        try:
-                            async with aiohttp.ClientSession() as proxy_session:
-                                async with proxy_session.request(method, url, headers=hdict, data=body) as resp:
-                                    payload = await resp.read()
-                                    return {
-                                        "status": resp.status,
-                                        "headers": [(k, v) for k, v in resp.headers.items()],
-                                        "body_b64": b64e(payload),
-                                    }
-                        except Exception as exc:
-                            return {"status": 502, "headers": [], "body_b64": b64e(str(exc).encode())}
-
-                    async for msg in ws:
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            try:
-                                data = json.loads(msg.data)
-                            except Exception:
-                                continue
-
-                            mtype = data.get("type")
-
-                            if mtype == "register_result":
-                                if data.get("ok"):
-                                    sync_managed_maps("tcp", data.get("managed_tcp_configs"))
-                                    sync_managed_maps("udp", data.get("managed_udp_configs"))
-                                    tcp_assigned = data.get("tcp_assigned", [])
-                                    udp_assigned = data.get("udp_assigned", [])
-                                    print("[OK] 등록 성공. 원격 포트 할당:")
-                                    if tcp_assigned:
-                                        print("  TCP:", ", ".join(f"{e['name']}={e['remote_port']}" for e in tcp_assigned))
-                                    if udp_assigned:
-                                        print("  UDP:", ", ".join(f"{e['name']}={e['remote_port']}" for e in udp_assigned))
-                                    if managed_tcp_map or managed_udp_map:
-                                        print("[INFO] 서버에서 관리 중인 런타임 매핑을 동기화했습니다.")
-                                    if not assigned_once:
-                                        assigned_once = True
-                                        print("관리자 대시보드에서 현재 할당 포트를 확인하세요.")
-                                else:
-                                    print_registration_failure(data)
-                                    await asyncio.sleep(3)
-                                    break
-
-                            elif mtype == "control":
-                                req_id = data.get("id", "")
-                                action = (data.get("action") or "").strip().lower()
-
-                                if action == "disconnect":
-                                    await send_ack(req_id, True)
-                                    hold_mode = True
-                                    await ws.close(message=b"server_disconnect")
-                                    break
-
-                                if action == "restart":
-                                    await send_ack(req_id, True)
-                                    restart_requested = True
-                                    await ws.close(message=b"server_restart")
-                                    break
-
-                                if action == "add_mapping":
-                                    proto = (data.get("proto") or "").strip().lower()
-                                    cfg = normalize_mapping_payload(data.get("mapping") or {})
-                                    if not cfg or proto not in ("tcp", "udp"):
-                                        await send_ack(req_id, False, "bad_mapping")
-                                        continue
-                                    if proto == "tcp":
-                                        if cfg["name"] in tcp_map:
-                                            await send_ack(req_id, False, "name_used_by_static")
-                                            continue
-                                        if cfg["name"] in managed_tcp_map:
-                                            await send_ack(req_id, False, "duplicate_name")
-                                            continue
-                                        managed_tcp_map[cfg["name"]] = TCPMap(cfg["name"], cfg["host"], cfg["port"])
-                                    else:
-                                        if cfg["name"] in udp_map:
-                                            await send_ack(req_id, False, "name_used_by_static")
-                                            continue
-                                        if cfg["name"] in managed_udp_map:
-                                            await send_ack(req_id, False, "duplicate_name")
-                                            continue
-                                        managed_udp_map[cfg["name"]] = UDPMap(cfg["name"], cfg["host"], cfg["port"])
-                                    await send_ack(req_id, True)
-                                    print(f"[INFO] 런타임 {proto.upper()} 매핑 추가: {cfg['name']} -> {cfg['host']}:{cfg['port']}")
-                                    continue
-
-                                if action == "remove_mapping":
-                                    proto = (data.get("proto") or "").strip().lower()
-                                    name = (data.get("name") or "").strip()
-                                    if proto not in ("tcp", "udp") or not name:
-                                        await send_ack(req_id, False, "bad_mapping")
-                                        continue
-                                    if proto == "tcp":
-                                        if name in managed_tcp_map:
-                                            managed_tcp_map.pop(name, None)
-                                        if name in tcp_map:
-                                            disabled_tcp_names.add(name)
-                                    else:
-                                        if name in managed_udp_map:
-                                            mapping = managed_udp_map.pop(name, None)
-                                            if mapping:
-                                                for flow in list(mapping.flows.values()):
-                                                    with contextlib.suppress(Exception):
-                                                        flow.sock.close()
-                                                mapping.flows.clear()
-                                        if name in udp_map:
-                                            disabled_udp_names.add(name)
-                                            close_udp_mapping(name)
-                                    await send_ack(req_id, True)
-                                    print(f"[INFO] 런타임 {proto.upper()} 매핑 제거: {name}")
-                                    continue
-
-                                await send_ack(req_id, False, "unsupported_action")
-
-                            elif mtype == "proxy_request":
-                                rid = data.get("id")
-                                req = data.get("request", {})
-                                resp = await do_proxy(req)
-                                await ws.send_json({"type": "proxy_response", "id": rid, **resp})
-
-                            elif mtype == "tcp_open":
-                                name = data["name"]
-                                sid = data["stream_id"]
-                                target = resolve_tcp(name)
-                                if not target:
-                                    await ws.send_json({"type": "tcp_close", "stream_id": sid, "who": "client"})
-                                    continue
-                                try:
-                                    reader, writer = await asyncio.open_connection(target.host, target.port)
-                                except Exception:
-                                    await ws.send_json({"type": "tcp_close", "stream_id": sid, "who": "client"})
-                                    continue
-                                tcp_streams[sid] = (reader, writer)
-
-                                async def pump_local_to_ws(_sid=sid, _reader=reader):
-                                    try:
-                                        while True:
-                                            chunk = await _reader.read(65536)
-                                            if not chunk:
-                                                break
-                                            await ws.send_json({"type": "tcp_data", "stream_id": _sid, "b64": b64e(chunk)})
-                                    except Exception:
-                                        pass
-                                    finally:
-                                        with contextlib.suppress(Exception):
-                                            await ws.send_json({"type": "tcp_close", "stream_id": _sid, "who": "client"})
-
-                                asyncio.create_task(pump_local_to_ws())
-
-                            elif mtype == "tcp_data":
-                                sid = data["stream_id"]
-                                payload = b64d(data.get("b64", ""))
-                                io = tcp_streams.get(sid)
-                                if io:
-                                    _, writer = io
-                                    try:
-                                        writer.write(payload)
-                                        await writer.drain()
-                                    except Exception:
-                                        pass
-
-                            elif mtype == "tcp_close":
-                                sid = data["stream_id"]
-                                io = tcp_streams.pop(sid, None)
-                                if io:
-                                    _, writer = io
-                                    with contextlib.suppress(Exception):
-                                        writer.close()
-                                    with contextlib.suppress(Exception):
-                                        await writer.wait_closed()
-
-                            elif mtype == "udp_open":
-                                name = data["name"]
-                                fid = data["flow_id"]
-                                mapping = resolve_udp(name)
-                                if not mapping:
-                                    await ws.send_json({"type": "udp_close", "flow_id": fid, "who": "client"})
-                                    continue
-                                loop = asyncio.get_running_loop()
-
-                                async def on_recv_from_local(payload: bytes, _fid=fid):
-                                    await ws.send_json({"type": "udp_data", "flow_id": _fid, "b64": b64e(payload)})
-
-                                try:
-                                    transport = await open_udp_flow(loop, mapping.host, mapping.port, on_recv_from_local)
-                                except Exception:
-                                    await ws.send_json({"type": "udp_close", "flow_id": fid, "who": "client"})
-                                    continue
-                                mapping.flows[fid] = UDPFlow(name, transport)
-
-                            elif mtype == "udp_data":
-                                fid = data["flow_id"]
-                                payload = b64d(data.get("b64", ""))
-                                for mapping in list(udp_map.values()) + list(managed_udp_map.values()):
-                                    flow = mapping.flows.get(fid)
-                                    if flow:
-                                        with contextlib.suppress(Exception):
-                                            flow.sock.sendto(payload)
-                                        break
-
-                            elif mtype == "udp_close":
-                                fid = data["flow_id"]
-                                for mapping in list(udp_map.values()) + list(managed_udp_map.values()):
-                                    flow = mapping.flows.pop(fid, None)
-                                    if flow:
-                                        with contextlib.suppress(Exception):
-                                            flow.sock.close()
-                                        break
-
-                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                            break
-
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            error = exc
+            await self._send_body(feed.read)
         finally:
-            await cleanup_runtime(tcp_streams, (udp_map, managed_udp_map))
+            sender.cancel()
+            transport.close()
 
-        if restart_requested or stop_event.is_set():
+    async def _send_body(self, read) -> None:
+        while True:
+            chunk = await read(await self.window.wait())
+            if not chunk:
+                break
+            self.window.available -= len(chunk)
+            await self.session.send_frame(F_HTTP_RES, self.id, chunk)
+        await self.session.send_frame(F_HTTP_RES_END, self.id)
+
+    async def run(self) -> None:
+        session, rid = self.session, str(uuid.UUID(bytes=self.id))
+        try:
+            async with session.local_request(self.request, self._body() if self.request.get("body") else None) as resp:
+                await session.send_json({"type": "http_head", "id": rid, "status": resp.status, "reason": resp.reason,
+                                         "headers": [[k, v] for k, v in resp.headers.items()]})
+                if resp.status == 101:
+                    await self._relay(resp)
+                else:
+                    await self._send_body(resp.content.read)
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError) as exc:
+            reason = describe_error(exc)
+            log(f"[WARN] HTTP {self.request.get('method')} {self.request.get('service') or ''} 실패: {reason}")
+            session.post_json({"type": "http_error", "id": rid, "reason": reason})
+        except (asyncio.CancelledError, RuntimeError):
+            pass
+        finally:
+            session.http.pop(self.id, None)
+
+
+def describe_error(exc: BaseException) -> str:
+    """대시보드에 그대로 보여 줄 짧은 원인."""
+    if isinstance(exc, aiohttp.ClientConnectorCertificateError):
+        return "certificate_invalid"
+    if isinstance(exc, aiohttp.ClientConnectorError):
+        cause = exc.os_error
+        if isinstance(cause, ConnectionRefusedError):
+            return "connection_refused"
+        return "dns_failed" if isinstance(cause, socket.gaierror) else f"connect_failed: {cause.strerror or cause}"
+    if isinstance(exc, (asyncio.TimeoutError, aiohttp.ServerTimeoutError)):
+        return "connect_timeout"
+    if isinstance(exc, aiohttp.ServerDisconnectedError):
+        return "app_closed_connection"
+    return f"{type(exc).__name__}: {exc}"[:150]
+
+
+class Config:
+    """토큰에 들어 있는 접속 정보. 경로는 요청마다 서버가 알려 준다."""
+
+    def __init__(self, token: str, connections: int):
+        try:
+            data = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+            self.ws_url, self.tunnel, self.secret = str(data["u"]), str(data["t"]), str(data["s"])
+            if URL(self.ws_url).scheme not in ("ws", "wss"):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            usage("토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.")
+        self.connections = connections
+        self.connector = str(uuid.uuid4())
+        self.private_ip = ""
+
+    def hello(self, index: int) -> Dict[str, Any]:
+        return {"type": "connect", "tunnel": self.tunnel, "secret": self.secret, "connector": self.connector,
+                "index": index, "links": self.connections, "window": RECV_WINDOW, "version": APP_VERSION,
+                "hostname": platform.node(), "private_ip": self.private_ip,
+                "arch": f"{platform.system().lower()}_{platform.machine().lower()}"}
+
+
+class Pacer:
+    """작은 메시지가 큰 전송 뒤에서 기다리지 않게 하는 송신 순서 조절.
+
+    큰 데이터는 연결마다 한 덩어리씩만 내보내고 커널이 다 가져간 뒤 다음 것을 보낸다. 그사이 작은 메시지는 바로 나간다.
+    느린 회선에서는 덩어리를 줄여 기다리는 시간을 짧게 한다.
+    """
+    SMALL = 4096
+
+    def __init__(self, ws: Any):
+        self.ws, self.lock, self.size = ws, asyncio.Lock(), CHUNK
+        self.transport = getattr(getattr(ws, "_writer", None), "transport", None)
+        sock = ws.get_extra_info("socket")
+        if sock is not None and hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            with contextlib.suppress(OSError):  # 아직 보내지 못한 데이터가 커널에 많이 쌓이지 않게 한다
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 2 * CHUNK)
+        # TLS면 그 아래 소켓 쪽 버퍼도 함께 줄인다. 한도를 0으로 하면 TLS 계층이 빈 버퍼에서도 멈춘다
+        self.inner = getattr(getattr(self.transport, "_ssl_protocol", None), "_transport", None)
+        for transport in (self.transport, self.inner):
+            if transport is not None:
+                transport.set_write_buffer_limits(high=1, low=0)
+
+    async def send(self, head: bytes, payload: bytes) -> None:
+        if len(payload) <= self.SMALL or self.transport is None:
+            await self.ws.send_bytes(head + payload)
+            return
+        view, at, clock = memoryview(payload), 0, asyncio.get_running_loop().time
+        while at < len(view):
+            async with self.lock:
+                started, part = clock(), view[at:at + self.size]
+                await self.ws.send_bytes(b"".join((head, part)))
+                while self.pending() and not self.transport.is_closing():
+                    await self.drained()
+                took = clock() - started
+            at += len(part)
+            if took > 0.02:
+                self.size = max(self.SMALL, self.size // 2)
+            elif took < 0.005:
+                self.size = min(CHUNK, self.size * 2)
+
+    async def drained(self) -> None:
+        helper = getattr(self.transport.get_protocol(), "_drain_helper", None)
+        if helper is not None:
+            await helper()
+        if self.pending():
+            await asyncio.sleep(0.001)
+
+    def pending(self) -> int:
+        size = self.transport.get_write_buffer_size()
+        if self.inner is not None and self.size < CHUNK:  # 빠른 회선에서는 기다리지 않아야 속도가 나온다
+            size += self.inner.get_write_buffer_size()
+        return size
+
+
+class Session:
+    """서버와의 WebSocket 연결 하나."""
+
+    def __init__(self, config: Config, ws: Any, origins: "Origins", index: int):
+        self.config, self.ws, self.origins, self.index = config, ws, origins, index
+        self.registered = False
+        self.rejected = False
+        self.peer_window = RECV_WINDOW
+        self.streams: Dict[bytes, TcpStream] = {}
+        self.flows: Dict[bytes, UdpFlow] = {}
+        self.http: Dict[bytes, HttpExchange] = {}
+        self.pacer = Pacer(ws)
+        self._outbox: asyncio.Queue = asyncio.Queue(maxsize=4096)
+        self._sender = spawn(self._send_loop())
+
+    # --- 전송 ---
+    async def send_json(self, data: Dict[str, Any]) -> None:
+        await self.ws.send_str(json.dumps(data, separators=(",", ":")))
+
+    async def send_frame(self, kind: int, sid: bytes, payload: bytes = b"") -> None:
+        await self.pacer.send(bytes((kind,)) + sid, payload)
+
+    def post(self, item: Any) -> None:
+        with contextlib.suppress(asyncio.QueueFull):
+            self._outbox.put_nowait(item)
+
+    def post_json(self, data: Dict[str, Any]) -> None:
+        self.post(json.dumps(data, separators=(",", ":")))
+
+    async def _send_loop(self) -> None:
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            while True:
+                item = await self._outbox.get()
+                await (self.ws.send_bytes(item) if isinstance(item, bytes) else self.ws.send_str(item))
+
+    # --- 수신 ---
+    async def run(self) -> None:
+        try:
+            await self.send_json(self.config.hello(self.index))
+            async for msg in self.ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    self.on_frame(msg.data)
+                elif msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict):
+                        await self.on_message(data)
+                if self.rejected:
+                    break
+        finally:
+            self._sender.cancel()
+            for item in [*self.streams.values(), *self.http.values()]:
+                if item.task:
+                    item.task.cancel()
+            for flow in list(self.flows.values()):
+                flow.close()
+            self.flows.clear()
+
+    def on_frame(self, frame: bytes) -> None:
+        if len(frame) < 17:
+            return
+        kind, sid, payload = frame[0], frame[1:17], frame[17:]
+        if kind in (F_TCP_DATA, F_TCP_EOF):
+            stream = self.streams.get(sid)
+            if stream:
+                stream.inbox.put(payload if kind == F_TCP_DATA else EOF)
+        elif kind == F_UDP_DATA:
+            flow = self.flows.get(sid)
+            if flow:
+                flow.send(payload)
+        elif kind == F_WINDOW:
+            target = self.streams.get(sid) or self.http.get(sid)
+            if target:
+                target.window.credit(int.from_bytes(payload[:4], "big"))
+        elif kind in (F_HTTP_REQ, F_HTTP_REQ_END):
+            exchange = self.http.get(sid)
+            if exchange:
+                exchange.inbox.put(payload if kind == F_HTTP_REQ else EOF)
+
+    async def on_message(self, data: Dict[str, Any]) -> None:
+        kind = data.get("type")
+        if kind == "register_result":
+            self.on_registered(data)
+        elif kind == "http_open":
+            rid = sid_bytes(data.get("id"))
+            exchange = self.http[rid] = HttpExchange(self, rid, data.get("request") or {})
+            exchange.task = spawn(exchange.run())
+        elif kind == "http_cancel":
+            exchange = self.http.pop(sid_bytes(data.get("id")), None)
+            if exchange and exchange.task:
+                exchange.task.cancel()
+        elif kind == "tcp_open":
+            sid, target = sid_bytes(data.get("stream_id")), self.find_target(data)
+            if not target:
+                self.post_json({"type": "tcp_close", "stream_id": data.get("stream_id"), "who": "client"})
+                return
+            stream = self.streams[sid] = TcpStream(self, sid, target)
+            stream.task = spawn(stream.run())
+        elif kind == "tcp_close":
+            stream = self.streams.get(sid_bytes(data.get("stream_id")))
+            if stream:
+                stream.close_from_server()
+        elif kind == "udp_open":
+            fid, target = sid_bytes(data.get("flow_id")), self.find_target(data)
+            if not target:
+                self.post_json({"type": "udp_close", "flow_id": data.get("flow_id"), "who": "client"})
+                return
+            flow = self.flows[fid] = UdpFlow(self, fid)
+            spawn(flow.open(target))
+        elif kind == "udp_close":
+            flow = self.flows.pop(sid_bytes(data.get("flow_id")), None)
+            if flow:
+                flow.close()
+
+    @staticmethod
+    def find_target(data: Dict[str, Any]) -> Optional[Target]:
+        host, _, port = str(data.get("target") or "").rpartition(":")
+        return Target(str(data.get("name")), host.strip("[]"), int(port)) if host and port.isdigit() else None
+
+    async def drain(self) -> None:
+        """새 통신은 다른 연결로 보내게 하고, 진행 중인 통신이 끝나기를 잠시 기다린다."""
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            await self.send_json({"type": "drain"})
+            deadline = asyncio.get_running_loop().time() + DRAIN_SECONDS
+            while (self.streams or self.http) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.05)
+
+    def on_registered(self, data: Dict[str, Any]) -> None:
+        if not data.get("ok"):
+            reason = str(data.get("reason") or "register_failed")
+            log(f"[ERR] 연결 거부: {data.get('message') or reason} ({reason})")
+            self.rejected = True
+            return
+        self.registered = True
+        self.peer_window = int(data.get("window") or RECV_WINDOW)
+        log(f"[OK] 터널 '{data.get('name')}'에 연결했습니다 (연결 {self.index + 1}/{self.config.connections}, "
+            f"등록된 경로 {data.get('routes')}개)")
+
+    # --- HTTP ---
+    def local_request(self, req: Dict[str, Any], body: Any):
+        service, options = str(req.get("service") or ""), req.get("options") or {}
+        client, base = self.origins.client_for(service)
+        path = str(req.get("path_qs") or "/")
+        url = URL(base.rstrip("/") + (path if path.startswith("/") else "/" + path), encoded=True)
+        headers = [(k, v) for k, v in req.get("headers") or [] if k.lower() not in HOP_BY_HOP]
+        if body is None:
+            headers = [(k, v) for k, v in headers if k.lower() != "content-length" or v == "0"]
+        # 방문자가 연 주소를 그대로 알려 준다. 가상 호스트를 쓰는 서버에 필요하다
+        headers.append(("Host", str(options.get("host_header") or req.get("host") or url.host)))
+        extra: Dict[str, Any] = {}
+        if req.get("upgrade"):
+            headers += [("Connection", "Upgrade"), ("Upgrade", "websocket")]
+            extra["read_until_eof"] = False
+        if options.get("no_tls_verify"):
+            extra["ssl"] = self.origins.insecure
+        if options.get("server_name"):
+            extra["server_hostname"] = str(options["server_name"])
+        if options.get("connect_timeout"):
+            extra["timeout"] = aiohttp.ClientTimeout(total=None, sock_connect=int(options["connect_timeout"]))
+        return client.request(
+            str(req.get("method") or "GET"), url, headers=headers, data=body, allow_redirects=False,
+            skip_auto_headers=("User-Agent", "Accept", "Accept-Encoding", "Content-Type"), **extra)
+
+class Origins:
+    """로컬 웹 서비스로 가는 HTTP 연결. 모든 터널 연결이 함께 쓴다."""
+
+    def __init__(self) -> None:
+        self.default = self._session(aiohttp.TCPConnector(limit=0, limit_per_host=256, keepalive_timeout=30))
+        self.sockets: Dict[str, aiohttp.ClientSession] = {}
+        self.insecure = ssl.create_default_context()
+        self.insecure.check_hostname = False
+        self.insecure.verify_mode = ssl.CERT_NONE
+
+    @staticmethod
+    def _session(connector: aiohttp.BaseConnector) -> aiohttp.ClientSession:
+        # 방문자끼리 쿠키가 섞이지 않도록 저장하지 않고, 압축된 응답은 그대로 전달한다
+        return aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False, connector=connector,
+                                     timeout=aiohttp.ClientTimeout(total=None, sock_connect=CONNECT_TIMEOUT))
+
+    def client_for(self, service: str) -> Tuple[aiohttp.ClientSession, str]:
+        for prefix, base in (("unix+tls:", "https://localhost"), ("unix:", "http://localhost")):
+            if service.startswith(prefix):
+                path = service[len(prefix):]
+                if path not in self.sockets:
+                    self.sockets[path] = self._session(aiohttp.UnixConnector(path=path, limit=0))
+                return self.sockets[path], base
+        return self.default, service
+
+    async def close(self) -> None:
+        for session in (self.default, *self.sockets.values()):
+            await session.close()
+
+
+async def open_link(config: Config, remote: aiohttp.ClientSession) -> Any:
+    ws = await remote.ws_connect(config.ws_url, heartbeat=20, max_msg_size=WS_MAX_MSG)
+    if not config.private_ip:
+        name = ws.get_extra_info("sockname")
+        config.private_ip = str(name[0]) if name else ""
+    return ws
+
+
+async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp.ClientSession,
+                   stopping: "asyncio.Task[Any]") -> None:
+    """연결 하나를 종료 신호까지 유지한다. 끊기면 간격을 늘려 가며 다시 연결한다."""
+    async def pause(seconds: float) -> None:
+        await asyncio.wait({stopping}, timeout=seconds)
+
+    backoff = 1.0
+    await pause(index * 0.1)  # 여러 연결이 한꺼번에 몰리지 않게 한다
+    while not stopping.done():
+        session, error = None, None
+        try:
+            ws = await open_link(config, remote)
+            try:
+                session = Session(config, ws, origins, index)
+                running = asyncio.create_task(session.run())
+                await asyncio.wait({running, stopping}, return_when=asyncio.FIRST_COMPLETED)
+                if not running.done():
+                    if session.registered:
+                        await session.drain()
+                    running.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await running
+            finally:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(ws.close(), 3)
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError, RuntimeError) as exc:
+            error = exc
+        if stopping.done():
             break
-        if hold_mode:
-            continue
-        if error is not None:
-            print(f"[WARN] WS error: {error}")
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 10.0)
-        else:
-            await asyncio.sleep(1.0)
+        if session and session.registered:
             backoff = 1.0
+        elif session and session.rejected:
+            backoff = MAX_BACKOFF  # 토큰이 틀렸다. 자주 시도해도 달라지지 않는다
+        delay = backoff * random.uniform(0.8, 1.2)
+        log(f"[WARN] {'연결 실패: ' + str(error or type(error).__name__) if error else '연결이 끊어졌습니다'}"
+            f" (연결 {index + 1}) - {delay:.0f}초 후 재시도합니다.")
+        await pause(delay)
+        backoff = min(backoff * 2, MAX_BACKOFF)
 
-    if restart_requested and not stop_event.is_set():
-        print("[INFO] restarting client process")
-        os.execv(sys.executable, [sys.executable, *sys.argv])
 
-    print("[EXIT] client terminated")
+async def run_client(config: Config, stop: Optional[asyncio.Event] = None) -> None:
+    """종료 신호를 받거나 stop이 켜질 때까지 연결을 유지한다."""
+    stop = stop or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
+    stopping = asyncio.create_task(stop.wait())
+    origins = Origins()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=30)) as remote:
+            await asyncio.gather(*(maintain(config, i, origins, remote, stopping) for i in range(config.connections)))
+    finally:
+        await origins.close()
 
 
-def parse_args():
-    if len(sys.argv) >= 2 and sys.argv[1] in ("-v", "--version"):
+def usage(message: str = "") -> None:
+    if message:
+        print(f"[ERR] {message}", file=sys.stderr)
+    print("Usage: client.py run --token TOKEN [--connections N]", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse_run(argv: List[str]) -> Config:
+    values = {"--token": "-", "--connections": os.getenv("CONNECTIONS") or "4"}
+    while argv:
+        option, _, value = argv.pop(0).partition("=")
+        if option not in values or not (value or argv):
+            usage(f"알 수 없거나 값이 빠진 옵션입니다: {option}")
+        values[option] = value or argv.pop(0)
+    token = values["--token"].strip()
+    if token == "-":
+        token = os.environ.get("TUNNEL_TOKEN", "").strip()
+    if not token:
+        usage("토큰이 없습니다. --token 또는 환경 변수 TUNNEL_TOKEN으로 지정하세요.")
+    if not values["--connections"].isdigit() or not 1 <= int(values["--connections"]) <= 8:
+        usage("--connections는 1에서 8 사이여야 합니다.")
+    return Config(token, int(values["--connections"]))
+
+
+def parse_service(argv: List[str]) -> Config:
+    values = {"--env-file": "", "--log-file": ""}
+    while len(argv) >= 2 and argv[0] in values:
+        values[argv[0]] = argv[1]
+        argv = argv[2:]
+    if argv:
+        usage(f"알 수 없거나 값이 빠진 옵션입니다: {argv[0]}")
+    if values["--log-file"]:
+        sys.stdout = sys.stderr = open(values["--log-file"], "a", encoding="utf-8", buffering=1)
+    if values["--env-file"]:
+        with open(values["--env-file"], encoding="utf-8") as f:
+            for line in f:
+                key, _, value = line.strip().partition("=")
+                if key.isidentifier():
+                    if len(value) > 1 and value[0] == value[-1] == '"':
+                        value = re.sub(r'\\(["\\$`])', r"\1", value[1:-1])
+                    os.environ[key] = value
+    return parse_run([])
+
+
+# ===== 비공개 네트워크 접속 =====
+ACCESS_FILE = os.path.join(os.path.expanduser("~"), ".config", "tunneler", "access.json")
+ACCESS_ERRORS = {
+    "login_required": "로그인이 필요합니다. 먼저 실행하세요: tunneler-client access login 서버주소",
+    "not_allowed": "등록되지 않았거나 권한이 없는 주소입니다.",
+    "too_many_attempts": "인증에 여러 번 실패했습니다. 잠시 뒤 다시 시도하세요.",
+    "invalid_credentials": "아이디 또는 비밀번호가 맞지 않습니다.",
+    "tunnel_offline": "그 네트워크의 클라이언트가 지금 연결되어 있지 않습니다.",
+    "quota_exceeded": "대역폭 한도를 넘었습니다.",
+    "bad_target": "주소는 호스트:포트 형식이어야 합니다.",
+}
+
+
+class AccessRefused(Exception):
+    pass
+
+
+class PrivateAccess:
+    """이 컴퓨터에서 비공개 경로로 들어간다. TCP 연결마다 WebSocket 하나를 쓴다."""
+
+    def __init__(self, server: str):
+        url = URL(server if "://" in server else "https://" + server)
+        if url.scheme not in ("http", "https") or not url.host:
+            usage(f"서버 주소가 잘못되었습니다: {server!r}")
+        self.origin = url.origin()
+        self.http: Any = None
+
+    def saved(self) -> Dict[str, str]:
+        with contextlib.suppress(OSError, ValueError):
+            with open(ACCESS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        return {}
+
+    def headers(self) -> Dict[str, str]:
+        token, secret = (os.environ.get(f"TUNNELER_ACCESS_{k}", "").strip() for k in ("ID", "SECRET"))
+        if token and secret:
+            return {"X-Tunneler-Client-Id": token, "X-Tunneler-Client-Secret": secret}
+        session = self.saved().get(str(self.origin))
+        if not session:
+            raise AccessRefused(ACCESS_ERRORS["login_required"])
+        return {"Authorization": "Bearer " + session}
+
+    async def login(self) -> None:
+        name = input("아이디: ").strip()
+        password = getpass.getpass("비밀번호: ")
+        async with self.http.post(self.origin / "access/cli-login", json={"username": name, "password": password}) as r:
+            data = await r.json()
+        if not data.get("ok"):
+            raise AccessRefused(ACCESS_ERRORS.get(data.get("reason"), str(data.get("reason"))))
+        saved = {**self.saved(), str(self.origin): data["session"]}
+        os.makedirs(os.path.dirname(ACCESS_FILE), mode=0o700, exist_ok=True)
+        fd = os.open(ACCESS_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(saved, f)
+        os.replace(ACCESS_FILE + ".tmp", ACCESS_FILE)
+        log("[OK] 로그인했습니다")
+
+    async def check(self, target: str) -> None:
+        """포트를 열기 전에 권한을 확인해 바로 알려 준다."""
+        async with self.http.get(self.origin / "access/private", params={"to": target}, headers=self.headers()) as r:
+            await self.explain(r)
+
+    @staticmethod
+    async def explain(response: aiohttp.ClientResponse) -> None:
+        if response.status != 200:
+            reason = ""
+            with contextlib.suppress(Exception):
+                reason = (await response.json()).get("reason")
+            raise AccessRefused(ACCESS_ERRORS.get(reason, f"서버가 {response.status}로 응답했습니다"))
+
+    async def dial(self, target: str) -> aiohttp.ClientWebSocketResponse:
+        try:
+            return await self.http.ws_connect(self.origin.with_path("/access/private").with_query(to=target),
+                                              headers=self.headers(), heartbeat=20, max_msg_size=WS_MAX_MSG)
+        except aiohttp.WSServerHandshakeError as exc:
+            reason = {401: "login_required", 403: "not_allowed", 429: "too_many_attempts", 503: "tunnel_offline"}.get(exc.status)
+            raise AccessRefused(ACCESS_ERRORS.get(reason or "", f"서버가 {exc.status}로 응답했습니다")) from None
+
+    @staticmethod
+    async def relay(ws: aiohttp.ClientWebSocketResponse, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def up() -> None:
+            while True:
+                data = await reader.read(CHUNK)
+                if not data:
+                    await ws.send_str("eof")
+                    return
+                await ws.send_bytes(data)
+        sending = asyncio.create_task(up())
+        try:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    writer.write(msg.data)
+                    await writer.drain()
+                elif msg.type == aiohttp.WSMsgType.TEXT and writer.can_write_eof():
+                    writer.write_eof()
+        finally:
+            sending.cancel()
+            await asyncio.gather(sending, return_exceptions=True)
+            await ws.close()
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str = "") -> None:
+        socks = not target
+        try:
+            if socks:
+                target = await self.socks_target(reader, writer)
+            ws = await self.dial(target)
+            if socks:
+                writer.write(b"\x05\x00\x00\x01" + bytes(6))
+            await self.relay(ws, reader, writer)
+        except AccessRefused as exc:
+            log(f"[WARN] {target}: {exc}")
+            if socks:
+                writer.write(b"\x05\x02\x00\x01" + bytes(6))
+        except (OSError, aiohttp.ClientError, asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError) as exc:
+            log(f"[WARN] {target or '연결'}: {exc or type(exc).__name__}")
+        finally:
+            with contextlib.suppress(OSError):
+                await writer.drain()
+            writer.close()
+
+    @staticmethod
+    async def socks_target(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> str:
+        """SOCKS5 CONNECT 요청을 읽어 호스트:포트를 돌려준다."""
+        async def read(size: int) -> bytes:
+            return await asyncio.wait_for(reader.readexactly(size), 15)
+        version, methods = await read(2)
+        if version != 5 or 0 not in await read(methods):
+            raise ValueError("SOCKS5(인증 없음)만 지원합니다")
+        writer.write(b"\x05\x00")
+        _, command, _, kind = await read(4)
+        if command != 1:
+            writer.write(b"\x05\x07\x00\x01" + bytes(6))
+            raise ValueError("TCP 연결만 지원합니다")
+        if kind == 1:
+            host = socket.inet_ntop(socket.AF_INET, await read(4))
+        elif kind == 4:
+            host = f"[{socket.inet_ntop(socket.AF_INET6, await read(16))}]"
+        else:
+            host = (await read((await read(1))[0])).decode("idna")
+        return f"{host}:{int.from_bytes(await read(2), 'big')}"
+
+
+async def run_access(action: str, server: str, target: str, listen: Tuple[str, int]) -> int:
+    access = PrivateAccess(server)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=30)) as access.http:
+        try:
+            if action == "login":
+                await access.login()
+                return 0
+            if target:
+                await access.check(target)
+            else:
+                access.headers()
+            opened = await asyncio.start_server(lambda r, w: access.handle(r, w, target), *listen)
+        except (AccessRefused, aiohttp.ClientError, OSError) as exc:
+            log(f"[ERR] {exc}")
+            return 1
+        where = "%s:%d" % opened.sockets[0].getsockname()[:2]
+        log(f"[OK] {where} -> {target}" if target else f"[OK] SOCKS5 프록시: {where}")
+        async with opened:
+            await opened.serve_forever()
+    return 0
+
+
+def main_access(argv: List[str]) -> int:
+    help_text = ("Usage: client.py access login SERVER\n"
+                 "       client.py access tcp SERVER HOST:PORT [--listen 127.0.0.1:PORT]\n"
+                 "       client.py access socks SERVER [--listen 127.0.0.1:1080]\n"
+                 "환경 변수 TUNNELER_ACCESS_ID, TUNNELER_ACCESS_SECRET이 있으면 로그인 대신 서비스 토큰을 씁니다.")
+    words, listen = [], ""
+    while argv:
+        word = argv.pop(0)
+        if word == "--listen" and argv:
+            listen = argv.pop(0)
+        else:
+            words.append(word)
+    action = words[0] if words else ""
+    if len(words) != {"login": 2, "tcp": 3, "socks": 2}.get(action, 0) or any(w.startswith("-") for w in words):
+        print(help_text, file=sys.stderr)
+        return 2
+    target = words[2] if action == "tcp" else ""
+    host, _, port = (listen or ("127.0.0.1:1080" if action == "socks" else "127.0.0.1:0")).rpartition(":")
+    if not port.isdigit():
+        print(help_text, file=sys.stderr)
+        return 2
+    try:
+        return asyncio.run(run_access(action, words[1], target, (host.strip("[]") or "127.0.0.1", int(port))))
+    except KeyboardInterrupt:
+        return 0
+
+
+def parse_args(argv: List[str]) -> Config:
+    command, rest = (argv[0], argv[1:]) if argv else ("", [])
+    if command in ("-v", "--version"):
         print(f"{APP_NAME} {APP_VERSION}")
         sys.exit(0)
-    if len(sys.argv) < 4:
-        usage()
-    ws_url = sys.argv[1].strip()
-    subdomain = sys.argv[2].strip()
-    token = sys.argv[3].strip()
-
-    http_base = None
-    tcp_map: Dict[str, TCPMap] = {}
-    udp_map: Dict[str, UDPMap] = {}
-
-    i = 4
-    while i < len(sys.argv):
-        arg = sys.argv[i]
-        if arg == "--http":
-            i += 1
-            if i >= len(sys.argv):
-                usage()
-            http_base = sys.argv[i]
-        elif arg == "--tcp":
-            i += 1
-            if i >= len(sys.argv) or "=" not in sys.argv[i] or ":" not in sys.argv[i]:
-                usage()
-            name, addr = sys.argv[i].split("=", 1)
-            host, port = addr.rsplit(":", 1)
-            tcp_map[name] = TCPMap(name, host, int(port))
-        elif arg == "--udp":
-            i += 1
-            if i >= len(sys.argv) or "=" not in sys.argv[i] or ":" not in sys.argv[i]:
-                usage()
-            name, addr = sys.argv[i].split("=", 1)
-            host, port = addr.rsplit(":", 1)
-            udp_map[name] = UDPMap(name, host, int(port))
-        else:
-            usage()
-        i += 1
-
-    return ws_url, subdomain, token, http_base, tcp_map, udp_map
+    if command == "run":
+        return parse_run(rest)
+    if command == "service":
+        return parse_service(rest)
+    usage(f"알 수 없는 명령입니다: {command}" if command else "")
 
 
-async def amain():
-    ws_url, subdomain, token, http_base, tcp_map, udp_map = parse_args()
-    await run_client(ws_url, subdomain, token, http_base, tcp_map, udp_map)
+def main() -> None:
+    if sys.argv[1:2] == ["access"]:
+        sys.exit(main_access(sys.argv[2:]))
+    config = parse_args(sys.argv[1:])
+    with contextlib.suppress(ImportError):
+        import uvloop  # 설치되어 있으면 사용한다
+        uvloop.install()
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(run_client(config))
+    log("[EXIT] 종료했습니다")
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(amain())
-    except KeyboardInterrupt:
-        pass
+    main()
