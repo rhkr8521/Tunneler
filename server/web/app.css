@@ -50,7 +50,7 @@ code, .mono { font-family: var(--mono); font-size: .93em; }
 .count { background: var(--danger); color: var(--surface); font-size: .75rem; font-weight: 650; line-height: 1.25rem; min-width: 1.25rem; padding: 0 .35rem; border-radius: 1rem; text-align: center; }
 .top-tools { margin-left: auto; display: flex; align-items: center; gap: .3rem; }
 main { flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; padding: 1.75rem 1.5rem 3rem; outline: none; }
-.foot { max-width: 1240px; width: 100%; margin: 0 auto; padding: 0 1.5rem 1.25rem; color: var(--muted); font-size: .82rem; }
+.foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2rem 1rem; max-width: 1240px; width: 100%; margin: 0 auto; padding: 0 1.5rem 1.25rem; color: var(--muted); font-size: .82rem; }
 .banner { background: var(--warn-bg); color: var(--warn); padding: .5rem 1.5rem; text-align: center; font-size: .92rem; }
 
 .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.4rem; }
@@ -319,7 +319,8 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .month button:disabled { background: none; border-style: dashed; opacity: .55; cursor: default; }
 
 .login { align-items: center; justify-content: center; padding: 1.25rem; }
-.login-box { flex: none; width: min(23rem, 100%); max-width: none; margin: 0; padding: 0; }
+.login-box { flex: none; width: min(23rem, 100%); max-width: none; margin: auto 0; padding: 0; }
+.login > .foot { justify-content: flex-end; max-width: none; padding: 1.25rem 0 0; }
 .login-box .brand { font-size: 1.4rem; margin-bottom: 1.5rem; gap: .75rem; }
 .login-box form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1.4rem; gap: 1.05rem; }
 .access-host { font-size: 1.3rem; }
