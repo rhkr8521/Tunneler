@@ -28,6 +28,23 @@ get udp_range; TUN_UDP_RANGE="$RET"
 get app_port; TUN_APP_PORT="$RET"
 get firewall; if [ "$RET" = false ]; then TUN_FIREWALL=N; else TUN_FIREWALL=Y; fi
 
+get cancelled; CANCELLED="$RET"
+forget_passwords() {  # 비밀번호는 설정 파일에만 남긴다
+  for key in admin_pw admin_pw_keep admin_pw_again; do
+    db_set "tunneler/$key" "" || true
+  done
+}
+if [ "$CANCELLED" = true ] && [ "$TUN_MODE" != upgrade ]; then
+  TUN_ADMIN_PW=''
+  forget_passwords
+  db_set tunneler/cancelled false || true
+  if [ "$TUN_MODE" = reconfigure ]; then
+    db_stop || true
+    printf '\n  Cancelled. The settings were not changed.\n  취소했습니다. 설정은 그대로입니다.\n\n'
+    exit 0
+  fi
+fi
+
 if [ "$TUN_MODE" = fresh ] && { [ -z "$TUN_DOMAIN" ] || [ -z "$TUN_ADMIN_ID" ] || [ -z "$TUN_ADMIN_PW" ]; }; then
   db_stop || true
   # 질문 없이 설치한 경우: 약한 기본 비밀번호로 띄우지 않고 설정을 기다린다
@@ -39,9 +56,6 @@ export TUN_MODE TUN_DOMAIN TUN_HTTPS TUN_LE_EMAIL TUN_ADMIN_ID TUN_ADMIN_PW \
   TUN_TCP_RANGE TUN_UDP_RANGE TUN_APP_PORT TUN_FIREWALL
 /opt/tunneler/setup_full.sh 1>&2 3>&- </dev/null
 
-# 비밀번호는 설정 파일에만 남긴다
-for key in admin_pw admin_pw_keep admin_pw_again; do
-  db_set "tunneler/$key" "" || true
-done
+forget_passwords
 db_stop || true
 exit 0

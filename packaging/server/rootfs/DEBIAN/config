@@ -1,5 +1,5 @@
 #!/bin/sh
-# 설치 질문. 단계마다 값을 검사하고, <취소>를 누르면 이전 단계로 돌아간다.
+# 설치 질문. 단계마다 값을 검사한다. <취소>를 누르면 이전 단계로 돌아가고, 첫 단계에서는 질문을 끝낸다.
 set -e
 . /usr/share/debconf/confmodule
 db_version 2.0
@@ -15,7 +15,13 @@ if grep -qs '^DATA_DIR=' "$ENV_FILE"; then
   [ "$RECONF" = 1 ] || exit 0
   KEEP=1  # 쓰던 비밀번호를 그대로 둘 수 있다
 fi
-# apt는 이 스크립트를 설치 전과 후에 한 번씩 실행한다. 마지막 확인까지 답했으면 다시 묻지 않는다
+# apt는 이 스크립트를 설치 전과 후에 한 번씩 실행한다. 취소했거나 마지막 확인까지 답했으면 다시 묻지 않는다
+case "$0" in
+  */dpkg/info/*) db_get tunneler/cancelled || RET=false ;;
+  *) RET=false ;;
+esac
+if [ "$RECONF" = 0 ] && [ "$RET" = true ]; then exit 0; fi
+db_set tunneler/cancelled false || true
 if [ "$RECONF" = 0 ]; then
   db_fget tunneler/confirm seen || RET=false; answered="$RET"
   db_get tunneler/admin_pw || RET=''
@@ -57,7 +63,10 @@ in_range() { [ "$1" -ge "${2%-*}" ] && [ "$1" -le "${2#*-}" ]; }
 
 STEP=1
 while [ "$STEP" -le 5 ]; do
-  [ "$STEP" -ge 1 ] || STEP=1
+  if [ "$STEP" -lt 1 ]; then  # 첫 단계에서 취소했다. 설치 단계가 이 표시를 보고 아무것도 바꾸지 않는다
+    db_set tunneler/cancelled true
+    exit 0
+  fi
   db_subst tunneler/title_step step "$STEP" || true
   db_settitle tunneler/title_step || true
   SHOWN=0
