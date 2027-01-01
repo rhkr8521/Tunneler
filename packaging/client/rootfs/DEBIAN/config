@@ -10,6 +10,12 @@ if grep -qs '^TUNNEL_TOKEN=.' /etc/default/tunneler-client; then
   question=tunnel_token_keep
 fi
 
+# apt는 이 스크립트를 설치 전과 후에 한 번씩 실행한다. 이미 답했으면 다시 묻지 않는다
+if [ "$1" != reconfigure ] && [ "${DEBCONF_RECONFIGURE:-}" != 1 ]; then
+  db_fget "tunneler-client/$question" seen || RET=false
+  [ "$RET" != true ] || exit 0
+fi
+
 db_settitle tunneler-client/title || true
 while :; do
   db_fset "tunneler-client/$question" seen false || true
@@ -19,6 +25,7 @@ while :; do
   clean="$(printf '%s' "$RET" | tr -d '[:space:]')"
   db_set "tunneler-client/$question" "$clean"
   if [ -z "$clean" ] || printf '%s' "$clean" | grep -qE '^eyJ[A-Za-z0-9_-]{60,}$'; then exit 0; fi
+  db_set "tunneler-client/$question" ""  # 비밀번호 질문은 비워 두면 이전 값을 그대로 쓴다
   db_fset tunneler-client/err_token seen false || true
   db_input critical tunneler-client/err_token || true
   db_go || true

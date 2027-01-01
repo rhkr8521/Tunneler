@@ -12,6 +12,7 @@ for key in tunnel_token_keep tunnel_token; do
   db_get "tunneler-client/$key" || RET=''
   [ -n "$TUNNEL_TOKEN" ] || TUNNEL_TOKEN="$RET"
   db_set "tunneler-client/$key" "" || true
+  db_fset "tunneler-client/$key" seen false || true  # 지웠다가 다시 설치하면 새로 묻는다
 done
 db_stop || true
 

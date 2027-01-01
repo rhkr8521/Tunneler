@@ -10,7 +10,17 @@ RECONF=0
 [ "$1" = reconfigure ] || [ "${DEBCONF_RECONFIGURE:-}" = 1 ] && RECONF=1
 
 # 설정이 끝난 서버를 업데이트할 때는 묻지 않는다. 3.0 이전의 설정 파일에는 DATA_DIR이 없어 새로 묻는다
-if [ "$RECONF" = 0 ] && grep -qs '^DATA_DIR=' "$ENV_FILE"; then exit 0; fi
+KEEP=0
+if grep -qs '^DATA_DIR=' "$ENV_FILE"; then
+  [ "$RECONF" = 1 ] || exit 0
+  KEEP=1  # 쓰던 비밀번호를 그대로 둘 수 있다
+fi
+# apt는 이 스크립트를 설치 전과 후에 한 번씩 실행한다. 마지막 확인까지 답했으면 다시 묻지 않는다
+if [ "$RECONF" = 0 ]; then
+  db_fget tunneler/confirm seen || RET=false; answered="$RET"
+  db_get tunneler/admin_pw || RET=''
+  if [ "$answered" = true ] && [ -n "$RET" ]; then exit 0; fi
+fi
 
 env_get() {
   [ -f "$ENV_FILE" ] || return 0
@@ -55,7 +65,7 @@ while [ "$STEP" -le 5 ]; do
     1) ask high domain ;;
     2) ask high use_le ;;
     3) ask high admin_id
-       if [ "$RECONF" = 1 ]; then PW=admin_pw_keep; else PW=admin_pw; fi
+       if [ "$KEEP" = 1 ]; then PW=admin_pw_keep; else PW=admin_pw; fi
        ask high "$PW" ;;
     4) ask high tcp_range; ask high udp_range; ask medium app_port; ask high firewall ;;
     5) for key in domain admin_id tcp_range udp_range; do
@@ -98,8 +108,8 @@ while [ "$STEP" -le 5 ]; do
       3) get admin_id
          if [ -z "$RET" ] || matches "$RET" '[[:space:]]'; then complain err_admin; continue; fi
          get "$PW"; first="$RET"
-         if [ -n "$first" ] || [ "$RECONF" = 0 ]; then
-           if [ "${#first}" -lt 8 ]; then complain err_pw_short; continue; fi
+         if [ -n "$first" ] || [ "$KEEP" = 0 ]; then
+           if [ "${#first}" -lt 8 ]; then db_set "tunneler/$PW" ""; complain err_pw_short; continue; fi
            db_set tunneler/admin_pw_again "" || true
            ask high admin_pw_again
            db_go || continue
