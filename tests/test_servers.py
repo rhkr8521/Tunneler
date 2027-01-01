@@ -152,7 +152,9 @@ def test_joined_server_copies_everything_and_takes_visitors(pair):
             path = b.dir / name
             assert path.stat().st_mode & 0o077 == 0, name
             assert "test-password" not in path.read_text()
-        assert sorted((b.dir / "hostnames").read_text().split()) == sorted(
+        # 메인이 늦게 연결하면 인증서를 다시 시도하라는 "#retry" 줄이 함께 있을 수 있다
+        hosts = [line for line in (b.dir / "hostnames").read_text().splitlines() if not line.startswith("#")]
+        assert sorted(" ".join(hosts).split()) == sorted(
             "rb.example.com example.com tunnel.example.com example.com tunnel-1.example.com example.com "
             "tunnel-2.example.com example.com".split())
     pair(body)
