@@ -45,6 +45,7 @@ from routes import host_matches, RouteError, RouteTable, clean_route
 from cloudflare import Cloudflare, CloudflareError
 from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
 from turn import TurnError, TurnService
+from twofactor import TwoFactor
 
 APP_NAME = "tunneler-server"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -262,6 +263,7 @@ STATE_DEFAULTS: Dict[str, Any] = {
     "admin_ip_allow": [], "access_schedules": [], "per_tunnel_schedules": {}, "per_tunnel_ip_deny": {},
     "registration_alerts": [], "tunnel_ip_deny": [], "per_tunnel_limits": {}, "managed_tunnels": {},
     "turn": {}, "access": {}, "country_rule": {}, "per_tunnel_countries": {},
+    "deny_notes": {}, "login_blocks": {}, "two_factor": {},
 }
 
 
@@ -494,18 +496,19 @@ def tunnel_ip_blocked(ip: str, sub: str) -> bool:
             or country_blocked(ip, sub))
 
 
-def geo_needed() -> bool:
-    return any(rule.get("mode") in ("deny", "allow")
-               for rule in (STATE["country_rule"], *STATE["per_tunnel_countries"].values()))
-
-
 def geo_changed() -> None:
     drop_blocked_ips()
     broadcast_refresh()
 
 
-GEO = GeoDB(os.path.join(DATA_DIR, "countries.bin"), geo_needed, geo_changed, lambda line: ring_log(line),
+GEO = GeoDB(os.path.join(DATA_DIR, "countries.bin"), geo_changed, lambda line: ring_log(line),
             os.getenv("GEO_SOURCE", ""))
+
+
+def country_of(ip: str) -> str:
+    """화면에 보여 줄 국가 코드. 사설망은 "LAN", 알 수 없으면 빈 문자열. 대역이면 첫 주소로 본다."""
+    found = GEO.country(ip.split("/")[0])
+    return "LAN" if found is None else found
 
 
 # ===== 봇 차단 =====
@@ -762,7 +765,7 @@ class Mapping:
 
 
 class UdpFlow:
-    __slots__ = ("id", "link", "mapping", "addr", "ip", "last", "rec")
+    __slots__ = ("id", "link", "mapping", "addr", "ip", "last", "rec", "seen")
 
     def __init__(self, link: "Link", mapping: Mapping, addr: Any, ip: str, rec: Dict[str, Any], now: float):
         self.id = uuid.uuid4().bytes
@@ -801,6 +804,19 @@ def proxy_header(writer: Any) -> bytes:
     return b"PROXY UNKNOWN\r\n"
 
 
+class Presence:
+    """지금 접속 중인 방문자. (IP, 종류, 접속한 곳)마다 하나."""
+    __slots__ = ("since", "last", "open", "sockets")
+
+    def __init__(self) -> None:
+        self.since, self.last, self.open, self.sockets = now_iso(), time.monotonic(), 0, 0
+
+
+PRESENCE_SECONDS = 60.0  # 웹 방문자는 연결을 계속 열어 두지 않으므로 마지막 요청 뒤 이만큼 접속 중으로 본다
+MAX_PRESENT = 5000
+MAX_LISTED = 500  # 대시보드에 보내는 수
+
+
 class TcpStream:
     """외부 TCP 연결 하나."""
 
@@ -821,7 +837,9 @@ class TcpStream:
         self.task = asyncio.current_task()
         tunnel.streams[self.id] = self
         link.load += 1
-        tunnel.ip_inc(self.ip)
+        place = (self.ip, "private" if self.mapping.allowed else "tcp",
+                 self.mapping.target if self.mapping.allowed else str(self.mapping.port))
+        seen = tunnel.enter(*place)
         HISTORY.seen(tunnel.sub, self.ip)
         ring_log(f"TCP OPEN {tunnel.label}/{self.mapping.name} from {self.ip}")
         tunnel.event("tcp", ip=self.ip, name=self.mapping.name, port=self.mapping.port, link=link)
@@ -846,7 +864,7 @@ class TcpStream:
                 job.cancel()
             tunnel.streams.pop(self.id, None)
             link.load -= 1
-            tunnel.ip_dec(self.ip)
+            tunnel.leave(*place, seen)
             HISTORY.end(self.rec)
             with contextlib.suppress(Exception):
                 self.writer.close()
@@ -1022,7 +1040,7 @@ class Tunnel:
         self.streams: Dict[bytes, TcpStream] = {}
         self.flows: Dict[bytes, UdpFlow] = {}
         self.http: Dict[bytes, HttpExchange] = {}
-        self.ips: Dict[str, int] = {}
+        self.present: Dict[Tuple[str, str, str], Presence] = {}
         self.requests: Dict[int, int] = {}  # 상태 코드 백의 자리 -> 응답 수
         self.total_tx = self.total_rx = self.total_connections = 0
         self.arrived = asyncio.Event()
@@ -1087,6 +1105,8 @@ class Tunnel:
         if kind in ("tcp", "udp", "http") and self.sub not in WATCHED:
             return
         entry = {"at": now_iso(), "kind": kind, **data}
+        if "ip" in data:
+            entry["country"] = country_of(data["ip"])
         if link:
             entry["replica"] = link.info.get("hostname") or link.peer
         if kind not in ("tcp", "udp", "http"):
@@ -1103,15 +1123,27 @@ class Tunnel:
         self.total_tx += tx
         self.total_rx += rx
 
-    def ip_inc(self, ip: str) -> None:
-        self.ips[ip] = self.ips.get(ip, 0) + 1
+    def enter(self, ip: str, kind: str, place: str) -> Presence:
+        key = (ip, kind, place)
+        seen = self.present.get(key)
+        if seen is None:
+            seen = Presence()
+            if len(self.present) < MAX_PRESENT:
+                self.present[key] = seen
+        seen.open += 1
+        return seen
 
-    def ip_dec(self, ip: str) -> None:
-        left = self.ips.get(ip, 0) - 1
-        if left > 0:
-            self.ips[ip] = left
-        else:
-            self.ips.pop(ip, None)
+    def leave(self, ip: str, kind: str, place: str, seen: Presence) -> None:
+        seen.open -= 1
+        seen.last = time.monotonic()
+        if not seen.open and kind != "http" and self.present.get((ip, kind, place)) is seen:
+            del self.present[(ip, kind, place)]
+
+    def visitors(self) -> List[Dict[str, Any]]:
+        latest = sorted(self.present.items(), key=lambda item: item[1].since, reverse=True)[:MAX_LISTED]
+        return [{"ip": ip, "country": country_of(ip), "kind": kind, "place": place, "since": seen.since,
+                 "open": seen.open if kind != "http" else 0, "sockets": seen.sockets}
+                for (ip, kind, place), seen in latest]
 
     def policy_ok(self, fresh: bool = False) -> bool:
         now = time.monotonic()
@@ -1227,7 +1259,7 @@ class Tunnel:
                            HISTORY.start(self.sub, ip, "udp", mapping.name, mapping.port), now)
             link.load += 1
             mapping.flows[addr] = self.flows[flow.id] = flow
-            self.ip_inc(ip)
+            flow.seen = self.enter(ip, "udp", str(mapping.port))
             HISTORY.seen(self.sub, ip)
             link.post_json({"type": "udp_open", "name": mapping.name, "flow_id": str(uuid.UUID(bytes=flow.id)),
                             "target": mapping.target})
@@ -1250,7 +1282,7 @@ class Tunnel:
             return
         flow.mapping.flows.pop(flow.addr, None)
         flow.link.load -= 1
-        self.ip_dec(flow.ip)
+        self.leave(flow.ip, "udp", str(flow.mapping.port), flow.seen)
         HISTORY.end(flow.rec)
         if notify:
             flow.link.post_json({"type": "udp_close", "flow_id": str(uuid.UUID(bytes=flow.id)), "who": "server"})
@@ -1269,7 +1301,8 @@ class Tunnel:
         return len(streams) + len(flows) + len(requests)
 
     def visitor_ips(self) -> Set[str]:
-        return {*self.ips, *(x.ip for x in self.http.values())}
+        return {*(s.ip for s in self.streams.values()), *(f.ip for f in self.flows.values()),
+                *(x.ip for x in self.http.values())}
 
     def drop_all(self) -> None:
         for stream in list(self.streams.values()):
@@ -1283,6 +1316,9 @@ class Tunnel:
         """1초마다: 정책이 바뀌면 기존 연결도 끊고, 오래된 UDP 흐름을 정리한다."""
         if (self.streams or self.flows or self.http) and not self.policy_ok(fresh=True):
             self.drop_all()
+        gone = time.monotonic() - PRESENCE_SECONDS
+        for key in [k for k, seen in self.present.items() if not seen.open and seen.last < gone]:
+            del self.present[key]
         deadline = time.monotonic() - UDP_IDLE
         for flow in [f for f in self.flows.values() if f.last < deadline]:
             self.close_flow(flow, notify=True)
@@ -1627,6 +1663,17 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
                      status=gate.status, ms=0)
         return gate
     HISTORY.seen(tunnel.sub, ip)
+    place = (ip, "http", request_hostname(request)[:253])
+    seen = tunnel.enter(*place)
+    try:
+        return await answer_visitor(request, tunnel, route, ip, started, seen)
+    finally:
+        tunnel.leave(*place, seen)
+
+
+async def answer_visitor(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str,
+                         started: float, seen: Presence) -> web.StreamResponse:
+    request["presence"] = seen
     response, why = None, ""
     try:
         response = await serve_route(request, tunnel, route, ip)
@@ -1736,6 +1783,7 @@ async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, 
             if not upgrade:
                 raise StreamClosed("unexpected upgrade")
             exchange.switched = True
+            request["presence"].sockets += 1
             response.headers["Connection"], response.headers["Upgrade"] = "Upgrade", "websocket"
             response.force_close()
         await response.prepare(request)
@@ -1772,6 +1820,8 @@ async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, 
     finally:
         tunnel.http.pop(exchange.id, None)
         link.load -= 1
+        if exchange.switched:
+            request["presence"].sockets -= 1
         if upload:
             upload.cancel()
         if not finished:
@@ -1817,7 +1867,63 @@ class LoginGuard:
             del self.items[key]
 
 
-LOGIN_GUARD = LoginGuard("ADMIN LOGIN")
+class AdminGuard:
+    """대시보드 로그인에 연속으로 실패한 IP를 막는다. 서버 명령이나 대시보드에서 풀 때까지 유지한다."""
+
+    LIMIT, WINDOW, MAX_BLOCKS = 5, 86400.0, 5000
+
+    def __init__(self, blocks: Dict[str, Any]) -> None:
+        self.blocks = blocks  # 정책 파일에 저장된다
+        self.fails: Dict[str, List[float]] = {}  # key -> [실패 수, 마지막 실패]
+
+    def blocked(self, ip: str) -> bool:
+        return LoginGuard.key(ip) in self.blocks
+
+    def fail(self, ip: str) -> int:
+        """실패를 세고 남은 횟수를 돌려준다. 0이면 차단했다."""
+        now, key = time.monotonic(), LoginGuard.key(ip)
+        count, last = self.fails.get(key, (0, now))
+        count = int(count) + 1 if now - last < self.WINDOW else 1
+        ring_log(f"ADMIN LOGIN FAIL from {ip} ({count})")
+        if count < self.LIMIT:
+            self.fails[key] = [count, now]
+            return self.LIMIT - count
+        self.fails.pop(key, None)
+        while len(self.blocks) >= self.MAX_BLOCKS:
+            del self.blocks[min(self.blocks, key=lambda k: self.blocks[k]["at"])]
+        self.blocks[key] = {"at": now_iso()}
+        save_state()
+        ring_log(f"ADMIN LOGIN BLOCK {key} after {count} failures")
+        broadcast_refresh()
+        return 0
+
+    def success(self, ip: str) -> None:
+        self.fails.pop(LoginGuard.key(ip), None)
+
+    def release(self, ip: str) -> bool:
+        """IP 또는 목록에 보이는 IPv6 대역의 차단을 푼다."""
+        key = ip if "/" in ip else LoginGuard.key(ip)
+        self.fails.pop(key, None)
+        if self.blocks.pop(key, None) is None:
+            return False
+        save_state()
+        return True
+
+    def prune(self) -> None:
+        now = time.monotonic()
+        for key in [k for k, v in self.fails.items() if now - v[1] > self.WINDOW]:
+            del self.fails[key]
+
+
+LOGIN_GUARD = AdminGuard(STATE["login_blocks"])
+TWO_FACTOR = TwoFactor(STATE["two_factor"])
+
+
+def login_block_items() -> List[Dict[str, Any]]:
+    items = [{"ip": ip, "country": country_of(ip), "at": v["at"]} for ip, v in LOGIN_GUARD.blocks.items()]
+    return sorted(items, key=lambda i: i["at"], reverse=True)[:500]
+
+
 TURN_GUARD = LoginGuard("TURN API")
 
 
@@ -1847,17 +1953,19 @@ def admin_session_valid(request: web.Request) -> bool:
 
 def basic_auth_ok(request: web.Request) -> bool:
     auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Basic "):
+    # 2차 인증을 켜면 비밀번호만으로는 읽기 전용 지표(/metrics)만 볼 수 있다
+    if not auth.startswith("Basic ") or (TWO_FACTOR.enabled and request.path != "/metrics"):
         return False
     ip = client_ip(request)
-    if LOGIN_GUARD.retry_after(ip):
+    if LOGIN_GUARD.blocked(ip):
         return False
     try:
         user, password = base64.b64decode(auth[6:]).decode("utf-8").split(":", 1)
     except ValueError:
         return False
     if credentials_ok(user, password):
-        LOGIN_GUARD.success(ip)
+        if not TWO_FACTOR.enabled:  # 비밀번호를 아는 사람이 6자리 번호의 실패 횟수를 지우지 못하게 한다
+            LOGIN_GUARD.success(ip)
         return True
     LOGIN_GUARD.fail(ip)
     return False
@@ -1985,10 +2093,11 @@ def snapshot() -> Dict[str, Any]:
         "tcp_range": [TCP_START, TCP_END], "udp_range": [UDP_START, UDP_END],
         "admin_ip_allow": STATE["admin_ip_allow"], "access_schedules": STATE["access_schedules"],
         "bot_blocking": STATE["bot_blocking"],
-        "bot_flags": [{"ip": ip, "reason": m["reason"], "until": int(m["expires_at"])}
+        "bot_flags": [{"ip": ip, "country": country_of(ip), "reason": m["reason"], "until": int(m["expires_at"])}
                       for ip, m in sorted(BOT_IP_FLAGS.items()) if m["expires_at"] > now][:500],
-        "registration_alerts": STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:],
-        "tunnel_ip_deny": sorted(STATE["tunnel_ip_deny"]),
+        "registration_alerts": [{**a, "country": country_of(a["peer_ip"])}
+                                for a in STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:]],
+        "blocked": len(STATE["tunnel_ip_deny"]), "blocks_rev": _blocks_rev, "login_blocks": login_block_items(), "two_factor": TWO_FACTOR.enabled,
         "country_rule": STATE["country_rule"], "geo": GEO.snapshot(),
         "turn": TURN.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
         "cloudflare": CLOUDFLARE.snapshot(),
@@ -2140,16 +2249,23 @@ async def api_login(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "reason": "forbidden_by_ip"}, status=403)
     if not ADMIN_USER or not ADMIN_PASS:
         return web.json_response({"ok": False, "reason": "admin_not_configured"}, status=500)
-    wait = LOGIN_GUARD.retry_after(ip)
-    if wait:
-        return web.json_response({"ok": False, "reason": "too_many_attempts", "retry_after": wait},
-                                 status=429, headers={"Retry-After": str(wait)})
     body = await request.json()
+    if LOGIN_GUARD.blocked(ip):
+        return fail("ip_blocked", 403, ip=ip)
+    reason, code = "", str(body.get("code") or "").strip()
     if not credentials_ok(str(body.get("username") or "").strip(), str(body.get("password") or "")):
-        LOGIN_GUARD.fail(ip)
-        return web.json_response({"ok": False, "reason": "invalid_credentials",
-                                  "retry_after": LOGIN_GUARD.retry_after(ip)}, status=401)
+        reason = "invalid_credentials"
+    elif TWO_FACTOR.enabled:
+        if not code:
+            return fail("code_required", 401)
+        if not TWO_FACTOR.check(code):
+            reason = "invalid_code"
+    if reason:
+        left = LOGIN_GUARD.fail(ip)
+        return fail(reason, 401, left=left) if left else fail("ip_blocked", 403, ip=ip)
     LOGIN_GUARD.success(ip)
+    if TWO_FACTOR.enabled:
+        save_state()  # 쓴 번호를 기억해 다시 쓰지 못하게 한다
     token = secrets.token_urlsafe(32)
     ADMIN_SESSIONS[session_key(token)] = time.time() + ADMIN_SESSION_TTL
     ring_log(f"ADMIN LOGIN {ip}")
@@ -2230,21 +2346,88 @@ async def api_schedule_get(request: web.Request) -> web.Response:
 
 
 def drop_blocked_ips() -> int:
+    for t in TUNNELS.values():  # 막은 사람은 "지금 접속 중"에서 바로 뺀다
+        for key in [k for k in t.present if tunnel_ip_blocked(k[0], t.sub)]:
+            del t.present[key]
     return sum(t.disconnect_ip(ip) for t in list(TUNNELS.values()) for ip in t.visitor_ips()
                if tunnel_ip_blocked(ip, t.sub))
 
 
-@require_admin
-async def api_set_tunnel_deny(request: web.Request) -> web.Response:
-    deny, bad = split_rules((await request.json()).get("deny"))
-    if bad:
-        return fail("bad_rule", items=bad)
-    STATE["tunnel_ip_deny"] = deny
+# 막는 규칙은 문자열 목록으로 두고(빠르게 비교한다), 메모와 차단한 때는 deny_notes에 따로 둔다
+def deny_items(sub: str = "") -> List[Dict[str, Any]]:
+    """차단한 IP. sub가 비어 있으면 모든 터널에 적용되는 것. 최근에 막은 것이 앞에 온다."""
+    rules = (STATE["per_tunnel_ip_deny"].get(sub) or []) if sub else STATE["tunnel_ip_deny"]
+    notes = STATE["deny_notes"].get(sub) or {}
+    items = [{"ip": rule, "country": country_of(rule), "note": "", "at": "", **(notes.get(rule) or {})} for rule in rules]
+    return sorted(items, key=lambda i: i["at"], reverse=True)
+
+
+_blocks_rev = 0  # 차단 목록이 바뀔 때마다 늘어난다. 목록 자체는 길 수 있어 화면이 필요한 쪽만 읽어 간다
+
+
+def set_deny(sub: str, rules: Set[str], notes: Dict[str, Any]) -> None:
+    global _blocks_rev
+    _blocks_rev += 1
+    if not sub:
+        STATE["tunnel_ip_deny"] = sorted(rules)
+    elif rules:
+        STATE["per_tunnel_ip_deny"][sub] = sorted(rules)
+    else:
+        STATE["per_tunnel_ip_deny"].pop(sub, None)
+    notes = {rule: notes[rule] for rule in notes if rule in rules}
+    if notes:
+        STATE["deny_notes"][sub] = notes
+    else:
+        STATE["deny_notes"].pop(sub, None)
     save_state()
-    closed = drop_blocked_ips()
-    ring_log(f"ADMIN updated global deny: {len(deny)} rules closed={closed}")
+
+
+def deny_rules(sub: str) -> Tuple[Set[str], Dict[str, Any]]:
+    return (set((STATE["per_tunnel_ip_deny"].get(sub) or []) if sub else STATE["tunnel_ip_deny"]),
+            dict(STATE["deny_notes"].get(sub) or {}))
+
+
+@require_admin
+async def api_blocks(request: web.Request) -> web.Response:
+    """차단 목록 한 쪽. 검색은 IP, 메모, 국가 코드에서 찾는다."""
+    sub, search = request.match_info.get("sub", ""), request.query.get("search", "").strip().lower()
+    size = min(max(int(request.query.get("page_size") or 20), 1), 200)
+    items = [i for i in deny_items(sub) if not search or search in f"{i['ip']} {i['country']} {i['note']}".lower()]
+    pages = max(1, (len(items) + size - 1) // size)
+    page = min(max(int(request.query.get("page") or 1), 1), pages)
+    return ok(items=items[(page - 1) * size:page * size], total=len(items), page=page, pages=pages)
+
+
+@require_admin
+async def api_block(request: web.Request) -> web.Response:
+    """IP를 막거나(add), 풀거나(remove), 메모를 바꾼다(note)."""
+    sub, action, body = request.match_info.get("sub", ""), request.match_info["action"], await request.json()
+    if sub and sub not in STATE["managed_tunnels"]:
+        return fail("not_found", 404)
+    ips, bad = split_rules(body.get("ips"))
+    if bad or not ips:
+        return fail("bad_rule", items=bad)
+    note = re.sub(r"\s+", " ", str(body.get("note") or "")).strip()[:200]
+    rules, notes = deny_rules(sub)
+    if action == "remove":
+        rules -= set(ips)
+    elif action == "note":
+        for ip in rules.intersection(ips):
+            notes[ip] = {**(notes.get(ip) or {"at": ""}), "note": note}
+    else:
+        if len(rules.union(ips)) > MAX_DENY_RULES:
+            return fail("too_many_rules")
+        for ip in ips:
+            notes[ip] = {"at": notes[ip]["at"] if ip in rules and ip in notes else now_iso(),
+                         "note": note or (notes.get(ip) or {}).get("note", "")}
+        rules |= set(ips)
+    set_deny(sub, rules, notes)
+    closed = drop_blocked_ips() if action == "add" else 0
+    if action != "note":
+        ring_log(f"ADMIN {'blocked' if action == 'add' else 'unblocked'} {', '.join(ips[:5])}"
+                 f"{f' and {len(ips) - 5} more' if len(ips) > 5 else ''} on {sub or 'all tunnels'} closed={closed}")
     broadcast_refresh()
-    return ok(deny=deny, closed=closed)
+    return ok(count=len(ips), closed=closed, blocks_me=action == "add" and ip_matches(client_ip(request), ips))
 
 
 @require_admin
@@ -2305,6 +2488,105 @@ async def api_bot_unblock(request: web.Request) -> web.Response:
 
 
 @require_admin
+async def api_login_unblock(request: web.Request) -> web.Response:
+    ip = str((await request.json()).get("ip") or "").strip()
+    if not LOGIN_GUARD.release(ip):
+        return fail("not_found", 404)
+    ring_log(f"ADMIN released login block {ip}")
+    broadcast_refresh()
+    return ok()
+
+
+# ===== 서버에서 쓰는 관리 명령 (admin_cli.py) =====
+# DATA_DIR/control.sock으로만 받는다. 파일 권한 때문에 서비스 계정과 root만 연결할 수 있다.
+def sign_out_everyone() -> None:
+    ADMIN_SESSIONS.clear()
+    for feed in list(ADMIN_FEEDS):
+        spawn(close_ws(feed.ws, b"signed_out"))
+
+
+async def control_2fa(request: web.Request) -> web.Response:
+    action = request.match_info.get("action", "status")
+    if action == "begin":
+        return ok(**TWO_FACTOR.begin(ADMIN_USER, BASE_DOMAIN))
+    if action == "confirm":
+        if not TWO_FACTOR.confirm(str((await request.json()).get("code") or "")):
+            return fail("invalid_code")
+        save_state()
+        sign_out_everyone()
+        ring_log("TWO-FACTOR ENABLED from the server command")
+        broadcast_refresh()
+    elif action == "disable" and TWO_FACTOR.disable():
+        save_state()
+        ring_log("TWO-FACTOR DISABLED from the server command")
+        broadcast_refresh()
+    return ok(enabled=TWO_FACTOR.enabled)
+
+
+def block_list() -> List[Dict[str, Any]]:
+    """지금 막고 있는 모든 IP. 종류는 login, global, tunnel, bot."""
+    items = [{"kind": "login", "tunnel": "", "note": "", **i} for i in login_block_items()]
+    items += [{"kind": "global", "tunnel": "", **i} for i in deny_items()]
+    for sub in STATE["per_tunnel_ip_deny"]:
+        name = TUNNELS[sub].label if sub in TUNNELS else sub
+        items += [{"kind": "tunnel", "tunnel": name, "sub": sub, **i} for i in deny_items(sub)]
+    now = time.time()
+    return items + [{"ip": ip, "country": country_of(ip), "kind": "bot", "tunnel": "", "note": "", "at": ""}
+                    for ip, m in BOT_IP_FLAGS.items() if m["expires_at"] > now]
+
+
+async def control_blocked(request: web.Request) -> web.Response:
+    return ok(items=block_list())
+
+
+async def control_unblock(request: web.Request) -> web.Response:
+    """IP 하나의 차단을 모두 푼다. 더 넓은 대역 규칙은 지우지 않고 still로 알려 준다."""
+    rules, bad = split_rules([(await request.json()).get("ip")])
+    if bad or not rules:
+        return fail("bad_rule")
+    ip, removed, still = rules[0], [], []
+    login_key = ip if "/" in ip else LoginGuard.key(ip)
+    for item in block_list():
+        if item["ip"] == ip or (item["kind"] == "login" and item["ip"] == login_key):
+            removed.append(item)
+            if item["kind"] == "login":
+                LOGIN_GUARD.release(item["ip"])
+            elif item["kind"] == "bot":
+                BOT_IP_FLAGS.pop(ip, None)
+            else:
+                sub = item.get("sub", "")
+                kept, notes = deny_rules(sub)
+                set_deny(sub, kept - {ip}, notes)
+        elif "/" not in ip and "/" in item["ip"] and ip_matches(ip, [item["ip"]]):
+            still.append(item)
+    LOGIN_GUARD.success(ip.split("/")[0])
+    if removed:
+        ring_log(f"UNBLOCKED {ip} from the server command")
+        broadcast_refresh()
+    return ok(removed=removed, still=still)
+
+
+async def start_control() -> Optional[web.AppRunner]:
+    app = web.Application()
+    app.router.add_get("/2fa", control_2fa)
+    app.router.add_post("/2fa/{action:begin|confirm|disable}", control_2fa)
+    app.router.add_get("/blocked", control_blocked)
+    app.router.add_post("/unblock", control_unblock)
+    runner, path = web.AppRunner(app, access_log=None), os.path.join(DATA_DIR, "control.sock")
+    await runner.setup()
+    mask = os.umask(0o177)
+    try:
+        await web.UnixSite(runner, path).start()
+    except (OSError, NotImplementedError) as exc:
+        logger.error("관리 명령용 소켓을 열 수 없습니다: %s", exc)
+        await runner.cleanup()
+        return None
+    finally:
+        os.umask(mask)
+    return runner
+
+
+@require_admin
 async def api_alerts_clear(request: web.Request) -> web.Response:
     STATE["registration_alerts"] = []
     save_state()
@@ -2349,21 +2631,15 @@ def query_int(request: web.Request, name: str, default: int, low: int, high: int
 
 
 @require_admin
-async def api_clients(request: web.Request) -> web.Response:
-    sub = request.match_info["sub"]
-    days = await HISTORY.days(sub, query_int(request, "days", 30, 1, 3650))
-    return ok(sub=sub, current_ips=sorted(TUNNELS[sub].ips) if sub in TUNNELS else [],
-              history_dates=days,
-              blocked_ips=sorted(STATE["per_tunnel_ip_deny"].get(sub) or []))
-
-
-@require_admin
 async def api_client_history(request: web.Request) -> web.Response:
     sub, date = request.match_info["sub"], request.query.get("date", "").strip()
     search = request.query.get("search", "").strip().lower()
     items, total, pages, page = await HISTORY.visitors(
         sub, query_int(request, "days", 30, 1, 3650), date, search, query_int(request, "page", 1, 1, 1 << 31),
         query_int(request, "page_size", 12, 1, 100))
+    rules, _ = deny_rules(sub)
+    for item in items:
+        item["country"], item["blocked"] = country_of(item["ip"]), item["ip"] in rules
     return ok(sub=sub, date=date or None, search=search, items=items, total=total, pages=pages, page=page)
 
 
@@ -2376,24 +2652,9 @@ async def api_ip_sessions(request: web.Request) -> web.Response:
     return ok(sub=sub, ip=ip, total=total, sessions=sessions)
 
 
-@require_admin
-async def api_client_block(request: web.Request) -> web.Response:
-    sub, blocking = request.match_info["sub"], request.path.endswith("/block-ip")
-    good, bad = split_rules([(await request.json()).get("ip")])
-    if bad or not good:
-        return fail("bad_rule", items=bad)
-    rules = set(STATE["per_tunnel_ip_deny"].get(sub) or [])
-    (rules.add if blocking else rules.discard)(good[0])
-    STATE["per_tunnel_ip_deny"][sub] = sorted(rules)
-    save_state()
-    closed = drop_blocked_ips() if blocking else 0
-    ring_log(f"ADMIN {'blocked' if blocking else 'unblocked'} {good[0]} on {sub} closed={closed}")
-    broadcast_refresh()
-    return ok(sub=sub, ip=good[0], closed=closed, blocked_ips=sorted(rules))
-
-
 # ===== 터널 관리 =====
 MAX_REPLICAS = 25
+MAX_DENY_RULES = 5000
 RESTART_GRACE = 5.0  # 클라이언트가 재시작할 때 요청을 붙잡아 두는 시간(초)
 MAX_LINKS_PER_REPLICA = 8
 MAX_ROUTES = 200
@@ -2609,7 +2870,8 @@ def replica_items(t: Tunnel) -> List[Dict[str, Any]]:
     groups: Dict[str, List[Link]] = {}
     for link in t.links:
         groups.setdefault(link.info["connector"], []).append(link)
-    return [{"id": key, "hostname": ks[0].info["hostname"], "ip": ks[0].peer, "private_ip": ks[0].info["private_ip"],
+    return [{"id": key, "hostname": ks[0].info["hostname"], "ip": ks[0].peer,
+             "country": country_of(ks[0].peer), "private_ip": ks[0].info["private_ip"],
              "version": ks[0].info["version"], "arch": ks[0].info["arch"],
              "transport": sorted({k.info["transport"] for k in ks}), "links": len(ks),
              "expected": ks[0].info["expected"], "load": sum(k.load for k in ks),
@@ -2624,8 +2886,9 @@ def managed_payload(t: Tunnel) -> Dict[str, Any]:
         "id": t.sub, "name": t.record["name"], "created_at": t.record["created_at"], "status": tunnel_status(t),
         "last_seen": t.record.get("last_seen") or "", "replicas": replicas, "routes": routes,
         "connected_at": min((r["connected_at"] for r in replicas), default=""),
-        "connections": len(t.streams) + len(t.flows) + len(t.http), "current_ips": sorted(t.ips),
-        "blocked_ips": sorted(STATE["per_tunnel_ip_deny"].get(t.sub) or []),
+        "connections": len(t.streams) + len(t.flows) + len(t.http), "visitors": t.visitors(),
+        "visitor_count": len({ip for ip, _, _ in t.present}),
+        "blocked": len(STATE["per_tunnel_ip_deny"].get(t.sub) or []),
         "schedules": STATE["per_tunnel_schedules"].get(t.sub) or [],
         "country_rule": STATE["per_tunnel_countries"].get(t.sub),
         "limits": STATE["per_tunnel_limits"].get(t.sub) or {}, "usage": current_usage(t.sub),
@@ -2722,7 +2985,7 @@ async def api_managed_delete(request: web.Request, tunnel: Tunnel) -> web.Respon
     key = tunnel.sub
     async with ROUTE_LOCK:
         del STATE["managed_tunnels"][key]
-        for name in ("per_tunnel_schedules", "per_tunnel_ip_deny", "per_tunnel_limits", "per_tunnel_countries"):
+        for name in ("per_tunnel_schedules", "per_tunnel_ip_deny", "per_tunnel_limits", "per_tunnel_countries", "deny_notes"):
             STATE[name].pop(key, None)
         save_state()
         rebuild_routes()
@@ -3456,10 +3719,13 @@ async def on_startup(app: web.Application) -> None:
     await CLOUDFLARE.start()
     await GEO.start()
     app["ticker"] = asyncio.create_task(ticker())
+    app["control"] = await start_control()
 
 
 async def on_shutdown(app: web.Application) -> None:
     app["ticker"].cancel()
+    if app["control"]:
+        await app["control"].cleanup()
     for tunnel in list(TUNNELS.values()):
         tunnel.shutdown()
     await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
@@ -3526,7 +3792,11 @@ def make_app() -> web.Application:
     post("/api/admin/schedule", api_schedule_set)
     get("/api/admin/schedule/{sub}", api_schedule_get)
     post("/api/admin/schedule/{sub}", api_schedule_set)
-    post("/api/admin/tunnel-ip-deny", api_set_tunnel_deny)
+    get("/api/admin/blocks", api_blocks)
+    get("/api/admin/blocks/{sub}", api_blocks)
+    post("/api/admin/blocks/{action:add|remove|note}", api_block)
+    post("/api/admin/blocks/{action:add|remove|note}/{sub}", api_block)
+    post("/api/admin/login-unblock", api_login_unblock)
     get("/api/admin/countries", api_countries_get)
     post("/api/admin/countries", api_countries_set)
     post("/api/admin/countries/{sub}", api_countries_set)
@@ -3535,11 +3805,8 @@ def make_app() -> web.Application:
     get("/api/stats/usage/all", api_usage_all)
     get("/api/admin/limits/{sub}", api_limits_get)
     post("/api/admin/limits/{sub}", api_limits_set)
-    get("/api/admin/clients/{sub}", api_clients)
     get("/api/admin/clients/{sub}/history", api_client_history)
     get("/api/admin/clients/{sub}/sessions", api_ip_sessions)
-    post("/api/admin/clients/{sub}/block-ip", api_client_block)
-    post("/api/admin/clients/{sub}/unblock-ip", api_client_block)
     get("/api/logs/list", api_logs_list)
     get("/api/logs/get", api_logs_get)
     app.on_startup.append(on_startup)

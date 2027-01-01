@@ -19,6 +19,10 @@ case "${1:-help}" in
       enable|disable) need_root "turn $action"; exec "$APP/setup_full.sh" "--turn-$action" "${@:3}" ;;
       *) ui_err "$(t '사용법: tunneler-server turn enable [--host 이름] [--external-ip IP] | disable' 'Usage: tunneler-server turn enable [--host NAME] [--external-ip IP] | disable')"; exit 2 ;;
     esac ;;
+  2fa|blocked|unblock)
+    need_root "$*"
+    data="$(sed -n 's/^DATA_DIR=//p' /etc/default/tunneler-server 2>/dev/null | tail -n 1 | tr -d "\"'")"
+    UI_LANG="$UI_LANG" DATA_DIR="${data:-/var/lib/tunneler}" exec "$APP/.venv/bin/python" -B "$APP/admin_cli.py" "$@" ;;
   setup) need_root setup; exec dpkg-reconfigure tunneler-server ;;
   help|-h|--help)
     ui_title "Tunneler Server" "$VERSION"
@@ -26,6 +30,9 @@ case "${1:-help}" in
     ui_field logs "$(t '실시간 로그 보기' 'Follow the logs')"
     ui_field restart "$(t '서비스 다시 시작' 'Restart the service')"
     ui_field "turn enable" "$(t 'TURN 서버 켜기 (끄기: turn disable)' 'Turn on the TURN server (off: turn disable)')"
+    ui_field "2fa enable" "$(t '대시보드 2차 인증 켜기 (끄기: 2fa disable)' 'Turn on two-step sign-in (off: 2fa disable)')"
+    ui_field blocked "$(t '차단한 IP 보기' 'List blocked IP addresses')"
+    ui_field "unblock IP" "$(t 'IP 차단 풀기' 'Release a blocked IP address')"
     ui_field setup "$(t '도메인, 비밀번호, 포트 바꾸기' 'Change the domain, password or ports')"
     printf '\n' ;;
   *) ui_err "$(t "알 수 없는 명령입니다: $1" "Unknown command: $1")"; exit 2 ;;
