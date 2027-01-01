@@ -778,6 +778,7 @@ function serversPage() {
     live(d => { const v = d.servers; return v.on && !v.main_ok && [v.me, v.main, serverName(v.me)]; }, v => v && h('section', { class: 'panel' }, h('header', {},
       h('div', {}, h('h2', {}, L('메인 서버가 꺼져 있습니다', 'The main server is down')), h('p', {}, L(`경로와 차단 목록을 바꾸려면 ${josa(v[2], '을/를')} 메인으로 바꾸세요.`, `To change routes and block lists, make ${v[2]} the main server.`))),
       h('div', { class: 'actions' }, busy(L(`${josa(v[2], '을/를')} 메인으로`, `Make ${v[2]} main`), () => promoteServer(v[0], v[2]), 'primary'))))),
+    live(d => d.servers.items.filter(i => i.problem.code).map(({ name, ip, problem }) => ({ name, ip, problem })), items => items.map(serverTrouble)),
     live(d => d.servers.on && [d.servers, d.tunnels.map(t => ({ replicas: t.replicas.map(r => ({ id: r.id, hostname: r.hostname, servers: r.servers })) }))].map((x, i) => i ? x : { items: x.items.map(({ id, name, host, state: st, taking }) => ({ id, name, host, state: st, taking })) }),
       v => v && panel(L('연결 구조', 'How it connects'), null, null, serverGraph(...v))),
     live(d => d.servers, v => panel(L('서버 목록', 'Server list'), null, null, v.on ? serverTable(v)
@@ -786,6 +787,20 @@ function serversPage() {
       h('div', { class: 'seg', role: 'group', 'aria-label': L('트래픽 방식', 'Traffic') }, [['all', L('모두 나눠 받기', 'Share between all')], ['standby', L('한 대만 받고 나머지는 예비', 'One takes all, others stand by')]].map(([key, label]) =>
         h('button', { type: 'button', 'aria-pressed': String(v[0] === key), disabled: !v[1], onclick: () => v[0] !== key && act('/api/servers/mode', { mode: key }, L('트래픽 방식을 바꿨습니다', 'Traffic setting changed')) }, label))))),
   ];
+}
+
+function serverFix(i) {  // 문제와 고치는 방법
+  const ips = i.problem.ips.join(', ') || i.ip;
+  return i.problem.code === 'token_refused'
+    ? [L(`${i.name}에서 Cloudflare 토큰이 거절됩니다`, `Cloudflare refuses the token from ${i.name}`),
+      L(`Cloudflare에서 토큰을 편집해 클라이언트 IP 주소 필터링에 ${ips}를 추가하세요. 고치면 자동으로 다시 시도합니다.`, `Edit the token at Cloudflare and add ${ips} under Client IP Address Filtering. It is retried automatically.`)]
+    : [L(`${i.name}의 TCP 443에 연결할 수 없습니다`, `TCP 443 on ${i.name} cannot be reached`),
+      L('서버 업체의 방화벽에서 TCP 443을 여세요. 열려 있다면 그 서버의 /etc/tunneler/domains.log에서 인증서 오류를 확인하세요.', 'Open TCP 443 in your provider’s firewall. If it is open, look for certificate errors in /etc/tunneler/domains.log on that server.')];
+}
+function serverTrouble(i) {
+  const [title, fix] = serverFix(i);
+  return h('section', { class: 'panel' }, h('header', {}, h('div', {}, h('h2', {}, title), h('p', {}, fix)),
+    i.problem.code === 'token_refused' && h('div', { class: 'actions' }, h('a', { class: 'btn', href: 'https://dash.cloudflare.com/profile/api-tokens', target: '_blank', rel: 'noopener' }, L('Cloudflare 열기', 'Open Cloudflare')))));
 }
 
 function serverTable(v) {
@@ -853,10 +868,10 @@ function serverDialog(id, code) {
   const draw = () => {
     const found = Object.fromEntries(items.map(i => [i.key, i]));
     list.replaceChildren(...Object.keys(CHECKS).map(key => {
-      const c = found[key], waiting = !c || (key === 'link' && !c.ok);
+      const c = found[key], waiting = !c || (key === 'link' && !c.ok), trouble = key === 'link' && item()?.problem.code && serverFix(item())[1];
       const label = key === 'clients' && c ? L(`컴퓨터 ${c.want}대 중 ${c.have}대 연결`, `${c.have} of ${c.want} computers connected`) : [CHECKS[key], ports[key]].filter(Boolean).join(' ');
-      return h('li', {}, h('span', {}, label, c && !c.ok && !waiting && hint[key] && h('span', { class: 'muted small' }, hint[key])),
-        waiting ? h('span', { class: 'muted small' }, L('기다리는 중', 'Waiting')) : h('span', { class: 'tag ' + (c.ok ? 'ok' : 'bad') }, c.ok ? L('확인됨', 'OK') : key === 'clients' ? L('일부 연결 안 됨', 'Some missing') : key === 'sync' ? L('복사 중', 'Copying') : L('막혀 있음', 'Blocked')));
+      return h('li', {}, h('span', {}, label, c && !c.ok && !waiting && hint[key] && h('span', { class: 'muted small' }, hint[key]), trouble && h('span', { class: 'muted small' }, trouble)),
+        trouble && !c?.ok ? h('span', { class: 'tag bad' }, L('연결 안 됨', 'Not connected')) : waiting ? h('span', { class: 'muted small' }, L('기다리는 중', 'Waiting')) : h('span', { class: 'tag ' + (c.ok ? 'ok' : 'bad') }, c.ok ? L('확인됨', 'OK') : key === 'clients' ? L('일부 연결 안 됨', 'Some missing') : key === 'sync' ? L('복사 중', 'Copying') : L('막혀 있음', 'Blocked')));
     }));
     start.disabled = !['link', 'sync', 'web'].every(key => found[key]?.ok) || !!item()?.serving;
   };
