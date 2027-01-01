@@ -50,7 +50,8 @@
     -   Ubuntu 20.04+ (24.04 권장), Debian 12+
     -   공개 포트: `80`, `443`, 터널링에 사용할 **TCP/UDP 포트 범위** (앱 포트 `8080`은 열지 않아도 됩니다)
     -   Python 3.8+, Nginx (자동 설치)
-    -   도메인. DNS에 `example.com`과 `*.example.com`이 서버를 가리키게 합니다.
+    -   서버 주소. DNS에 `tunnel.example.com` 같은 이름의 A 레코드를 만들어 서버를 가리키게 합니다. Cloudflare라면 프록시(주황 구름)는 끕니다.
+    -   웹 주소는 설치한 뒤 대시보드에서 정합니다. [Cloudflare 도메인을 연결](#cloudflare-도메인-연결)하면 `원하는이름.example.com`의 DNS와 인증서가 자동으로 준비됩니다.
 -   **클라이언트**
     -   systemd를 쓰는 Linux, macOS, Windows 10+ (64비트), Docker
     -   Python 3.8+ (Linux는 없으면 자동으로 설치, Windows는 필요 없음)

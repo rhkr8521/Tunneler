@@ -5,42 +5,41 @@ Description-ko.UTF-8: Tunneler 서버 설정 (${step}/5)
 
 Template: tunneler/domain
 Type: string
-Description: Domain of this server:
- The dashboard opens at this domain and tunnels use names under it. In your DNS
- settings, point both the domain and *.domain to this server first. Other
- domains can be added later in the dashboard.
+Description: Address of this server:
+ The dashboard opens at this address. Its DNS A record must point to this
+ server. Example: tunnel.example.com
  .
- With "example.com" you get these addresses:
+   Dashboard     tunnel.example.com/dashboard
+   TCP port      tunnel.example.com:20000
+   Web address   any-name.example.com (added later in the dashboard)
+Description-ko.UTF-8: 이 서버의 주소:
+ 대시보드를 여는 주소입니다. DNS의 A 레코드가 이 서버를 가리켜야 합니다.
+ 예: tunnel.example.com
  .
-   Dashboard     example.com/dashboard
-   Web address   app.example.com
-   TCP port      example.com:20000
-Description-ko.UTF-8: 이 서버의 도메인:
- 이 도메인으로 대시보드를 열고, 터널은 그 아래 이름을 씁니다. 먼저 DNS 설정에서
- 도메인과 *.도메인이 모두 이 서버를 가리키게 해 두세요. 다른 도메인은 나중에
- 대시보드에서 추가할 수 있습니다.
- .
- "example.com"을 입력하면 이렇게 접속합니다.
- .
-   대시보드    example.com/dashboard
-   웹 주소     app.example.com
-   TCP 포트    example.com:20000
+   대시보드   tunnel.example.com/dashboard
+   TCP 포트   tunnel.example.com:20000
+   웹 주소    이름.example.com (대시보드에서 등록)
+
+Template: tunneler/cancelled
+Type: boolean
+Default: false
+Description: The setup questions were cancelled (internal)
 
 Template: tunneler/use_le
 Type: boolean
 Default: true
 Description: Set up HTTPS with Let's Encrypt?
- This gets a free certificate for the main domain and renews it automatically.
+ This gets a free certificate for the server address and renews it automatically.
  It protects the dashboard password and all tunnel traffic. Recommended.
  .
- The domain must already point to this server, and port 80 must be reachable
+ The address must already point to this server, and port 80 must be reachable
  from the internet. If it fails, the installation continues without HTTPS and
  you can try again later.
 Description-ko.UTF-8: Let's Encrypt로 HTTPS를 설정할까요?
- 기본 도메인의 무료 인증서를 발급하고 자동으로 갱신합니다. 대시보드 비밀번호와
+ 서버 주소의 무료 인증서를 발급하고 자동으로 갱신합니다. 대시보드 비밀번호와
  터널 통신을 보호하므로 권장합니다.
  .
- 도메인이 이미 이 서버를 가리키고, 외부에서 80 포트로 접속할 수 있어야 합니다.
+ 이 주소가 이미 이 서버를 가리키고, 외부에서 80 포트로 접속할 수 있어야 합니다.
  발급에 실패해도 설치는 계속되며 나중에 다시 시도할 수 있습니다.
 
 Template: tunneler/le_email
@@ -132,7 +131,7 @@ Default: true
 Description: Install with these settings?
  Choose No to go back to the first question.
  .
-   Domain      ${domain}
+   Address     ${domain}
    HTTPS       ${https}
    Username    ${admin}
    TCP ports   ${tcp}
@@ -141,7 +140,7 @@ Description: Install with these settings?
 Description-ko.UTF-8: 이 설정으로 설치할까요?
  "아니오"를 선택하면 첫 질문부터 다시 확인합니다.
  .
-   도메인      ${domain}
+   서버 주소   ${domain}
    HTTPS       ${https}
    아이디      ${admin}
    TCP 포트    ${tcp}
@@ -150,12 +149,12 @@ Description-ko.UTF-8: 이 설정으로 설치할까요?
 
 Template: tunneler/err_domain
 Type: error
-Description: Check the domain
- "${value}" is not a valid domain. Enter only the name, such as example.com,
- without http:// or a path.
-Description-ko.UTF-8: 도메인을 확인하세요
- "${value}"은(는) 올바른 도메인이 아닙니다. http://나 경로 없이 example.com
- 형식으로 입력하세요.
+Description: Check the address
+ "${value}" is not a valid address. Enter only the name, such as
+ tunnel.example.com, without http:// or a path.
+Description-ko.UTF-8: 서버 주소를 확인하세요
+ "${value}"은(는) 올바른 주소가 아닙니다. http://나 경로 없이
+ tunnel.example.com 형식으로 입력하세요.
 
 Template: tunneler/err_email
 Type: error
