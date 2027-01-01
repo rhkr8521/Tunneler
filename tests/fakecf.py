@@ -58,7 +58,8 @@ class FakeCloudflare:
             body = await request.json()
             if request.method == "POST":
                 address = ("A", "AAAA", "CNAME")
-                if body["type"] in address and any(r["type"] in address for r in self.named(body["name"])):
+                same = [r for r in self.named(body["name"]) if r["type"] in address]
+                if body["type"] in address and any("CNAME" in (body["type"], r["type"]) or (r["type"], r["content"]) == (body["type"], body["content"]) for r in same):
                     return fail(400, "An A, AAAA, or CNAME record with that host already exists.")
                 record = self.add(body["name"], body["type"], body["content"])
             record.update(body)

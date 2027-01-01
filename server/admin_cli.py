@@ -3,6 +3,8 @@
     admin_cli.py 2fa [enable|disable|status]
     admin_cli.py blocked
     admin_cli.py unblock <IP>...
+    admin_cli.py servers
+    admin_cli.py promote
 """
 from __future__ import annotations
 
@@ -37,7 +39,11 @@ def call(path: str, data: Any = None) -> Dict[str, Any]:
     conn = Local("localhost")
     try:
         conn.request("GET" if data is None else "POST", path, None if data is None else json.dumps(data))
-        return json.loads(conn.getresponse().read())
+        reply = json.loads(conn.getresponse().read())
+        if reply.get("reason") == "not_main":
+            die(t(f"메인 서버({reply['main']})에서 실행하세요. 메인 서버가 꺼졌다면 먼저: sudo tunneler-server promote",
+                  f"Run this on the main server ({reply['main']}). If that server is down, first run: sudo tunneler-server promote"))
+        return reply
     except PermissionError:
         die(t("root 권한이 필요합니다. sudo를 붙여 실행하세요.", "Root is required. Run this with sudo."))
     except (OSError, ValueError, http.client.HTTPException):
@@ -153,6 +159,29 @@ def unblock(ips: List[str]) -> None:
     raise SystemExit(1 if failed else 0)
 
 
+# ===== 서버 여러 대 =====
+def servers() -> None:
+    data = call("/servers")
+    if not data["items"]:
+        print("  " + t("이 서버 한 대만 쓰고 있습니다. 추가: 대시보드의 서버 > 서버 추가",
+                       "This is the only server. Add one in the dashboard under Servers > Add a server."))
+        return
+    states = {"ok": ("정상", "Up"), "down": ("응답 없음", "No answer"), "waiting": ("설치 기다리는 중", "Waiting for setup")}
+    show_table((t("이름", "Name"), t("주소", "Address"), t("상태", "State"), t("방문자", "Visitors"), t("버전", "Version")), [
+        (i["name"] + (t(" (메인)", " (main)") if i["id"] == data["main"] else ""), i["host"], t(*states.get(i["state"], (i["state"],) * 2)),
+         t("받는 중", "Taking") if i["taking"] else "-", i["version"] or "-") for i in data["items"]])
+
+
+def promote() -> None:
+    result = call("/servers/promote", {})
+    if result["ok"]:
+        print("  " + t("이 서버를 메인으로 바꿨습니다.", "This is the main server now."))
+    elif result["reason"] == "main_is_alive":
+        die(t("메인 서버가 켜져 있습니다. 대시보드의 서버에서 바꾸세요.", "The main server is up. Change it under Servers in the dashboard."))
+    else:
+        die(t("바꾸지 못했습니다: ", "Could not change it: ") + result["reason"])
+
+
 if __name__ == "__main__":
     command, rest = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
     if command == "2fa":
@@ -161,5 +190,9 @@ if __name__ == "__main__":
         blocked()
     elif command == "unblock":
         unblock(rest)
+    elif command == "servers":
+        servers()
+    elif command == "promote":
+        promote()
     else:
         die("2fa | blocked | unblock")

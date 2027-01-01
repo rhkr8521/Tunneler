@@ -40,6 +40,10 @@ if [ "$CANCELLED" = true ] && [ "$TUN_MODE" != upgrade ]; then
   db_set tunneler/cancelled false || true
   if [ "$TUN_MODE" = reconfigure ]; then
     db_stop || true
+    if [ "$(/opt/tunneler/setup_full.sh --cluster-role)" = member ]; then
+      printf '\n  This server copies its settings from the main server. Change them there.\n  이 서버의 설정은 메인 서버에서 복사됩니다. 메인 서버에서 바꾸세요.\n\n'
+      exit 0
+    fi
     printf '\n  Cancelled. The settings were not changed.\n  취소했습니다. 설정은 그대로입니다.\n\n'
     exit 0
   fi
@@ -47,6 +51,7 @@ fi
 
 if [ "$TUN_MODE" = fresh ] && { [ -z "$TUN_DOMAIN" ] || [ -z "$TUN_ADMIN_ID" ] || [ -z "$TUN_ADMIN_PW" ]; }; then
   db_stop || true
+  [ -z "${TUNNELER_JOIN:-}" ] || exit 0  # 설치 명령이 이어서 다른 서버에 연결한다
   # 질문 없이 설치한 경우: 약한 기본 비밀번호로 띄우지 않고 설정을 기다린다
   printf '\n  Tunneler Server is installed but not configured yet.\n  Tunneler 서버를 설치했습니다. 다음 명령으로 설정하세요.\n\n    sudo dpkg-reconfigure tunneler-server\n\n'
   exit 0

@@ -43,6 +43,7 @@
 | **접속자와&nbsp;차단** | 지금 누가 어느 나라에서 접속 중인지 보고, 지난 기록은 달력과 통계로 봅니다. IP나 국가별로 막을 수 있습니다. 허용 시간과 대역폭 한도도 정할 수 있습니다. |
 | **TURN&nbsp;서버** | 화상 통화 앱에 쓸 중계 서버와 임시 인증 API를 제공합니다. |
 | **끊기지&nbsp;않는&nbsp;연결** | 컴퓨터가 켜지면 자동으로 연결되고, 같은 터널을 여러 대에서 실행하면 한 대가 꺼져도 이어집니다. |
+| **서버&nbsp;여러&nbsp;대** | 터널 서버를 늘려 트래픽을 나눠 받습니다. 한 대가 꺼지면 방문자는 다른 서버로 들어갑니다. [설정 방법](docs/guide.md#서버-여러-대로-나눠-받기) |
 
 <table>
   <tr>
@@ -101,6 +102,7 @@ sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- s
 <tr><td><code>sudo tunneler-server 2fa enable</code></td><td>대시보드 2차 인증 켜기 (끄기: <code>2fa disable</code>)</td></tr>
 <tr><td><code>sudo tunneler-server blocked</code></td><td>차단한 IP 보기 (풀기: <code>unblock IP</code>)</td></tr>
 <tr><td><code>sudo tunneler-server turn enable</code></td><td>TURN 서버 켜기 (끄기: <code>turn disable</code>)</td></tr>
+<tr><td><code>sudo tunneler-server servers</code></td><td>서버가 여러 대일 때 상태 보기</td></tr>
 <tr><th align="left">클라이언트 (Linux, macOS)</th><th align="left">하는 일</th></tr>
 <tr><td><code>tunneler-client status</code></td><td>상태 보기</td></tr>
 <tr><td><code>sudo tunneler-client logs</code></td><td>실시간 로그</td></tr>

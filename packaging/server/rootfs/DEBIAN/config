@@ -33,6 +33,12 @@ env_get() {
   sed -nE "s/^[[:space:]]*$1=//p" "$ENV_FILE" | tail -n 1 | sed -E 's/^"(.*)"$/\1/; s/\\(["\\$`])/\1/g'
 }
 
+# 추가한 서버의 설정은 메인 서버에서 복사된다. 여기서 바꿀 것이 없다
+if [ "$RECONF" = 1 ] && [ -x /opt/tunneler/setup_full.sh ] && [ "$(/opt/tunneler/setup_full.sh --cluster-role 2>/dev/null)" = member ]; then
+  db_set tunneler/cancelled true || true
+  exit 0
+fi
+
 if [ "$RECONF" = 1 ]; then  # 지금 쓰고 있는 값을 기본값으로 보여 준다
   load() { [ -z "$2" ] || db_set "tunneler/$1" "$2" || true; }
   load domain "$(env_get BASE_DOMAIN)"

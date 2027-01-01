@@ -52,7 +52,6 @@ class AccessControl:
         state.setdefault("secret", secrets.token_hex(32))
         state.setdefault("users", {})
         state.setdefault("tokens", {})
-        self.used_codes: Dict[str, float] = {}
 
     # ===== 사용자와 서비스 토큰 =====
     def set_user(self, name: str, password: Any, create: bool) -> None:
@@ -103,16 +102,6 @@ class AccessControl:
         user = self.state["users"].get(data["u"])
         if data["k"] != kind or data["h"] != host or data["e"] <= time.time() or not user or user["version"] != data["v"]:
             return None
-        return data
-
-    def redeem(self, code: str, host: str) -> Optional[Dict[str, Any]]:
-        """로그인 화면에서 앱 주소로 넘어올 때 쓰는 일회용 코드."""
-        now = time.time()
-        self.used_codes = {k: v for k, v in self.used_codes.items() if v > now}
-        data = self.read("code", code, host)
-        if not data or data["n"] in self.used_codes:
-            return None
-        self.used_codes[data["n"]] = data["e"]
         return data
 
     @staticmethod

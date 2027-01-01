@@ -3,6 +3,7 @@
 #
 #   TUN_MODE=fresh        새로 설치. TUN_* 값으로 설정을 만든다
 #   TUN_MODE=reconfigure  TUN_* 값으로 설정을 바꾼다. 터널과 정책은 건드리지 않는다
+#   TUN_MODE=join         TUNNELER_JOIN의 코드로 다른 서버에서 설정을 받는다
 #   TUN_MODE=upgrade      기존 설정을 그대로 두고 프로그램만 바꾼다. 방화벽도 건드리지 않는다
 set -uo pipefail
 umask 022
@@ -67,12 +68,60 @@ save_fresh() {
   mv -f "$tmp" "$ENV_FILE"  # DATA_DIR이 있으면 설정이 끝난 서버로 본다
 }
 
+cluster_role() {  # main, member, 서버가 한 대면 빈 값
+  python3 -I - "$DATA/cluster.json" 2>/dev/null <<'PY_EOF'
+import json, sys
+data = json.load(open(sys.argv[1]))
+if data.get("me") and len(data.get("servers") or {}) > 1:
+    print("main" if data["me"] == data.get("main") else "member")
+PY_EOF
+}
+
 save_reconfigure() {
   backup "$ENV_FILE"
-  env_write "$ENV_FILE" PORT "$TUN_APP_PORT" && env_write "$ENV_FILE" BASE_DOMAIN "$TUN_DOMAIN" &&
-    env_write "$ENV_FILE" DATA_DIR "$DATA" && env_write "$ENV_FILE" TCP_PORT_RANGE "$TUN_TCP_RANGE" &&
-    env_write "$ENV_FILE" UDP_PORT_RANGE "$TUN_UDP_RANGE" && env_write "$ENV_FILE" ADMIN_USERNAME "$TUN_ADMIN_ID" || return 1
+  env_write "$ENV_FILE" PORT "$TUN_APP_PORT" && env_write "$ENV_FILE" DATA_DIR "$DATA" &&
+    env_write "$ENV_FILE" ADMIN_USERNAME "$TUN_ADMIN_ID" || return 1
+  if [[ -z "$ROLE" ]]; then  # 서버가 여러 대면 모두 같아야 하므로 바꾸지 않는다
+    env_write "$ENV_FILE" BASE_DOMAIN "$TUN_DOMAIN" && env_write "$ENV_FILE" TCP_PORT_RANGE "$TUN_TCP_RANGE" &&
+      env_write "$ENV_FILE" UDP_PORT_RANGE "$TUN_UDP_RANGE" || return 1
+  fi
   [[ -z "${TUN_ADMIN_PW:-}" ]] || env_write "$ENV_FILE" ADMIN_PASSWORD "$TUN_ADMIN_PW"
+}
+
+save_join() {  # 메인 서버에서 받은 값으로 설정한다. 관리자 비밀번호는 복사하지 않는다
+  local out tmp key
+  systemctl stop tunneler-server 2>/dev/null || true
+  out="$("$APP/.venv/bin/python" -B "$APP/cluster.py" join "$DATA")" || return 1
+  backup "$ENV_FILE"
+  tmp="$(mktemp "$ETC/env.XXXXXX")" || return 1
+  env_write "$tmp" BIND 127.0.0.1 && env_write "$tmp" PORT 8080 && env_write "$tmp" DATA_DIR "$DATA" &&
+    env_write "$tmp" LOG_LEVEL INFO || return 1
+  for key in BASE_DOMAIN TCP_PORT_RANGE UDP_PORT_RANGE; do
+    env_write "$tmp" "$key" "$(sed -n "s/^$key=//p" <<<"$out")" || return 1
+  done
+  mv -f "$tmp" "$ENV_FILE"
+}
+
+join_error() {
+  case "$(grep -oE '^(bad_code|code_expired|same_address|unreachable|too_many_attempts|dns_record_exists)\b' "$SETUP_LOG" | tail -n 1)" in
+    bad_code|code_expired) t '코드가 맞지 않거나 시간이 지났습니다. 대시보드의 서버에서 명령을 다시 복사하세요.' 'The code is wrong or has expired. Copy the command again under Servers in the dashboard.' ;;
+    same_address) t '지금 쓰는 서버와 공인 IP가 같습니다. 다른 공인 IP를 쓰는 서버에서 실행하세요.' 'This server has the same public IP as an existing one. Run it on a server with its own public IP.' ;;
+    unreachable) t '메인 서버에 연결하지 못했습니다. 인터넷 연결과 메인 서버 상태를 확인하세요.' 'Could not reach the main server. Check the internet connection and the main server.' ;;
+    too_many_attempts) t '여러 번 틀려 잠시 막혔습니다. 몇 분 뒤 다시 실행하세요.' 'Too many wrong attempts. Try again in a few minutes.' ;;
+    dns_record_exists) t '이 서버의 이름으로 된 DNS 레코드가 이미 있습니다. Cloudflare에서 지우거나 다른 이름으로 추가하세요.' 'A DNS record with this server name already exists. Remove it in Cloudflare or add the server under another name.' ;;
+    *) t '메인 서버에서 설정을 받지 못했습니다.' 'Could not get the settings from the main server.' ;;
+  esac
+}
+
+join_cert() {  # 공용 주소의 인증서를 DNS로 받는다
+  if ! has_account; then
+    certbot register --non-interactive --agree-tos --register-unsafely-without-email || return 1
+  fi
+  for _ in $(seq 1 30); do
+    grep -q "^$DOMAIN " "$HOSTS_FILE" 2>/dev/null && break
+    sleep 0.5
+  done
+  ( sync_until_settled ) && find_cert
 }
 
 # ===== 서비스 =====
@@ -202,7 +251,12 @@ find_cert() {  # 쓸 수 있는 인증서를 CERT, KEY에 담는다
     CERT="$(sed -nE 's/^[[:space:]]*ssl_certificate[[:space:]]+([^;]+);.*/\1/p' "$NGINX_CONF" | head -n 1)"
     KEY="$(sed -nE 's/^[[:space:]]*ssl_certificate_key[[:space:]]+([^;]+);.*/\1/p' "$NGINX_CONF" | head -n 1)"
   fi
-  local live="/etc/letsencrypt/live/$DOMAIN"
+  local live="/etc/letsencrypt/live/$DOMAIN" shared="/etc/letsencrypt/live/_${OWN_GROUP:-}"
+  # 서버가 여러 대면 HTTP 인증이 다른 서버로 갈 수 있다. DNS로 받은 인증서를 먼저 쓴다
+  if [[ -n "${OWN_GROUP:-}" ]] && has_cert "_$OWN_GROUP"; then
+    CERT="$shared/fullchain.pem" KEY="$shared/privkey.pem"
+    if cert_covers "$DOMAIN"; then return 0; fi
+  fi
   if [[ ! -s "$CERT" || ! -s "$KEY" ]] || ! cert_covers "$DOMAIN"; then
     CERT="$live/fullchain.pem" KEY="$live/privkey.pem"
   fi
@@ -247,7 +301,9 @@ https_server() {  # 이름들, 인증서, 키
 }
 http_server() {  # 이름, 동작(redirect 또는 proxy)
   printf '\nserver {\n'; listen 80
-  printf '  server_name %s;\n  location ^~ /.well-known/acme-challenge/ { root %s; }\n' "$1" "$ACME"
+  printf '  server_name %s;\n  location ^~ /.well-known/acme-challenge/ { root %s; try_files $uri @tunneler_servers; }\n' "$1" "$ACME"
+  # 서버가 여러 대면 다른 서버가 받고 있는 인증서의 확인 요청일 수 있다
+  printf '  location @tunneler_servers { proxy_pass http://tunneler_app; proxy_set_header Host %s; }\n' "$DOMAIN"
   "$2"
   printf '}\n'
 }
@@ -322,10 +378,10 @@ setup_https() {
 registered_hosts() {  # '호스트명 기준이름' 또는 '호스트명 -'. 서비스 계정이 쓴 목록이므로 모양이 맞는 줄만 쓴다
   [[ -f "$HOSTS_FILE" && ! -L "$HOSTS_FILE" ]] || return 0
   local name='([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?'
-  head -c 131072 "$HOSTS_FILE" | grep -xE "(\*\.)?$name( $name)?" | awk -v main="$DOMAIN" '
+  head -c 131072 "$HOSTS_FILE" | grep -xE "(\*\.)?$name( $name)?" | awk '
     { parent = $1; sub(/^[^.]*\./, "", parent)
       group = ($2 != "" && ($2 == parent || $2 == $1)) ? $2 : "-"
-      if (length($1) <= 253 && $1 != main) print $1, group }' | sort -u | head -n 200
+      if (length($1) <= 253 && 1) print $1, group }' | sort -u | head -n 200
 }
 
 addresses() { getent ahosts "$1" 2>/dev/null | awk '{print $1}' | sort -u; }
@@ -388,6 +444,8 @@ sync_until_settled() {  # systemd는 작업이 도는 동안 바뀐 목록을 �
   return "$code"
 }
 
+has_account() { compgen -G '/etc/letsencrypt/accounts/*/*/*/regr.json' >/dev/null; }
+
 has_cert() {  # 곧 만료될 인증서는 없는 것으로 보고 새로 받는다 (이 작업은 매시간 돈다)
   local live="/etc/letsencrypt/live/$1"
   [[ -s "$live/privkey.pem" ]] && openssl x509 -in "$live/fullchain.pem" -noout -checkend 7200 >/dev/null 2>&1
@@ -407,7 +465,7 @@ issue_by_dns() {  # 기준 이름과 그 아래 이름 전부. 연결된 Cloudfl
 }
 
 sync_domains() {
-  local host other group name record tries next last now retry
+  local host other group name record tries next last now retry own=''
   declare -gA HTTPS_OF=() LIVE_OF=() GROUP_OF=()
   local -A used=()
   exec 9>"$ETC/domains.lock"; flock 9 || return 1
@@ -415,13 +473,17 @@ sync_domains() {
   [[ -n "$DOMAIN" ]] && command -v nginx >/dev/null || return 0
   grep -q '^upstream tunneler_app ' "$NGINX_CONF" 2>/dev/null || { echo "nginx is not managed by Tunneler"; return 0; }
   install -d -m 0700 "$DOMAINS_DIR"
-  find_cert || true
-  HOSTS=()
+  HOSTS=() OWN_GROUP=''
   while read -r host group; do
+    if [[ "$host" == "$DOMAIN" ]]; then  # 대시보드 주소는 nginx 기본 설정이 맡는다. 서버가 여러 대일 때만 인증서를 여기서 받는다
+      [[ "$group" == - ]] || OWN_GROUP="$group"
+      continue
+    fi
     # Cloudflare에 연결하지 않은 와일드카드는 받아 둔 인증서가 있을 때만 맡는다
     [[ "$group" != - || "$host" != \** ]] || has_cert "_${host#*.}" || continue
     HOSTS+=("$host"); [[ "$group" == - ]] || GROUP_OF[$host]="$group"
   done < <(registered_hosts)
+  find_cert || true
   # 대시보드에서 다시 시도를 누르면 번호가 바뀐다. 기다리던 시간을 없앤다
   retry="$(sed -nE 's/^#retry ([0-9]{1,12})$/\1/p' "$HOSTS_FILE" 2>/dev/null | tail -n 1)"
   if [[ -n "$retry" && "$retry" != "$(cat "$ETC/domains.retry" 2>/dev/null)" ]]; then
@@ -429,6 +491,24 @@ sync_domains() {
     while IFS= read -r record; do : >"$record"; done < <(find "$DOMAINS_DIR" -type f -size +0)
   fi
   now="$(date +%s)"
+  if [[ -n "$OWN_GROUP" ]]; then
+    own="_$OWN_GROUP" record="$DOMAINS_DIR/_$OWN_GROUP"
+    if ! has_cert "$own" && command -v certbot >/dev/null && has_account; then
+      read -r tries next last < <(cat "$record" 2>/dev/null; echo) || true
+      tries="${tries:-0}"
+      if ((now >= ${next:-0})); then
+        if issue_by_dns "$OWN_GROUP"; then : >"$record"; find_cert || true
+        else printf '%s %s failed\n' "$((tries + 1))" "$((now + (tries < 4 ? 3600 << tries : 86400)))" >"$record"; fi
+      fi
+    fi
+  fi
+  # 지금 대시보드 주소에 쓰는 인증서가 여기서 받은 것이면 지우지 않는다
+  if [[ "$CERT" == /etc/letsencrypt/live/_*/fullchain.pem ]]; then
+    name="$(basename "$(dirname "$CERT")")"; used[$name]=1; touch "$DOMAINS_DIR/$name"
+  fi
+  if [[ -n "$CERT" ]] && nginx_conf_is_ours && ! grep -qF "ssl_certificate $CERT;" "$NGINX_CONF"; then
+    apply_nginx || echo "nginx rejected the new certificate"
+  fi
   for host in "${HOSTS[@]}"; do
     group="${GROUP_OF[$host]:-}"
     if [[ -n "$CERT" ]] && cert_covers "${host/#\*/any}"; then HTTPS_OF[$host]=main; continue; fi
@@ -440,7 +520,7 @@ sync_domains() {
     done
     [[ -z "${HTTPS_OF[$host]:-}" ]] || continue
     # 설치할 때 HTTPS를 고르지 않았다면(약관에 동의한 계정이 없으면) 대신 발급받지 않는다
-    if ! command -v certbot >/dev/null || ! compgen -G '/etc/letsencrypt/accounts/*/*/*/regr.json' >/dev/null; then HTTPS_OF[$host]=off
+    if ! command -v certbot >/dev/null || ! has_account; then HTTPS_OF[$host]=off
     else HTTPS_OF[$host]=pending; fi
   done
   apply_domains || { echo "nginx rejected the hostname config"; return 1; }
@@ -662,6 +742,7 @@ case "${1:-}" in
   --sync-domains) sync_until_settled 2>&1 | tee -a "$SETUP_LOG"; exit "${PIPESTATUS[0]}" ;;
   --turn-enable) shift; turn_enable "$@"; exit 0 ;;
   --turn-disable) turn_disable; exit 0 ;;
+  --cluster-role) cluster_role; exit 0 ;;
 esac
 
 ui_title "Tunneler Server" "$VERSION"
@@ -671,7 +752,17 @@ ui_step "$(t 'Python 환경 준비' 'Python environment')" prepare_venv "$APP" |
           'Could not install the Python packages. Check the internet connection and retry with "sudo dpkg --configure -a".')"
 "$APP/.venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
   WARNINGS+=("$(t '이 배포판은 Python이 오래되어 일부 보안 수정을 받을 수 없습니다. Ubuntu 22.04, Debian 12 이상으로 올리세요.' 'The Python in this release is too old for some security fixes. Move to Ubuntu 22.04, Debian 12 or later.')|")
-if [[ $MODE != upgrade ]]; then
+ROLE="$(cluster_role)"
+if [[ $MODE == join ]]; then
+  ui_step "$(t '메인 서버에서 설정 받기' 'Settings from the main server')" save_join || {
+    ui_err "$(join_error)"
+    [[ ! -f "$UNIT" ]] || systemctl start tunneler-server >>"$SETUP_LOG" 2>&1  # 쓰던 서버였다면 다시 켠다
+    exit 1
+  }
+elif [[ $MODE != upgrade ]]; then
+  [[ -z "$ROLE" || ( "$TUN_DOMAIN" == "$(env_get "$ENV_FILE" BASE_DOMAIN)" && "$TUN_TCP_RANGE" == "$(env_get "$ENV_FILE" TCP_PORT_RANGE)" &&
+    "$TUN_UDP_RANGE" == "$(env_get "$ENV_FILE" UDP_PORT_RANGE)" ) ]] ||
+    WARNINGS+=("$(t '서버를 여러 대 쓰는 동안에는 도메인과 포트 범위를 바꿀 수 없어 그대로 두었습니다.' 'The domain and port ranges were kept, because they cannot change while several servers are in use.')|")
   ui_step "$(t '설정 저장' 'Configuration')" "save_$MODE" || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
 fi
 chmod 600 "$ENV_FILE"
@@ -689,23 +780,34 @@ if [[ $OPEN_FIREWALL == Y ]]; then
 fi
 setup_nginx
 setup_https
+if [[ $MODE == join ]] && nginx_conf_is_ours && ! ui_step "$(t 'HTTPS 인증서 발급 (1분쯤 걸립니다)' 'HTTPS certificate (about a minute)')" join_cert; then
+  WARNINGS+=("$(t '인증서를 받지 못했습니다. 한 시간마다 다시 시도합니다. 이유 보기:' 'No certificate yet. It is retried every hour. See why:')|sudo cat $ETC/setup.log")
+fi
 # TURN을 켠 뒤에 HTTPS 인증서가 생겼으면 여기서 연결한다. 서버가 알아채고 TLS 포트를 연다
 if [[ "$(env_get "$ENV_FILE" TURN_ENABLED)" == 1 ]]; then connect_turn_cert >>"$SETUP_LOG" 2>&1 || true; fi
 systemctl start --no-block tunneler-domains.service >>"$SETUP_LOG" 2>&1 || true
 ui_rule
 
+if [[ $MODE == join ]]; then
+  printf '  %s%s%s\n\n' "$C_BOLD" "$(t '서버를 추가했습니다. 대시보드의 서버에서 확인하고 트래픽 받기 시작을 누르세요.' 'The server was added. Check it under Servers in the dashboard, then press Start taking traffic.')" "$C_OFF"
+fi
 SCHEME=http
 [[ -n "$DOMAIN" ]] && find_cert && SCHEME=https
 case "$MODE" in
+  join) ;;
   upgrade) printf '  %s%s%s\n\n' "$C_BOLD" "$(t '업데이트가 끝났습니다. 설정과 터널은 그대로입니다.' 'Updated. Your settings and tunnels are unchanged.')" "$C_OFF" ;;
   *) printf '  %s%s%s\n\n' "$C_BOLD" "$(t '서버가 준비되었습니다.' 'Your server is ready.')" "$C_OFF" ;;
 esac
 [[ -z "$DOMAIN" ]] || ui_field "$(t '대시보드' 'Dashboard')" "$SCHEME://$DOMAIN/dashboard"
-ui_field "$(t '관리자' 'Admin')" "$(env_get "$ENV_FILE" ADMIN_USERNAME)"
-ui_field "$(t '설정 변경' 'Reconfigure')" "sudo dpkg-reconfigure tunneler-server"
-if [[ $MODE == fresh ]]; then
+if [[ $MODE != join && "$ROLE" != member ]]; then
+  ui_field "$(t '관리자' 'Admin')" "$(env_get "$ENV_FILE" ADMIN_USERNAME)"
+  ui_field "$(t '설정 변경' 'Reconfigure')" "sudo dpkg-reconfigure tunneler-server"
+fi
+if [[ $MODE == fresh || $MODE == join ]]; then
   ui_field "$(t '열어 둘 포트' 'Ports to allow')" "TCP 80, 443, $(env_get "$ENV_FILE" TCP_PORT_RANGE) / UDP $(env_get "$ENV_FILE" UDP_PORT_RANGE)"
   ui_note "$(t '서버 업체의 방화벽이 따로 있으면 거기에서도 허용하세요.' 'If your provider has its own firewall, allow them there too.')"
+fi
+if [[ $MODE == fresh ]]; then
   printf '\n'
   ui_note "$(t '이제 대시보드에서 터널을 만드세요. 다른 컴퓨터를 연결하는 명령이 나옵니다.' 'Now create a tunnel in the dashboard. It gives you the command that connects another computer.')"
 fi
