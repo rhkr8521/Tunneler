@@ -174,6 +174,9 @@ def clean_route(raw: Any, base_domain: str = "") -> Dict[str, Any]:
             raise RouteError("bad_remote_port") from None
         if not 0 <= route["port"] <= 65535:
             raise RouteError("bad_remote_port")
+        if kind == "tcp":
+            options = raw.get("options")
+            route["options"] = {"proxy_protocol": True} if isinstance(options, dict) and options.get("proxy_protocol") else {}
     return route
 
 

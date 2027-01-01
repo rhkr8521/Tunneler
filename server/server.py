@@ -33,15 +33,17 @@ import time
 import uuid
 from collections import deque
 from logging.handlers import TimedRotatingFileHandler
-from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import quote, urlsplit
 
 from aiohttp import WSCloseCode, WSMsgType, web
 
 import access
 from access import AccessControl, AccessError
+from history import History
 from routes import host_matches, RouteError, RouteTable, clean_route
 from cloudflare import Cloudflare, CloudflareError
+from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
 from turn import TurnError, TurnService
 
 APP_NAME = "tunneler-server"
@@ -76,9 +78,7 @@ DATA_DIR = os.getenv("DATA_DIR", "/opt/tunneler")
 LOG_DIR = os.getenv("LOG_DIR", "/var/log/tunneler")
 STATE_FILE = os.getenv("ADMIN_STATE_FILE", os.path.join(DATA_DIR, "admin_state.json"))
 USAGE_FILE = os.getenv("USAGE_FILE", os.path.join(DATA_DIR, "usage.json"))
-IP_HISTORY_FILE = os.getenv("IPHIST_FILE", os.path.join(DATA_DIR, "ip_history.json"))
-IPHIST_TIMES_FILE = os.getenv("IPHIST_TIMES_FILE", os.path.join(DATA_DIR, "ip_history_times.json"))
-SESSIONS_FILE = os.getenv("SESSIONS_FILE", os.path.join(DATA_DIR, "ip_sessions.json"))
+HISTORY_FILE = os.getenv("HISTORY_FILE", os.path.join(DATA_DIR, "history.db"))
 
 ADMIN_USER = os.getenv("ADMIN_USERNAME", "")
 ADMIN_PASS = os.getenv("ADMIN_PASSWORD", "")
@@ -261,7 +261,7 @@ class JsonStore:
 STATE_DEFAULTS: Dict[str, Any] = {
     "admin_ip_allow": [], "access_schedules": [], "per_tunnel_schedules": {}, "per_tunnel_ip_deny": {},
     "registration_alerts": [], "tunnel_ip_deny": [], "per_tunnel_limits": {}, "managed_tunnels": {},
-    "turn": {}, "access": {},
+    "turn": {}, "access": {}, "country_rule": {}, "per_tunnel_countries": {},
 }
 
 
@@ -310,12 +310,10 @@ def save_state(now: bool = True) -> None:
 
 # ===== 기록 =====
 USAGE = JsonStore(USAGE_FILE, 10.0)
-IP_HISTORY = JsonStore(IP_HISTORY_FILE, 30.0)
-IP_TIMES = JsonStore(IPHIST_TIMES_FILE, 30.0)
-SESSIONS = JsonStore(SESSIONS_FILE, 30.0)
-STORES = (USAGE, IP_HISTORY, IP_TIMES, SESSIONS)
-MAX_TIMES_PER_DAY = 200
-MAX_SESSIONS_PER_DAY = 300
+STORES = (USAGE,)
+HISTORY = History(HISTORY_FILE, HISTORY_DAYS, logger.warning)
+HISTORY.import_json(*(os.path.join(DATA_DIR, name) for name in
+                      ("ip_history_times.json", "ip_sessions.json", "ip_history.json")))
 
 
 def _date_keys(now: Optional[datetime.datetime] = None) -> Tuple[str, str, str]:
@@ -348,62 +346,12 @@ def current_usage(sub: str) -> Dict[str, int]:
     return result
 
 
-def record_ip_seen(sub: str, ip: str) -> None:
-    now = datetime.datetime.now()
-    day, stamp = now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")
-    by_ip = IP_TIMES.data.setdefault(sub, {}).setdefault(day, {})
-    times = by_ip.get(ip)
-    if times is None:
-        times = by_ip[ip] = []
-        seen = IP_HISTORY.data.setdefault(sub, {}).setdefault(day, [])
-        if ip not in seen:
-            seen.append(ip)
-            IP_HISTORY.dirty = True
-    if not times or times[-1] != stamp:
-        times.append(stamp)
-        if len(times) > MAX_TIMES_PER_DAY:
-            del times[1:len(times) - MAX_TIMES_PER_DAY + 1]  # 첫 접속 시각은 남긴다
-        IP_TIMES.dirty = True
-
-
-def start_session(sub: str, ip: str, proto: str, mapping: str, port: int) -> Dict[str, Any]:
-    now = datetime.datetime.now().replace(microsecond=0)
-    rec = {"start": now.isoformat(), "end": None, "proto": proto, "mapping": mapping, "remote_port": port}
-    items = SESSIONS.data.setdefault(sub, {}).setdefault(now.strftime("%Y-%m-%d"), {}).setdefault(ip, [])
-    items.append(rec)
-    if len(items) > MAX_SESSIONS_PER_DAY:
-        del items[0]
-    SESSIONS.dirty = True
-    return rec
-
-
-def end_session(rec: Dict[str, Any]) -> None:
-    if not rec.get("end"):
-        rec["end"] = datetime.datetime.now().replace(microsecond=0).isoformat()
-        SESSIONS.dirty = True
-
-
-def close_stale_sessions() -> None:
-    """이전 실행에서 비정상 종료되어 끝나지 않은 세션을 정리한다."""
-    for days in SESSIONS.data.values():
-        for ips in days.values():
-            for items in ips.values():
-                for rec in items:
-                    if not rec.get("end"):
-                        rec["end"] = rec.get("start")
-                        SESSIONS.dirty = True
-
-
-def prune_history() -> None:
-    cutoff = (datetime.datetime.now() - datetime.timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d")
-    for store in (IP_HISTORY, IP_TIMES, SESSIONS):
-        for sub in list(store.data):
-            days = store.data[sub]
-            for day in [d for d in days if d < cutoff]:
-                del days[day]
-                store.dirty = True
-            if not days:
-                del store.data[sub]
+def prune_usage() -> None:
+    for usage in USAGE.data.values():
+        for period, keep in (("daily", 400), ("weekly", 120)):
+            bucket = usage.get(period) or {}
+            for key in sorted(bucket)[:-keep]:
+                del bucket[key]
 
 
 # ===== IP 규칙 =====
@@ -524,8 +472,40 @@ def admin_ip_ok(ip: str) -> bool:
     return not allow or ip_matches(ip, allow)
 
 
+def country_rule(sub: str) -> Dict[str, Any]:
+    """이 터널에 적용되는 국가 규칙. 터널에 따로 정한 것이 있으면 전체 규칙 대신 쓴다."""
+    return STATE["per_tunnel_countries"].get(sub) or STATE["country_rule"]
+
+
+def country_blocked(ip: str, sub: str) -> bool:
+    rule = country_rule(sub)
+    mode = rule.get("mode")
+    if mode not in ("deny", "allow"):
+        return False
+    country = GEO.country(ip)
+    if country is None:  # 사설망
+        return False
+    # 나라를 알 수 없는 주소는 '허용한 국가만'일 때 막는다
+    return (country in rule["countries"]) == (mode == "deny")
+
+
 def tunnel_ip_blocked(ip: str, sub: str) -> bool:
-    return ip_matches(ip, STATE["tunnel_ip_deny"]) or ip_matches(ip, STATE["per_tunnel_ip_deny"].get(sub) or ())
+    return (ip_matches(ip, STATE["tunnel_ip_deny"]) or ip_matches(ip, STATE["per_tunnel_ip_deny"].get(sub) or ())
+            or country_blocked(ip, sub))
+
+
+def geo_needed() -> bool:
+    return any(rule.get("mode") in ("deny", "allow")
+               for rule in (STATE["country_rule"], *STATE["per_tunnel_countries"].values()))
+
+
+def geo_changed() -> None:
+    drop_blocked_ips()
+    broadcast_refresh()
+
+
+GEO = GeoDB(os.path.join(DATA_DIR, "countries.bin"), geo_needed, geo_changed, lambda line: ring_log(line),
+            os.getenv("GEO_SOURCE", ""))
 
 
 # ===== 봇 차단 =====
@@ -764,7 +744,7 @@ class SendWindow:
 class Mapping:
     """공개 포트 하나와 연결할 서비스."""
 
-    __slots__ = ("key", "name", "port", "target", "server", "transport", "flows", "allowed")
+    __slots__ = ("key", "name", "port", "target", "server", "transport", "flows", "allowed", "proxy_protocol")
 
     def __init__(self, key: str, name: str, port: int, target: str):
         self.key, self.name, self.port, self.target = key, name, port, target
@@ -772,6 +752,7 @@ class Mapping:
         self.transport: Optional[asyncio.DatagramTransport] = None
         self.flows: Dict[Any, "UdpFlow"] = {}
         self.allowed: Any = None  # 비공개 경로: 아직 접속 권한이 있는지 확인하는 함수
+        self.proxy_protocol = False  # 앱에 방문자의 IP를 PROXY protocol로 먼저 알린다
 
     def close(self) -> None:
         if self.server:
@@ -790,7 +771,9 @@ class UdpFlow:
 
 
 class HttpExchange:
-    def __init__(self, link: "Link"):
+    def __init__(self, link: "Link", ip: str):
+        self.ip = ip
+        self.switched = False  # 웹소켓
         self.id = uuid.uuid4().bytes
         self.link = link
         self.head: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -806,6 +789,18 @@ class HttpExchange:
         self.inbox._ready.set()
 
 
+def proxy_header(writer: Any) -> bytes:
+    """PROXY protocol v1의 첫 줄. 앱은 이 줄에서 방문자의 IP를 읽는다."""
+    try:
+        (peer, peer_port), (local, local_port) = (writer.get_extra_info(k)[:2] for k in ("peername", "sockname"))
+        ips = [ipaddress.ip_address(normalize_ip(ip.split("%")[0]) or "") for ip in (peer, local)]
+        if ips[0].version == ips[1].version:
+            return f"PROXY TCP{ips[0].version} {ips[0]} {ips[1]} {peer_port} {local_port}\r\n".encode()
+    except (TypeError, ValueError):
+        pass
+    return b"PROXY UNKNOWN\r\n"
+
+
 class TcpStream:
     """외부 TCP 연결 하나."""
 
@@ -815,7 +810,7 @@ class TcpStream:
         self.reader, self.writer = reader, writer
         self.inbox = Inbox(RECV_WINDOW + CHUNK)
         self.window = SendWindow(link.peer_window)
-        self.rec = start_session(tunnel.sub, ip, "tcp", mapping.name, mapping.port)
+        self.rec = HISTORY.start(tunnel.sub, ip, "tcp", mapping.name, mapping.port)
         self.last = time.monotonic()
         self.peer_closed = False
         self.eof_done = False
@@ -827,7 +822,7 @@ class TcpStream:
         tunnel.streams[self.id] = self
         link.load += 1
         tunnel.ip_inc(self.ip)
-        record_ip_seen(tunnel.sub, self.ip)
+        HISTORY.seen(tunnel.sub, self.ip)
         ring_log(f"TCP OPEN {tunnel.label}/{self.mapping.name} from {self.ip}")
         tunnel.event("tcp", ip=self.ip, name=self.mapping.name, port=self.mapping.port, link=link)
         jobs: Set[asyncio.Task] = set()
@@ -852,7 +847,7 @@ class TcpStream:
             tunnel.streams.pop(self.id, None)
             link.load -= 1
             tunnel.ip_dec(self.ip)
-            end_session(self.rec)
+            HISTORY.end(self.rec)
             with contextlib.suppress(Exception):
                 self.writer.close()
             if not self.peer_closed:
@@ -860,6 +855,10 @@ class TcpStream:
 
     async def _to_client(self) -> None:
         tunnel, link = self.tunnel, self.link
+        if self.mapping.proxy_protocol:
+            header = proxy_header(self.writer)
+            self.window.available -= len(header)
+            await link.send_frame(F_TCP_DATA, self.id, header)
         while True:
             chunk = await self.reader.read(await self.window.wait())
             self.last = time.monotonic()
@@ -977,10 +976,23 @@ class Link:
         self._sender = spawn(self._send_loop())
 
     async def send_json(self, data: Dict[str, Any]) -> None:
-        await self.ws.send_str(json.dumps(data, separators=(",", ":")))
+        with self._noticing_loss():
+            await self.ws.send_str(json.dumps(data, separators=(",", ":")))
 
     async def send_frame(self, kind: int, sid: bytes, payload: bytes = b"") -> None:
-        await self.pacer.send(bytes((kind,)) + sid, payload)
+        with self._noticing_loss():
+            await self.pacer.send(bytes((kind,)) + sid, payload)
+
+    @contextlib.contextmanager
+    def _noticing_loss(self) -> Iterator[None]:
+        """끊긴 연결은 정리되기 전까지 가장 한가해 보인다. 보내다 실패하면 바로 선택에서 뺀다."""
+        try:
+            yield
+        except (ConnectionError, RuntimeError):
+            self.draining = True
+            if self.tunnel:
+                self.tunnel.lost_at = time.monotonic()
+            raise
 
     def post(self, item: Any) -> None:
         with contextlib.suppress(asyncio.QueueFull):
@@ -1109,6 +1121,9 @@ class Tunnel:
         return self._policy
 
     def visitor_ok(self, ip: str, mapping: Mapping, proto: str) -> bool:
+        if country_blocked(ip, self.sub):
+            self.event(proto, ip=ip, port=mapping.port, name=mapping.name, error="country_blocked")
+            return False
         if bot_ip_blocked(ip) or tunnel_ip_blocked(ip, self.sub) or not self.policy_ok():
             return False
         if STATE["bot_blocking"]["enabled"]:
@@ -1157,10 +1172,13 @@ class Tunnel:
         for (proto, key), route in wanted.items():
             name = route["description"] or f"{proto}-{route['port']}"
             mapping = (self.tcp if proto == "tcp" else self.udp).get(key)
-            if mapping:
-                mapping.name, mapping.target = name, route["service"]  # 이미 열린 연결은 그대로 둔다
+            proxy_protocol = bool((route.get("options") or {}).get("proxy_protocol"))
+            if mapping:  # 이미 열린 연결은 그대로 둔다
+                mapping.name, mapping.target, mapping.proxy_protocol = name, route["service"], proxy_protocol
                 continue
-            reason = await self.open_port(proto, Mapping(key, name, route["port"], route["service"]))
+            mapping = Mapping(key, name, route["port"], route["service"])
+            mapping.proxy_protocol = proxy_protocol
+            reason = await self.open_port(proto, mapping)
             if reason:
                 self.port_errors[key] = reason
             else:
@@ -1206,11 +1224,11 @@ class Tunnel:
             if link is None:
                 return
             flow = UdpFlow(link, mapping, addr, ip,
-                           start_session(self.sub, ip, "udp", mapping.name, mapping.port), now)
+                           HISTORY.start(self.sub, ip, "udp", mapping.name, mapping.port), now)
             link.load += 1
             mapping.flows[addr] = self.flows[flow.id] = flow
             self.ip_inc(ip)
-            record_ip_seen(self.sub, ip)
+            HISTORY.seen(self.sub, ip)
             link.post_json({"type": "udp_open", "name": mapping.name, "flow_id": str(uuid.UUID(bytes=flow.id)),
                             "target": mapping.target})
             self.event("udp", ip=ip, name=mapping.name, port=mapping.port, link=link)
@@ -1233,7 +1251,7 @@ class Tunnel:
         flow.mapping.flows.pop(flow.addr, None)
         flow.link.load -= 1
         self.ip_dec(flow.ip)
-        end_session(flow.rec)
+        HISTORY.end(flow.rec)
         if notify:
             flow.link.post_json({"type": "udp_close", "flow_id": str(uuid.UUID(bytes=flow.id)), "who": "server"})
 
@@ -1241,21 +1259,29 @@ class Tunnel:
     def disconnect_ip(self, ip: str) -> int:
         streams = [s for s in self.streams.values() if s.ip == ip]
         flows = [f for f in self.flows.values() if f.ip == ip]
+        requests = [x for x in self.http.values() if x.ip == ip]
         for stream in streams:
             stream.abort()
         for flow in flows:
             self.close_flow(flow, notify=True)
-        return len(streams) + len(flows)
+        for exchange in requests:
+            exchange.fail("blocked")
+        return len(streams) + len(flows) + len(requests)
+
+    def visitor_ips(self) -> Set[str]:
+        return {*self.ips, *(x.ip for x in self.http.values())}
 
     def drop_all(self) -> None:
         for stream in list(self.streams.values()):
             stream.abort()
         for flow in list(self.flows.values()):
             self.close_flow(flow, notify=True)
+        for exchange in [x for x in self.http.values() if x.switched]:
+            exchange.fail("policy")
 
     def tick(self) -> None:
         """1초마다: 정책이 바뀌면 기존 연결도 끊고, 오래된 UDP 흐름을 정리한다."""
-        if (self.streams or self.flows) and not self.policy_ok(fresh=True):
+        if (self.streams or self.flows or self.http) and not self.policy_ok(fresh=True):
             self.drop_all()
         deadline = time.monotonic() - UDP_IDLE
         for flow in [f for f in self.flows.values() if f.last < deadline]:
@@ -1589,6 +1615,9 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
         note_suspicious(ip, f"host:{request.host}{request.path}", SCAN_THRESHOLD)
         return error_response(request, "no_route")
     if tunnel_ip_blocked(ip, tunnel.sub) or not access_allowed(tunnel.sub):
+        if country_blocked(ip, tunnel.sub):
+            tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
+                         status=403, ms=0, error="country_blocked")
         return error_response(request, "forbidden")
     if not tunnel.policy_ok():
         return error_response(request, "quota")
@@ -1597,7 +1626,7 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
         tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
                      status=gate.status, ms=0)
         return gate
-    record_ip_seen(tunnel.sub, ip)
+    HISTORY.seen(tunnel.sub, ip)
     response, why = None, ""
     try:
         response = await serve_route(request, tunnel, route, ip)
@@ -1636,16 +1665,19 @@ async def serve_route(request: web.Request, tunnel: Tunnel, route: Optional[Dict
     link = await tunnel.ready_link()
     if link is None:
         return error_response(request, "tunnel_down")
-    try:
-        return await proxy_http(request, tunnel, link, ip, route)
-    except ConnectionLost:
-        # 앱이 응답하기 전에 연결이 끊겼다. 두 번 실행해도 안전한 요청만 다른 연결로 다시 보낸다
-        if request.method not in ("GET", "HEAD", "OPTIONS") or request.can_read_body:
-            raise
-        link = await tunnel.ready_link(avoid=link)
-        if link is None:
-            raise
-        return await proxy_http(request, tunnel, link, ip, route)
+    # 컴퓨터가 갑자기 꺼지면 연결 여러 개가 차례로 끊긴다. 남은 연결을 만날 때까지 다시 보낸다
+    for _ in range(MAX_LINKS_PER_REPLICA * 2):
+        try:
+            return await proxy_http(request, tunnel, link, ip, route)
+        except (ConnectionLost, ConnectionError):
+            # 앱이 응답하기 전에 연결이 끊겼다. 두 번 실행해도 안전한 요청만 다른 연결로 다시 보낸다
+            if request.method not in ("GET", "HEAD", "OPTIONS") or request.can_read_body:
+                raise
+            following = await tunnel.ready_link(avoid=link)
+            if following is None:
+                raise
+            link = following
+    return error_response(request, "bad_gateway")
 
 
 def request_target(request: web.Request) -> str:
@@ -1655,7 +1687,7 @@ def request_target(request: web.Request) -> str:
 
 async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, route: Dict[str, Any]
                      ) -> web.StreamResponse:
-    exchange = HttpExchange(link)
+    exchange = HttpExchange(link, ip)
     tunnel.http[exchange.id] = exchange
     link.load += 1
     sid = str(uuid.UUID(bytes=exchange.id))
@@ -1703,6 +1735,7 @@ async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, 
         if switched:
             if not upgrade:
                 raise StreamClosed("unexpected upgrade")
+            exchange.switched = True
             response.headers["Connection"], response.headers["Upgrade"] = "Upgrade", "websocket"
             response.force_close()
         await response.prepare(request)
@@ -1956,6 +1989,7 @@ def snapshot() -> Dict[str, Any]:
                       for ip, m in sorted(BOT_IP_FLAGS.items()) if m["expires_at"] > now][:500],
         "registration_alerts": STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:],
         "tunnel_ip_deny": sorted(STATE["tunnel_ip_deny"]),
+        "country_rule": STATE["country_rule"], "geo": GEO.snapshot(),
         "turn": TURN.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
         "cloudflare": CLOUDFLARE.snapshot(),
         "tunnels": [managed_payload(t) for t in TUNNELS.values()],
@@ -2196,7 +2230,7 @@ async def api_schedule_get(request: web.Request) -> web.Response:
 
 
 def drop_blocked_ips() -> int:
-    return sum(t.disconnect_ip(ip) for t in list(TUNNELS.values()) for ip in list(t.ips)
+    return sum(t.disconnect_ip(ip) for t in list(TUNNELS.values()) for ip in t.visitor_ips()
                if tunnel_ip_blocked(ip, t.sub))
 
 
@@ -2211,6 +2245,44 @@ async def api_set_tunnel_deny(request: web.Request) -> web.Response:
     ring_log(f"ADMIN updated global deny: {len(deny)} rules closed={closed}")
     broadcast_refresh()
     return ok(deny=deny, closed=closed)
+
+
+@require_admin
+async def api_countries_get(request: web.Request) -> web.Response:
+    return ok(codes=COUNTRY_CODES)
+
+
+@require_admin
+async def api_countries_set(request: web.Request) -> web.Response:
+    sub, body = request.match_info.get("sub"), await request.json()
+    mode, countries = str(body.get("mode") or ""), body.get("countries") or []
+    if sub and sub not in STATE["managed_tunnels"]:
+        return fail("not_found", 404)
+    if mode not in (("inherit", "off", "deny", "allow") if sub else ("off", "deny", "allow")):
+        return fail("bad_country_rule")
+    if not isinstance(countries, list) or any(c not in COUNTRY_CODES for c in countries):
+        return fail("bad_country_rule")
+    active = mode in ("deny", "allow")
+    if active and not countries:
+        return fail("no_country")
+    if active:
+        try:
+            await GEO.ensure()
+        except GeoError as exc:
+            return fail("geo_unavailable", 502, detail=str(exc))
+    rule = {"mode": mode, "countries": sorted(set(countries)) if active else []}
+    if not sub:
+        STATE["country_rule"] = rule
+    elif mode == "inherit":
+        STATE["per_tunnel_countries"].pop(sub, None)
+    elif sub in STATE["managed_tunnels"]:  # 내려받는 동안 터널이 삭제되었을 수 있다
+        STATE["per_tunnel_countries"][sub] = rule
+    save_state()
+    closed = drop_blocked_ips()
+    ring_log(f"ADMIN updated country rule {sub or 'global'}: {mode} {len(rule['countries'])} closed={closed}")
+    broadcast_refresh()
+    me = client_ip(request)
+    return ok(rule=rule, closed=closed, blocks_me=country_blocked(me, sub or ""))
 
 
 @require_admin
@@ -2272,11 +2344,6 @@ async def api_limits_set(request: web.Request) -> web.Response:
     return ok(sub=sub, limits=limits)
 
 
-def recent_days(store: JsonStore, sub: str, days: int) -> List[str]:
-    cutoff = (datetime.datetime.now() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
-    return sorted(d for d in store.data.get(sub, {}) if d >= cutoff)
-
-
 def query_int(request: web.Request, name: str, default: int, low: int, high: int) -> int:
     return max(low, min(high, int(request.query.get(name) or default)))
 
@@ -2284,9 +2351,9 @@ def query_int(request: web.Request, name: str, default: int, low: int, high: int
 @require_admin
 async def api_clients(request: web.Request) -> web.Response:
     sub = request.match_info["sub"]
-    days = recent_days(IP_HISTORY, sub, query_int(request, "days", 30, 1, 3650))
+    days = await HISTORY.days(sub, query_int(request, "days", 30, 1, 3650))
     return ok(sub=sub, current_ips=sorted(TUNNELS[sub].ips) if sub in TUNNELS else [],
-              history_dates=[{"date": d, "count": len(IP_HISTORY.data[sub][d])} for d in days],
+              history_dates=days,
               blocked_ips=sorted(STATE["per_tunnel_ip_deny"].get(sub) or []))
 
 
@@ -2294,18 +2361,10 @@ async def api_clients(request: web.Request) -> web.Response:
 async def api_client_history(request: web.Request) -> web.Response:
     sub, date = request.match_info["sub"], request.query.get("date", "").strip()
     search = request.query.get("search", "").strip().lower()
-    history, times = IP_HISTORY.data.get(sub, {}), IP_TIMES.data.get(sub, {})
-    days = [date] if date else reversed(recent_days(IP_HISTORY, sub, query_int(request, "days", 30, 1, 3650)))
-    rows = [(day, ip) for day in days for ip in sorted(history.get(day) or []) if search in ip.lower()]
-    size = query_int(request, "page_size", 12, 1, 100)
-    pages = max(1, -(-len(rows) // size))
-    page = query_int(request, "page", 1, 1, pages)
-    items = []
-    for day, ip in rows[(page - 1) * size:page * size]:
-        seen = (times.get(day) or {}).get(ip) or []
-        items.append({"date": day, "ip": ip, "count": len(seen),
-                      "first_seen": seen[0] if seen else "", "last_seen": seen[-1] if seen else ""})
-    return ok(sub=sub, date=date or None, search=search, items=items, total=len(rows), pages=pages, page=page)
+    items, total, pages, page = await HISTORY.visitors(
+        sub, query_int(request, "days", 30, 1, 3650), date, search, query_int(request, "page", 1, 1, 1 << 31),
+        query_int(request, "page_size", 12, 1, 100))
+    return ok(sub=sub, date=date or None, search=search, items=items, total=total, pages=pages, page=page)
 
 
 @require_admin
@@ -2313,9 +2372,8 @@ async def api_ip_sessions(request: web.Request) -> web.Response:
     sub, ip = request.match_info["sub"], request.query.get("ip", "").strip()
     if not ip:
         return fail("no_ip")
-    rows = [rec for day in recent_days(SESSIONS, sub, query_int(request, "days", 30, 1, 3650))
-            for rec in SESSIONS.data[sub][day].get(ip, [])]
-    return ok(sub=sub, ip=ip, total=len(rows), sessions=rows[::-1][:500])
+    sessions, total = await HISTORY.sessions_of(sub, ip, query_int(request, "days", 30, 1, 3650), 500)
+    return ok(sub=sub, ip=ip, total=total, sessions=sessions)
 
 
 @require_admin
@@ -2569,6 +2627,7 @@ def managed_payload(t: Tunnel) -> Dict[str, Any]:
         "connections": len(t.streams) + len(t.flows) + len(t.http), "current_ips": sorted(t.ips),
         "blocked_ips": sorted(STATE["per_tunnel_ip_deny"].get(t.sub) or []),
         "schedules": STATE["per_tunnel_schedules"].get(t.sub) or [],
+        "country_rule": STATE["per_tunnel_countries"].get(t.sub),
         "limits": STATE["per_tunnel_limits"].get(t.sub) or {}, "usage": current_usage(t.sub),
     }
 
@@ -2663,7 +2722,7 @@ async def api_managed_delete(request: web.Request, tunnel: Tunnel) -> web.Respon
     key = tunnel.sub
     async with ROUTE_LOCK:
         del STATE["managed_tunnels"][key]
-        for name in ("per_tunnel_schedules", "per_tunnel_ip_deny", "per_tunnel_limits"):
+        for name in ("per_tunnel_schedules", "per_tunnel_ip_deny", "per_tunnel_limits", "per_tunnel_countries"):
             STATE[name].pop(key, None)
         save_state()
         rebuild_routes()
@@ -2868,6 +2927,7 @@ async def ticker() -> None:
                 save_state()
             for store in STORES:
                 await store.maybe_save()
+            spawn(HISTORY.tick())
             if count % 5 == 0:
                 spawn(TURN.tick())
                 nudge_https()
@@ -2880,7 +2940,8 @@ async def ticker() -> None:
                 for key in [k for k, exp in ADMIN_SESSIONS.items() if exp <= now]:
                     del ADMIN_SESSIONS[key]
             if count % 3600 == 0:
-                prune_history()
+                spawn(HISTORY.prune())
+                prune_usage()
         except Exception:
             logger.exception("주기 작업 오류")
 
@@ -3389,10 +3450,11 @@ async def api_turn_test(request: web.Request) -> web.Response:
 # ===== 앱 구성 =====
 async def on_startup(app: web.Application) -> None:
     await start_managed()
-    close_stale_sessions()
-    prune_history()
+    await HISTORY.prune()
+    prune_usage()
     await TURN.start()
     await CLOUDFLARE.start()
+    await GEO.start()
     app["ticker"] = asyncio.create_task(ticker())
 
 
@@ -3400,7 +3462,7 @@ async def on_shutdown(app: web.Application) -> None:
     app["ticker"].cancel()
     for tunnel in list(TUNNELS.values()):
         tunnel.shutdown()
-    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
+    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
 
 
 async def on_cleanup(app: web.Application) -> None:
@@ -3408,6 +3470,7 @@ async def on_cleanup(app: web.Application) -> None:
         save_state()
     for store in STORES:
         store.save_now()
+    HISTORY.close()
 
 
 def make_app() -> web.Application:
@@ -3464,6 +3527,9 @@ def make_app() -> web.Application:
     get("/api/admin/schedule/{sub}", api_schedule_get)
     post("/api/admin/schedule/{sub}", api_schedule_set)
     post("/api/admin/tunnel-ip-deny", api_set_tunnel_deny)
+    get("/api/admin/countries", api_countries_get)
+    post("/api/admin/countries", api_countries_set)
+    post("/api/admin/countries/{sub}", api_countries_set)
     post("/api/admin/bot-blocking", api_set_bot_blocking)
     post("/api/admin/bot-unblock", api_bot_unblock)
     get("/api/stats/usage/all", api_usage_all)

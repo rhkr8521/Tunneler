@@ -421,3 +421,26 @@ def test_error_pages_show_where_it_is_blocked(run):
         # Host 헤더로 화면에 태그를 끼워 넣을 수 없다
         assert "<b>x" not in (await get("<b>x.example.com", **page))[2]
     run(body)
+
+
+def test_tcp_visitor_address_is_passed_with_proxy_protocol(run):
+    async def body(env):
+        await env.server()
+        echo = await env.echo()
+        tid, token = await env.create()
+        route = await env.route(tid, type="tcp", service=echo, options={"proxy_protocol": True})
+        plain = await env.route(tid, type="tcp", service=echo)
+        await env.connect(token)
+
+        async def talk(port, size):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            mine = writer.get_extra_info("sockname")[1]
+            writer.write(b"hello")
+            data = await asyncio.wait_for(reader.readexactly(size(mine)), 5)
+            writer.close()
+            return data, mine
+        line = lambda mine: f"PROXY TCP4 127.0.0.1 127.0.0.1 {mine} {route['port']}\r\n".encode()  # noqa: E731
+        data, mine = await talk(route["port"], lambda m: len(line(m)) + 5)
+        assert data == line(mine) + b"hello"
+        assert (await talk(plain["port"], lambda m: 5))[0] == b"hello"
+    run(body)

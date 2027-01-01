@@ -15,6 +15,9 @@ const REASONS = {
   tunnel_offline: L('클라이언트가 연결되어 있지 않습니다.', 'The client is not connected.'),
   port_unavailable: L('이미 사용 중이거나 열 수 없는 포트입니다.', 'That port is in use or cannot be opened.'),
   bad_rule: L('IP 주소 또는 CIDR 형식이 아닙니다', 'Not a valid IP address or CIDR range'),
+  bad_country_rule: L('국가 설정을 확인하세요.', 'Check the country settings.'),
+  no_country: L('국가를 하나 이상 고르세요.', 'Choose at least one country.'),
+  geo_unavailable: L('국가 데이터를 내려받지 못해 저장하지 않았습니다. 서버가 인터넷(cdn.jsdelivr.net)에 연결되는지 확인하세요.', 'Not saved: the country data could not be downloaded. Check that the server can reach cdn.jsdelivr.net.'),
   bad_schedule: L('요일과 시간을 확인하세요.', 'Check the days and times.'),
   bad_tunnel_name: L('터널 이름은 1~64자로 입력하세요.', 'Enter a tunnel name of 1 to 64 characters.'),
   bad_hostname: L('호스트명을 확인하세요. 예: app.example.com', 'Check the hostname, for example app.example.com.'),
@@ -62,6 +65,7 @@ const SERVICE_ERRORS = {
   connect_timeout: L('서비스에 연결하는 데 너무 오래 걸립니다', 'Connecting to the service timed out'),
   app_closed_connection: L('서비스가 응답하기 전에 연결을 끊었습니다', 'The service closed the connection before responding'),
   timeout: L('서비스가 제시간에 응답하지 않았습니다', 'The service did not respond in time'),
+  country_blocked: L('국가 설정에 따라 차단했습니다', 'Blocked by the country rule'),
   port_unavailable: L('서버에서 이 포트를 열 수 없습니다', 'The server could not open this port'),
 };
 const serviceError = code => SERVICE_ERRORS[code] || L('서비스에 연결하지 못했습니다', 'Could not reach the service') + ` (${code})`;
@@ -633,7 +637,7 @@ function routesTab(id, get) {
     const rows = all.filter(r => !search || [routeTarget(r), r.path, r.service, r.description].some(x => (x || '').toLowerCase().includes(search)));
     holder.replaceChildren(rows.length ? table([{ label: L('순서', 'Order'), num: true }, { label: L('주소', 'Address') }, { label: L('종류', 'Type') }, { label: L('서비스', 'Service') }, { label: L('설명', 'Description') }, { label: '', end: true }], rows.map(r => {
       const at = ids.indexOf(r.id), address = routeTarget(r), o = r.options || {};
-      const extras = [r.access && r.type === 'http' && L('로그인 필요', 'Sign-in required'), o.no_tls_verify && L('인증서 검사 안 함', 'No certificate check'), o.host_header && `Host: ${o.host_header}`, o.server_name && `SNI: ${o.server_name}`, o.connect_timeout && L(`연결 제한 ${o.connect_timeout}초`, `Connect within ${o.connect_timeout}s`)].filter(Boolean);
+      const extras = [r.access && r.type === 'http' && L('로그인 필요', 'Sign-in required'), o.no_tls_verify && L('인증서 검사 안 함', 'No certificate check'), o.proxy_protocol && L('접속자 IP 전달', 'Passes visitor IP'), o.host_header && `Host: ${o.host_header}`, o.server_name && `SNI: ${o.server_name}`, o.connect_timeout && L(`연결 제한 ${o.connect_timeout}초`, `Connect within ${o.connect_timeout}s`)].filter(Boolean);
       const problem = r.error || r.last_error;
       return { cells: [at + 1,
         h('span', { class: 'mono break' }, r.type === 'http' && !r.hostname.startsWith('*') ? h('a', { href: `${state.snap.https[r.hostname] === 'ok' ? 'https:' : location.protocol}//${address}${location.port && ':' + location.port}`, target: '_blank', rel: 'noopener' }, address) : address, r.path && h('span', { class: 'muted' }, ' ' + r.path), r.type === 'http' && hostNote(r.hostname)),
@@ -709,7 +713,7 @@ function routeDialog(id, edit) {
   const service = input({ value: edit?.type === 'http' ? known?.[2] || '' : '' });
   const target = input({ value: ['tcp', 'udp'].includes(edit?.type) ? edit.service : '', placeholder: 'localhost:22' }), port = input({ type: 'number', min: 1, max: 65535, value: edit?.port || '', placeholder: L('자동', 'Automatic') });
   const network = input({ value: edit?.network || '', placeholder: '192.168.0.0/24' }), description = input({ value: edit?.description || '', maxlength: 200, spellcheck: 'true' });
-  const noVerify = h('input', { type: 'checkbox', checked: o.no_tls_verify }), hostHeader = input({ value: o.host_header || '', placeholder: L('방문한 주소 그대로', 'Same as visited') }), serverName = input({ value: o.server_name || '' }), timeout = input({ type: 'number', min: 1, max: 300, value: o.connect_timeout || '', placeholder: '30' });
+  const noVerify = h('input', { type: 'checkbox', checked: o.no_tls_verify }), hostHeader = input({ value: o.host_header || '', placeholder: L('방문한 주소 그대로', 'Same as visited') }), serverName = input({ value: o.server_name || '' }), proxyProtocol = h('input', { type: 'checkbox', checked: o.proxy_protocol }), timeout = input({ type: 'number', min: 1, max: 300, value: o.connect_timeout || '', placeholder: '30' });
   const a = edit?.access, locked = h('input', { type: 'checkbox', checked: !!a && edit.type === 'http' });
   const people = accessPicker(L('들어갈 수 있는 사용자', 'Allowed users'), state.snap.access.users.map(u => [u.name, u.name]), a?.users), programs = accessPicker(L('들어갈 수 있는 서비스 토큰', 'Allowed service tokens'), state.snap.access.tokens.map(t => [t.id, t.name]), a ? a.tokens : []);
   const bypass = input({ value: a?.bypass.join(', ') || '', placeholder: '203.0.113.0/24' }), hours = input({ type: 'number', min: 1, max: 720, value: a?.hours || 24 });
@@ -747,9 +751,11 @@ function routeDialog(id, edit) {
           h('div', { class: 'row' }, field(L('Host 헤더', 'Host header'), hostHeader), field(L('인증서 이름 (SNI)', 'Certificate name (SNI)'), serverName)),
           field(L('연결 제한 시간(초)', 'Connect timeout (seconds)'), timeout)))],
       tcp: () => [field(L('서비스 주소와 포트', 'Service address and port'), target, L('클라이언트를 설치한 컴퓨터에서 본 주소입니다.', 'As seen from the computer running the client.')),
-        field(L('공개 포트', 'Public port'), port, L(`비워 두면 ${r0}~${r1}에서 정합니다. 다른 포트는 서버 방화벽에서 직접 열어야 합니다.`, `Leave empty to pick one from ${r0}-${r1}. Other ports must be opened in the server’s firewall.`))],
+        field(L('공개 포트', 'Public port'), port, L(`비워 두면 ${r0}~${r1}에서 정합니다. 다른 포트는 서버 방화벽에서 직접 열어야 합니다.`, `Leave empty to pick one from ${r0}-${r1}. Other ports must be opened in the server’s firewall.`)),
+        type === 'tcp' && h('div', { class: 'field' }, h('label', { class: 'check' }, proxyProtocol, L('접속자 IP를 서비스에 전달 (PROXY protocol)', 'Pass the visitor’s IP to the service (PROXY protocol)')),
+          h('span', { class: 'hint' }, L('nginx, HAProxy처럼 PROXY protocol을 켠 서비스에만 쓰세요. SSH처럼 지원하지 않는 서비스에서는 접속이 안 됩니다.', 'Only for services with PROXY protocol turned on, such as nginx or HAProxy. Services without it, such as SSH, will stop working.')))],
       private: () => [field(L('네트워크 또는 호스트명', 'Network or hostname'), network, L('예: 192.168.0.0/24, 10.0.0.5, nas.local', 'For example 192.168.0.0/24, 10.0.0.5 or nas.local')), rules()],
-    }[type === 'udp' ? 'tcp' : type](), field(L('설명 (선택)', 'Description (optional)'), description));
+    }[type === 'udp' ? 'tcp' : type]().filter(Boolean), field(L('설명 (선택)', 'Description (optional)'), description));
     target.placeholder = type === 'udp' ? 'localhost:53' : 'localhost:22';
   };
   const kinds = h('div', { class: 'kinds', role: 'radiogroup', 'aria-label': L('경로 종류', 'Route type') }, TYPES.map(([key, note]) => h('label', {}, h('input', { type: 'radio', name: 'route-type', value: key, checked: key === type, onchange: () => { type = key; draw(); } }), h('span', {}, h('strong', {}, KIND[key]), h('span', { class: 'muted small' }, note)))));
@@ -766,7 +772,7 @@ function routeDialog(id, edit) {
   const collect = () => {
     const base = { type, description: description.value };
     if (type === 'private') return { ...base, network: network.value, access: access() };
-    if (type !== 'http') return { ...base, service: target.value, port: +port.value || 0 };
+    if (type !== 'http') return { ...base, service: target.value, port: +port.value || 0, options: type === 'tcp' ? { proxy_protocol: proxyProtocol.checked } : {} };
     const kind = scheme.value, value = service.value.trim();
     return { ...base, hostname: fullHost(), path: path.value.trim(), service: kind === 'hello_world' ? kind : kind.startsWith('http') && kind !== 'http_status' ? `${kind}://${value.replace(/^https?:\/\//, '')}` : `${kind}:${value}`,
       access: locked.checked ? access() : null,
@@ -788,7 +794,7 @@ function accessTab(id, get) {
   return [usagePanel(id), h('div', { class: 'cols' }, limitPanel(id, id), scheduleEditor({
     title: L('접속 허용 시간', 'Allowed hours'), note: L('비워 두면 전체 정책을 따릅니다.', 'Leave empty to follow the global policy.'),
     read: () => api(`/api/admin/schedule/${id}`).then(r => r.items || []), url: `/api/admin/schedule/${id}`,
-  })), visitorsPanel(id, id, get)];
+  })), countryEditor(id), visitorsPanel(id, id, get)];
 }
 
 const EVENTS = {
@@ -948,6 +954,69 @@ function scheduleEditor({ title, note, read, url }) {
   }
   Promise.resolve(read()).then(items => { rules = items.map(i => ({ days: parseDays(i.days), start: i.start.padStart(5, '0'), end: i.end.padStart(5, '0') })); draw(); });
   return panel(title, note, null, root);
+}
+
+/* ===== 국가 ===== */
+const regionNames = lang => { const names = new Intl.DisplayNames([lang], { type: 'region' }); return code => { try { return names.of(code); } catch { return code; } }; };
+const countryName = regionNames(locale), countryEnglish = regionNames('en');
+const ruleText = rule => {
+  if (!rule || !['deny', 'allow'].includes(rule.mode)) return L('제한 없음', 'no restriction');
+  const names = rule.countries.slice(0, 5).map(countryName).join(', '), more = rule.countries.length - 5;
+  const all = names + (more > 0 ? L(` 외 ${more}곳`, ` and ${more} more`) : '');
+  return rule.mode === 'deny' ? L(`${all} 차단`, `${all} blocked`) : L(`${all}만 허용`, `only ${all} allowed`);
+};
+function countryEditor(sub) {  // sub가 없으면 모든 터널에 적용되는 설정
+  const read = d => (sub ? findTunnel(sub, d)?.country_rule : d.country_rule.mode && d.country_rule) || { mode: sub ? 'inherit' : 'off', countries: [] };
+  const MODES = [sub && ['inherit', L('전체 설정 따르기', 'Use the global setting')], ['off', L('제한 없음', 'No restriction')],
+    ['deny', L('고른 국가 차단', 'Block selected')], ['allow', L('고른 국가만 허용', 'Allow only selected')]].filter(Boolean);
+  let mode = 'off', chosen = new Set(), items = [];
+  const radios = MODES.map(([value, label]) => [value, h('input', { type: 'radio', name: 'country-mode', onchange: () => { mode = value; draw(); } }), label]);
+  const chips = h('div', { class: 'chips' }), list = h('div', { class: 'countries', role: 'group', 'aria-label': L('국가', 'Countries') }), note = h('p', { class: 'muted small' });
+  const search = h('input', { type: 'search', placeholder: L('국가 검색', 'Search countries'), 'aria-label': L('국가 검색', 'Search countries'), oninput: e => { e.stopPropagation(); filter(); }, onkeydown: e => { if (e.key === 'Enter') e.preventDefault(); } });
+  const none = h('p', { class: 'muted small', hidden: true }, L('검색 결과가 없습니다', 'No matches'));
+  const area = h('div', { class: 'stack' }, chips, search, list, none);
+  const filter = () => { const q = search.value.trim().toLowerCase(); items.forEach(i => { i.row.hidden = !!q && !i.words.includes(q); }); none.hidden = !items.length || items.some(i => !i.row.hidden); };
+  const pick = (code, on) => { on ? chosen.add(code) : chosen.delete(code); dirty(form); draw(); };
+  function draw() {
+    const on = mode === 'deny' || mode === 'allow';
+    radios.forEach(([value, input]) => { input.checked = value === mode; });
+    area.hidden = !on;
+    items.forEach(i => { i.box.checked = chosen.has(i.code); });
+    chips.replaceChildren(...[...chosen].sort((a, b) => countryName(a).localeCompare(countryName(b), locale)).map(code =>
+      h('button', { type: 'button', class: 'chip', 'aria-label': L(`${countryName(code)} 빼기`, `Remove ${countryName(code)}`), onclick: () => pick(code, false) }, countryName(code), h('span', { 'aria-hidden': 'true' }, '×'))));
+    const geo = state.snap.geo;
+    note.textContent = mode === 'inherit' ? L('지금 전체 설정: ', 'Global setting: ') + ruleText(state.snap.country_rule)
+      : !on ? '' : [mode === 'allow' && L('국가를 알 수 없는 주소도 막습니다.', 'Addresses with no known country are blocked too.'),
+        geo.ready && L(`국가 데이터: ${new Date(geo.updated_at * 1000).toLocaleDateString(locale)} 기준`, `Country data from ${new Date(geo.updated_at * 1000).toLocaleDateString(locale)}`) + (geo.error ? L(' (새로 받지 못함)', ' (could not be refreshed)') : '')].filter(Boolean).join(' ');
+  }
+  const form = h('form', { class: 'stack', oninput: () => dirty(form), onsubmit: async e => {
+    e.preventDefault();
+    const on = mode === 'deny' || mode === 'allow';
+    if (on && !chosen.size) return toast(REASONS.no_country, true);
+    save.disabled = true;
+    const r = await api('/api/admin/countries' + (sub ? '/' + sub : ''), { mode, countries: on ? [...chosen] : [] });
+    save.disabled = false;
+    if (!r.ok) return toast(explain(r), true);
+    clean(form);
+    toast(r.blocks_me ? L(`저장했습니다. 지금 내 IP(${state.me})도 터널에 접속할 수 없습니다.`, `Saved. Your own address (${state.me}) can no longer reach the tunnel either.`) : L('국가 설정을 저장했습니다', 'Country setting saved'), r.blocks_me);
+  } });
+  const save = h('button', { class: 'btn primary', type: 'submit' }, L('저장', 'Save'));
+  form.append(h('div', { class: 'modes', role: 'radiogroup', 'aria-label': L('국가별 접속 제한', 'Country restrictions') }, radios.map(([, input, label]) => h('label', { class: 'check' }, input, label))), area, note, h('div', { class: 'form-foot' }, save));
+  parts.push({ last: null, update() {
+    const rule = read(state.snap), now = JSON.stringify([rule, state.snap.country_rule, state.snap.geo]);
+    if (now === this.last || 'dirty' in form.dataset) return;
+    this.last = now; mode = rule.mode; chosen = new Set(rule.countries); draw();
+  } });
+  parts.at(-1).update();
+  api('/api/admin/countries').then(r => {
+    if (!r.ok) return;
+    items = r.codes.map(code => { const box = h('input', { type: 'checkbox', onchange: () => pick(code, box.checked) }), name = countryName(code); return { code, box, name, words: `${name} ${countryEnglish(code)} ${code}`.toLowerCase(), row: h('label', { class: 'check' }, box, name) }; })
+      .sort((a, b) => a.name.localeCompare(b.name, locale));
+    list.replaceChildren(...items.map(i => i.row));
+    filter(); draw();
+  });
+  return panel(L('국가별 접속 제한', 'Country restrictions'), sub ? L('이 터널만 다르게 정하면 전체 설정 대신 적용됩니다.', 'A setting made here replaces the global one for this tunnel.')
+    : L('방문자의 IP가 속한 국가로 판단합니다. 대시보드 로그인에는 적용되지 않습니다.', 'Decided by the country of the visitor’s IP address. Dashboard sign-in is not affected.'), null, body(form));
 }
 
 /* ===== TURN ===== */
@@ -1157,6 +1226,7 @@ function accessPage() {
           else toast(r.reason === 'would_lock_out' ? L(`지금 내 IP(${r.ip})가 목록에 없어 저장하지 않았습니다. 저장하면 바로 접속이 막힙니다.`, `Not saved: your own address (${r.ip}) is not on the list, so you would be locked out.`) : explain(r), true);
           return r;
         } })),
+    countryEditor(),
     h('div', { class: 'cols' }, scheduleEditor({ title: L('접속 허용 시간', 'Allowed hours'), note: L('이 시간에만 터널에 접속할 수 있습니다. 서버 시간 기준입니다.', 'Tunnels are reachable only during these hours, in server time.'), read: () => state.snap.access_schedules, url: '/api/admin/schedule' }),
       h('div', {}, panel(L('봇 차단', 'Bot blocking'), L('짧은 시간에 여러 주소나 포트를 훑는 IP도 한 시간 동안 자동으로 막습니다.', 'Addresses that scan many paths or ports in a short time are also blocked for an hour.'), null, body(botForm)),
         live(d => d.bot_flags, flags => flags.length > 0 && panel(L('자동으로 차단된 IP', 'Automatically blocked'), null, null, table([{ label: 'IP' }, { label: L('해제 시각', 'Until') }, { label: '', end: true }],

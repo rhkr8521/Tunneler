@@ -1,0 +1,213 @@
+"""접속 기록. 기록이 아무리 쌓여도 터널이 느려지지 않도록 새로 생긴 것만 별도 스레드에서 파일에 쓴다."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime
+import json
+import os
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Tuple
+
+MAX_SESSIONS_PER_DAY = 300  # IP 하나의 하루 접속 기록 수
+FLUSH_SECONDS = 5.0
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS visits (
+    sub TEXT, day TEXT, ip TEXT, count INTEGER, first TEXT, last TEXT, PRIMARY KEY (sub, day, ip)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS visits_day ON visits (day);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY, sub TEXT, day TEXT, ip TEXT, started TEXT, ended TEXT, proto TEXT, mapping TEXT, port INTEGER);
+CREATE INDEX IF NOT EXISTS sessions_ip ON sessions (sub, ip, day, id);
+CREATE INDEX IF NOT EXISTS sessions_day ON sessions (day);
+CREATE INDEX IF NOT EXISTS sessions_open ON sessions (id) WHERE ended IS NULL;
+"""
+Batch = Tuple[List[tuple], List[tuple]]
+
+
+def _day(ago: int = 0) -> str:
+    return (datetime.datetime.now() - datetime.timedelta(days=ago)).strftime("%Y-%m-%d")
+
+
+class History:
+    def __init__(self, path: str, keep_days: int, log: Callable[[str], None]):
+        self.path, self.keep_days, self.log = path, keep_days, log
+        self.visits: Dict[Tuple[str, str, str], List[Any]] = {}  # 아직 쓰지 않은 것
+        self.sessions: Dict[int, Dict[str, Any]] = {}
+        self.pool = ThreadPoolExecutor(1, "history")  # DB는 이 스레드에서만 쓴다
+        self.flushed_at = time.monotonic()
+        self.busy = False
+        self.db = self._open()
+        self.next_id = (self.db.execute("SELECT max(id) FROM sessions").fetchone()[0] or 0) + 1
+
+    def _open(self) -> sqlite3.Connection:
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        for attempt in range(2):
+            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+            db = sqlite3.connect(self.path, check_same_thread=False)
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.executescript(SCHEMA)
+                # 이전 실행이 갑자기 끝나 닫히지 않은 접속
+                db.execute("UPDATE sessions SET ended = started WHERE ended IS NULL")
+                db.commit()
+                return db
+            except sqlite3.DatabaseError as exc:
+                db.close()
+                if attempt:
+                    raise
+                keep = f"{self.path}.corrupt-{int(time.time())}"
+                os.replace(self.path, keep)
+                for extra in ("-wal", "-shm"):
+                    with contextlib.suppress(OSError):
+                        os.unlink(self.path + extra)
+                self.log(f"HISTORY damaged, starting a new one: {exc} (kept: {keep})")
+        raise AssertionError
+
+    # ----- 기록: 메모리에만 적어 두므로 바로 끝난다 -----
+    def seen(self, sub: str, ip: str) -> None:
+        now = datetime.datetime.now()
+        key, stamp = (sub, now.strftime("%Y-%m-%d"), ip), now.strftime("%H:%M:%S")
+        item = self.visits.get(key)
+        if item is None:
+            self.visits[key] = [1, stamp, stamp]
+        elif item[2] != stamp:  # 같은 초에 온 요청은 한 번으로 센다
+            item[0] += 1
+            item[2] = stamp
+
+    def start(self, sub: str, ip: str, proto: str, mapping: str, port: int) -> Dict[str, Any]:
+        now = datetime.datetime.now().replace(microsecond=0)
+        rec = {"id": self.next_id, "sub": sub, "day": now.strftime("%Y-%m-%d"), "ip": ip, "start": now.isoformat(),
+               "end": None, "proto": proto, "mapping": mapping, "port": port}
+        self.next_id += 1
+        self.sessions[rec["id"]] = rec
+        return rec
+
+    def end(self, rec: Dict[str, Any]) -> None:
+        if not rec["end"]:
+            rec["end"] = datetime.datetime.now().replace(microsecond=0).isoformat()
+            self.sessions[rec["id"]] = rec
+
+    # ----- 쓰기 -----
+    def _take(self) -> Batch:
+        visits = [(*key, *value) for key, value in self.visits.items()]
+        sessions = [tuple(rec.values()) for rec in self.sessions.values()]
+        self.visits, self.sessions = {}, {}
+        return visits, sessions
+
+    def _write(self, batch: Batch) -> None:
+        visits, sessions = batch
+        if not visits and not sessions:
+            return
+        try:
+            with self.db:
+                self.db.executemany(
+                    "INSERT INTO visits VALUES (?,?,?,?,?,?) ON CONFLICT (sub, day, ip) DO UPDATE SET "
+                    "count = count + excluded.count, last = excluded.last", visits)
+                self.db.executemany("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?)", sessions)
+                keys = {(s[1], s[3], s[2]) for s in sessions}
+                self.db.executemany(
+                    "DELETE FROM sessions WHERE sub = ?1 AND ip = ?2 AND day = ?3 AND id <= (SELECT id FROM sessions "
+                    f"WHERE sub = ?1 AND ip = ?2 AND day = ?3 ORDER BY id DESC LIMIT 1 OFFSET {MAX_SESSIONS_PER_DAY})",
+                    keys)
+        except sqlite3.Error as exc:  # 디스크가 가득 차도 터널은 계속 동작해야 한다
+            self.log(f"HISTORY cannot save: {exc}")
+
+    async def tick(self) -> None:
+        if self.busy or time.monotonic() - self.flushed_at < FLUSH_SECONDS or not (self.visits or self.sessions):
+            return
+        self.busy = True
+        try:
+            await asyncio.get_running_loop().run_in_executor(self.pool, self._write, self._take())
+        finally:
+            self.flushed_at = time.monotonic()
+            self.busy = False
+
+    async def prune(self) -> None:
+        def run() -> None:
+            try:
+                with self.db:
+                    for table in ("visits", "sessions"):
+                        self.db.execute(f"DELETE FROM {table} WHERE day < ?", (_day(self.keep_days),))
+            except sqlite3.Error as exc:
+                self.log(f"HISTORY cannot prune: {exc}")
+        await asyncio.get_running_loop().run_in_executor(self.pool, run)
+
+    def close(self) -> None:
+        batch = self._take()
+        self.pool.submit(self._write, batch).result()
+        self.pool.shutdown()
+        self.db.close()
+
+    # ----- 조회: 아직 쓰지 않은 것까지 먼저 쓰고 읽는다 -----
+    async def _read(self, query: Callable[[], Any]) -> Any:
+        batch = self._take()
+
+        def run() -> Any:
+            self._write(batch)
+            return query()
+        return await asyncio.get_running_loop().run_in_executor(self.pool, run)
+
+    async def days(self, sub: str, days: int) -> List[Dict[str, Any]]:
+        return await self._read(lambda: [{"date": d, "count": n} for d, n in self.db.execute(
+            "SELECT day, count(*) FROM visits WHERE sub = ? AND day >= ? GROUP BY day ORDER BY day",
+            (sub, _day(days - 1)))])
+
+    async def visitors(self, sub: str, days: int, date: str, search: str, page: int, size: int
+                       ) -> Tuple[List[Dict[str, Any]], int, int, int]:
+        """(목록, 전체 수, 쪽수, 지금 쪽)"""
+        where = "sub = ? AND day >= ? AND day <= ? AND instr(ip, ?) > 0"
+        args = (sub, date or _day(days - 1), date or "9999", search)
+
+        def query() -> Tuple[List[Dict[str, Any]], int, int, int]:
+            total = self.db.execute(f"SELECT count(*) FROM visits WHERE {where}", args).fetchone()[0]
+            pages = max(1, -(-total // size))
+            at = min(page, pages)
+            rows = self.db.execute(f"SELECT day, ip, count, first, last FROM visits WHERE {where} "
+                                   "ORDER BY day DESC, ip LIMIT ? OFFSET ?", (*args, size, (at - 1) * size))
+            return ([{"date": d, "ip": ip, "count": n, "first_seen": first, "last_seen": last}
+                     for d, ip, n, first, last in rows], total, pages, at)
+        return await self._read(query)
+
+    async def sessions_of(self, sub: str, ip: str, days: int, limit: int) -> Tuple[List[Dict[str, Any]], int]:
+        where, args = "sub = ? AND ip = ? AND day >= ?", (sub, ip, _day(days - 1))
+
+        def query() -> Tuple[List[Dict[str, Any]], int]:
+            total = self.db.execute(f"SELECT count(*) FROM sessions WHERE {where}", args).fetchone()[0]
+            rows = self.db.execute(f"SELECT started, ended, proto, mapping, port FROM sessions WHERE {where} "
+                                   "ORDER BY id DESC LIMIT ?", (*args, limit))
+            return [dict(zip(("start", "end", "proto", "mapping", "remote_port"), row)) for row in rows], total
+        return await self._read(query)
+
+    # ----- 3.0.2까지 쓰던 JSON 기록 -----
+    def import_json(self, times_file: str, sessions_file: str, *unused: str) -> None:
+        def load(path: str) -> Dict[str, Any]:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data if isinstance(data, dict) else {}
+            except (OSError, ValueError):
+                return {}
+        files = [p for p in (times_file, sessions_file, *unused) if os.path.exists(p)]
+        if not files:
+            return
+        try:
+            with self.db:
+                self.db.executemany("INSERT OR IGNORE INTO visits VALUES (?,?,?,?,?,?)", (
+                    (sub, day, ip, len(at), at[0], at[-1]) for sub, days in load(times_file).items()
+                    for day, ips in days.items() for ip, at in ips.items() if at))
+                self.db.executemany(
+                    "INSERT INTO sessions (sub, day, ip, started, ended, proto, mapping, port) VALUES (?,?,?,?,?,?,?,?)", (
+                        (sub, day, ip, r.get("start"), r.get("end") or r.get("start"), r.get("proto"), r.get("mapping"),
+                         r.get("remote_port")) for sub, days in load(sessions_file).items()
+                        for day, ips in days.items() for ip, items in ips.items() for r in items))
+        except (sqlite3.Error, AttributeError, TypeError) as exc:
+            self.log(f"HISTORY cannot import the previous records: {exc}")
+            return
+        for path in files:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        self.next_id = (self.db.execute("SELECT max(id) FROM sessions").fetchone()[0] or 0) + 1
+        self.log("HISTORY imported the previous records")

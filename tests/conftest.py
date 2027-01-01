@@ -34,8 +34,7 @@ class Env:
             (self.dir / "admin_state.json").write_text(state if isinstance(state, str) else json.dumps(state))
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "DATA_DIR": str(self.dir), "LOG_DIR": str(self.dir / "log"),
                "ADMIN_STATE_FILE": str(self.dir / "admin_state.json"),
-               "USAGE_FILE": str(self.dir / "usage.json"), "IPHIST_FILE": str(self.dir / "h.json"),
-               "IPHIST_TIMES_FILE": str(self.dir / "ht.json"), "SESSIONS_FILE": str(self.dir / "s.json"),
+               "USAGE_FILE": str(self.dir / "usage.json"),
                "ADMIN_USERNAME": "admin", "ADMIN_PASSWORD": "test-password", "BASE_DOMAIN": "example.com", "PUBLIC_URL": self.url,
                "TCP_PORT_RANGE": "%d-%d" % self.tcp, "UDP_PORT_RANGE": "%d-%d" % self.udp,
                "BIND": "127.0.0.1", "PORT": str(self.port), **extra}
