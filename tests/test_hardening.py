@@ -200,14 +200,19 @@ def test_udp_visitors_are_limited(run):
     async def body(env):
         await env.server()
         tunnel = await env.tunnel(udp=[await env.echo()])
-        for i in range(9000):  # 저마다 다른 주소에서 온 것처럼 보낸다
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.bind((f"127.1.{i // 250}.{i % 250 + 1}", 0))
-                s.sendto(b"x", ("127.0.0.1", tunnel.ports[0]))
-            if i % 50 == 0:
-                await asyncio.sleep(0.005)
-        await asyncio.sleep(0.5)
-        assert 4000 < (await env.managed(tunnel.id))["connections"] <= 8192
+        count, sent = 0, 0
+        while sent < 9000:
+            for i in range(sent, sent + 200):  # 저마다 다른 주소에서 온 것처럼 보낸다
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.bind((f"127.1.{i // 250}.{i % 250 + 1}", 0))
+                    s.sendto(b"x", ("127.0.0.1", tunnel.ports[0]))
+            sent += 200
+            while True:  # 서버가 다 읽을 때까지 기다린다. 느린 기계에서 계속 보내면 운영체제가 패킷을 버린다
+                before, count = count, (await env.managed(tunnel.id))["connections"]
+                if count == before or count >= min(sent, 8192):
+                    break
+                await asyncio.sleep(0.02)
+        assert 4000 < count <= 8192
         assert "too many UDP connections" in (env.dir / "log/server.log").read_text()
     run(body)
 
