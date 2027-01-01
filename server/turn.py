@@ -27,6 +27,7 @@ logger = logging.getLogger("tunnel-server")
 
 MAX_TTL = 48 * 3600
 MAX_KEYS = 1000
+TEST_KEY = "test"  # 대시보드의 연결 시험이 쓰는 이름
 # 중계를 통해 서버 내부망이나 다른 사설망에 들어가지 못하게 막는 주소
 # ("::"는 넣으면 안 된다. coturn이 모든 주소로 해석해 중계가 전부 막힌다)
 DENIED_PEERS = (
@@ -41,6 +42,7 @@ USERNAME = re.compile(r"user(?:name)?[= ]<([0-9a-f]{40})>")
 EVENT = re.compile(r"(peer usage: |usage: | new, realm=|delete|closed \()")
 TRAFFIC = re.compile(r", rp=\d+, rb=(\d+), sp=\d+, sb=(\d+)")
 CUSTOM_ID = re.compile(r"[ -~]{1,64}")
+USER, DIGEST = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{32}")
 
 
 class TurnError(ValueError):
@@ -81,6 +83,16 @@ def taken(addresses: List[str], port: int, kinds: Tuple[str, ...] = ("TCP", "UDP
     return f"{', '.join(busy)} {port}" if busy else ""
 
 
+def relay_urls(info: Dict[str, Any], every: bool = True) -> Tuple[List[str], List[str]]:
+    """STUN과 TURN 주소. 예비로 주는 서버는 UDP와, UDP가 막힌 곳에서 쓸 주소 하나만 준다."""
+    host = f"[{info['host']}]" if ":" in info["host"] else info["host"]
+    port, tls = int(info["port"]), int(info["tls_port"])
+    turn = [f"turn:{host}:{port}?transport=udp", f"turn:{host}:{port}?transport=tcp"]
+    if tls:
+        turn.append(f"turns:{host}:{tls}?transport=tcp")
+    return [f"stun:{host}:{port}"], turn if every else [turn[0], turn[-1]]
+
+
 class TurnService:
     def __init__(self, data_dir: str, host: str, state: Dict[str, Any], on_usage: Callable[[str, int, int], None],
                  on_change: Callable[[], None]):
@@ -104,6 +116,7 @@ class TurnService:
         self.restart_wanted: Any = None  # 이벤트 루프 안에서 만든다 (start)
         self.sessions: Dict[str, str] = {}  # coturn 세션 번호 -> 사용자 이름
         self.owners: Dict[str, str] = {}    # 사용자 이름 -> 키
+        self.dropped: Set[str] = set()      # 폐기했지만 열린 중계를 아직 끊지 않은 사용자
         self.cli_port, self.cli_password = 0, ""
         self.cli_lock: Any = None
         self.addresses: List[str] = []
@@ -133,7 +146,11 @@ class TurnService:
             CREATE TABLE IF NOT EXISTS oauth_key (kid varchar(128), ikm_key varchar(256), timestamp bigint default 0, lifetime integer default 0, as_rs_alg varchar(64) default '', realm varchar(127), PRIMARY KEY (kid));
             CREATE TABLE IF NOT EXISTS admin_user (name varchar(32), realm varchar(127), password varchar(127), PRIMARY KEY (name));
             CREATE TABLE IF NOT EXISTS tunneler_credentials (name TEXT PRIMARY KEY, key_id TEXT NOT NULL, custom_id TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS tunneler_revoked (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, key_id TEXT NOT NULL, expires REAL NOT NULL);
         """)
+        for (key_id,) in self.db.execute("SELECT DISTINCT key_id FROM tunneler_credentials").fetchall():
+            if not self.known(key_id):  # TURN을 꺼 둔 동안 지운 키
+                self._forget("key_id=?", key_id)
         self.owners = dict(self.db.execute("SELECT name, key_id FROM tunneler_credentials"))
         self.task = asyncio.create_task(self._supervise())
 
@@ -350,13 +367,36 @@ class TurnService:
         if custom_id not in (None, "") and not (isinstance(custom_id, str) and CUSTOM_ID.fullmatch(custom_id)):
             raise TurnError("bad_custom_identifier")
         user, password, now = secrets.token_hex(20), secrets.token_hex(32), time.time()
-        digest = hashlib.md5(f"{user}:{self.realm}:{password}".encode()).hexdigest()  # coturn이 정한 형식
-        self.db.execute("BEGIN")
-        self.db.execute("INSERT INTO turnusers_lt VALUES (?,?,?)", (self.realm, user, digest))
-        self.db.execute("INSERT INTO tunneler_credentials VALUES (?,?,?,?,?)", (user, key_id, custom_id or "", now, now + ttl))
-        self.db.execute("COMMIT")
-        self.owners[user] = key_id
+        self._save([(user, key_id, custom_id or "", now, now + ttl, self.digest(user, password, self.realm))])
         return user, password, now + ttl
+
+    @staticmethod
+    def digest(user: str, password: str, realm: str) -> str:
+        return hashlib.md5(f"{user}:{realm}:{password}".encode()).hexdigest()  # coturn이 정한 형식
+
+    def _save(self, rows: List[Tuple[str, str, str, float, float, str]]) -> None:
+        self.db.execute("BEGIN")
+        self.db.executemany("INSERT INTO turnusers_lt VALUES (?,?,?)", [(self.realm, r[0], r[5]) for r in rows])
+        self.db.executemany("INSERT INTO tunneler_credentials VALUES (?,?,?,?,?)", [r[:5] for r in rows])
+        self.db.execute("COMMIT")
+        self.owners.update((r[0], r[1]) for r in rows)
+
+    def known(self, key_id: str) -> bool:
+        return key_id == TEST_KEY or key_id in self.state["keys"]
+
+    def adopt(self, rows: List[List[Any]]) -> List[str]:
+        """다른 서버가 발급한 인증을 등록하고, 쓸 수 있는 사용자 이름을 돌려준다."""
+        if not self.db or not self.running:
+            return []
+        now, good = time.time(), {}
+        for user, key_id, custom_id, created, expires, digest in rows:
+            if USER.fullmatch(user) and DIGEST.fullmatch(digest) and self.known(key_id) and now < expires <= now + MAX_TTL + 300 \
+                    and (custom_id == "" or CUSTOM_ID.fullmatch(custom_id)) and user not in self.owners \
+                    and not self.db.execute("SELECT 1 FROM tunneler_revoked WHERE name=?", (user,)).fetchone():
+                good[user] = (user, key_id, custom_id, float(created), float(expires), digest)
+        if good:
+            self._save(list(good.values()))
+        return list(good)
 
     def _forget(self, where: str, *args: Any) -> Set[str]:
         if not self.db:
@@ -375,10 +415,35 @@ class TurnService:
             for user in users:  # 끊으면서 남긴 마지막 사용량까지 집계한 뒤 잊는다
                 self.owners.pop(user, None)
 
-    async def revoke(self, key_id: str, user: str) -> bool:
-        users = self._forget("name=? AND key_id=?", user, key_id)
+    def revoke(self, key_id: str, user: str) -> Optional[List[Any]]:
+        """폐기하고 다른 서버에 알릴 내용을 돌려준다. 없는 인증이면 None. 열린 중계는 close_dropped가 끊는다."""
+        row = self.db and self.db.execute("SELECT name, key_id, expires FROM tunneler_credentials WHERE name=? AND key_id=?",
+                                          (user, key_id)).fetchone()
+        if not row:
+            return None
+        self.bury([list(row)])
+        return list(row)
+
+    def bury(self, rows: List[List[Any]]) -> List[str]:
+        """폐기한 인증을 지우고, 만료될 때까지 다시 등록되지 않게 적어 둔다. 여기에 있던 것만 돌려준다."""
+        gone: List[str] = []
+        for user, key_id, expires in rows if self.db else ():
+            mine = self.db.execute("SELECT expires FROM tunneler_credentials WHERE name=? AND key_id=?", (user, key_id)).fetchone()
+            until = min(mine[0] if mine else float(expires), time.time() + MAX_TTL + 300)
+            if until > time.time() and USER.fullmatch(user):
+                self.db.execute("INSERT OR IGNORE INTO tunneler_revoked (name, key_id, expires) VALUES (?,?,?)", (user, key_id, until))
+            if mine:
+                gone += self._forget("name=? AND key_id=?", user, key_id)
+        self.dropped.update(gone)
+        return gone
+
+    def revoked_after(self, last: int, count: int) -> List[Tuple[int, str, str, float]]:
+        return self.db.execute("SELECT id, name, key_id, expires FROM tunneler_revoked WHERE id>? ORDER BY id LIMIT ?",
+                               (last, count)).fetchall() if self.db else []
+
+    async def close_dropped(self) -> None:
+        users, self.dropped = self.dropped, set()
         await self._drop(users)
-        return bool(users)
 
     async def delete_key(self, key_id: str) -> bool:
         if not self.state["keys"].pop(key_id, None):
@@ -388,6 +453,8 @@ class TurnService:
 
     async def tick(self) -> None:
         """몇 초마다 부른다: 만료된 인증을 정리하고 갱신된 인증서를 다시 읽힌다."""
+        if self.db:
+            self.db.execute("DELETE FROM tunneler_revoked WHERE expires<=?", (time.time(),))
         await self._drop(self._forget("expires<=?", time.time()))
         if self.process and self.process.returncode is None and self.cert:
             with contextlib.suppress(OSError, ProcessLookupError):
@@ -400,18 +467,22 @@ class TurnService:
                         self.restart()
 
     # ===== 화면과 API에 보여 줄 값 =====
-    def urls(self) -> Tuple[List[str], List[str]]:
-        host = f"[{self.host}]" if ":" in self.host else self.host
-        turn = [f"turn:{host}:{self.port}?transport=udp", f"turn:{host}:{self.port}?transport=tcp"]
-        if self.tls:
-            turn.append(f"turns:{host}:{self.tls_port}?transport=tcp")
-        return [f"stun:{host}:{self.port}"], turn
+    def relay_info(self) -> Optional[Dict[str, Any]]:
+        """다른 서버에 알릴 접속 정보. 돌고 있지 않으면 None."""
+        if not self.running:
+            return None
+        return {"host": self.host, "port": self.port, "tls_port": self.tls_port if self.tls else 0, "realm": self.realm,
+                "relay": list(self.relay), "sessions": self._open_by_key()}
 
-    def snapshot(self) -> Dict[str, Any]:
+    def _open_by_key(self) -> Dict[str, int]:
         active: Dict[str, int] = {}
         for user in self.sessions.values():
             owner = self.owners.get(user, "")
             active[owner] = active.get(owner, 0) + 1
+        return active
+
+    def snapshot(self) -> Dict[str, Any]:
+        active = self._open_by_key()
         local = self.addresses[0] if self.addresses else ""
         private = bool(local) and ipaddress.ip_address(local).is_private and not self.external_used
         return {

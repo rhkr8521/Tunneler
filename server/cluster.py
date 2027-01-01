@@ -353,7 +353,8 @@ class Cluster:
                 reply = json.loads(raw)
                 if not isinstance(reply, dict) or "cluster" not in reply:
                     raise ValueError(f"HTTP {r.status}")  # nginx가 대신 답했다
-        except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError) as exc:
+        # 상대가 다시 시작하는 순간에는 aiohttp가 AssertionError나 RuntimeError를 낸다
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError, AssertionError, RuntimeError) as exc:
             peer.error = "unreachable"
             raise ClusterError("unreachable", str(exc) or type(exc).__name__, 502) from None
         peer.seen = time.monotonic()

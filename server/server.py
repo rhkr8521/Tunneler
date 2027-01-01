@@ -50,7 +50,8 @@ from routes import host_matches, RouteError, RouteTable, clean_route
 from cloudflare import Cloudflare, CloudflareError, zone_of
 from cluster import Cluster, ClusterError, Hooks, SIGN_HEADERS, UNSIGNED_BODY, is_loopback
 from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
-from turn import TurnError, TurnService
+from turn import TEST_KEY as TURN_TEST_KEY, TurnError, TurnService, relay_urls
+from turnshare import TurnShare
 from twofactor import TwoFactor
 from update import UpdateCheck
 
@@ -2371,7 +2372,7 @@ def snapshot() -> Dict[str, Any]:
                                 for a in STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:]],
         "blocked": len(STATE["tunnel_ip_deny"]), "blocks_rev": _blocks_rev, "login_blocks": login_block_items(), "two_factor": TWO_FACTOR.enabled,
         "country_rule": STATE["country_rule"], "geo": GEO.snapshot(),
-        "turn": TURN.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
+        "turn": TURN_SHARE.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
         "cloudflare": CLOUDFLARE.snapshot(),
         "tunnels": [managed_payload(t, [(s, live["tunnels"].get(t.sub)) for s, live in elsewhere if live["tunnels"].get(t.sub)])
                     for t in TUNNELS.values()],
@@ -3264,25 +3265,27 @@ def merged_replicas(t: Tunnel, elsewhere: List[Tuple[str, Dict[str, Any]]]) -> L
 
 def managed_payload(t: Tunnel, elsewhere: List[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
     replicas = merged_replicas(t, elsewhere)
-    errors, last, visitors = dict(t.port_errors), dict(t.route_errors), t.visitors()
+    errors, last, visitors = dict(t.port_errors), dict(t.route_errors), [(CLUSTER.me, v) for v in t.visitors()]
     for server, live in elsewhere:
         errors = {**live["errors"], **errors}
         for key, item in live["last_errors"].items():
             last[key] = max(last.get(key) or item, item, key=lambda i: i["at"])
-        visitors += live["visitors"]
-    if elsewhere:
+        visitors += [(server, v) for v in live["visitors"]]
+    present = [v for _, v in visitors]
+    if CLUSTER.on:
         merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-        for v in visitors:  # 같은 사람이 두 서버로 들어오면 한 줄로 보여 준다
-            have = merged.setdefault((v["ip"], v["kind"], str(v["place"])), {**v, "open": 0, "sockets": 0})
+        for server, v in visitors:  # 같은 사람이 두 서버로 들어오면 한 줄로 보여 준다
+            have = merged.setdefault((v["ip"], v["kind"], str(v["place"])), {**v, "open": 0, "sockets": 0, "servers": []})
+            have["servers"].append(server)
             have.update(open=have["open"] + v["open"], sockets=have["sockets"] + v["sockets"], since=min(have["since"], v["since"]))
-        visitors = sorted(merged.values(), key=lambda v: v["since"], reverse=True)[:MAX_LISTED]
+        present = sorted(merged.values(), key=lambda v: v["since"], reverse=True)[:MAX_LISTED]
     routes = [{**r, "error": errors.get(r["id"]) or "", "last_error": last.get(r["id"])} for r in t.record["routes"]]
     return {
         "id": t.sub, "name": t.record["name"], "created_at": t.record["created_at"], "status": tunnel_status(t, replicas),
         "last_seen": t.record.get("last_seen") or "", "replicas": replicas, "routes": routes,
         "connected_at": min((r["connected_at"] for r in replicas), default=""),
         "connections": len(t.streams) + len(t.flows) + len(t.http) + sum(live["connections"] for _, live in elsewhere),
-        "visitors": visitors,
+        "visitors": present,
         "visitor_count": len({ip for ip, _, _ in t.present}.union(*(live["ips"] for _, live in elsewhere))),
         "blocked": len(STATE["per_tunnel_ip_deny"].get(t.sub) or []),
         "schedules": STATE["per_tunnel_schedules"].get(t.sub) or [],
@@ -3593,6 +3596,7 @@ async def ticker() -> None:
             spawn(HISTORY.tick())
             if count % 5 == 0:
                 spawn(TURN.tick())
+                spawn(TURN_SHARE.sync())
                 spawn(check_proxied())
                 nudge_https()
             if count % 30 == 0:
@@ -4027,14 +4031,14 @@ def turn_usage(key_id: str, tx: int, rx: int) -> None:
 
 STATE["turn"].setdefault("keys", {})
 TURN = TurnService(DATA_DIR, BASE_DOMAIN, STATE["turn"], turn_usage, broadcast_refresh)
-TURN_TEST_KEY = "test"
 
 
-def ice_servers(key_id: str, ttl: Any, custom_id: Any = None) -> Dict[str, Any]:
-    user, password, expires = TURN.issue(key_id, ttl, custom_id)
-    stun, turn = TURN.urls()
-    return {"username": user, "expires": expires,
-            "iceServers": [{"urls": stun}, {"urls": turn, "username": user, "credential": password}]}
+def ice_servers(user: str, password: str, others: List[Dict[str, Any]], every: bool = False) -> List[Dict[str, Any]]:
+    stun, turn = relay_urls(TURN.relay_info() or {"host": TURN.host, "port": TURN.port, "tls_port": 0})
+    for relay in others:
+        for mine, theirs in zip((stun, turn), relay_urls(relay, every)):
+            mine += [url for url in theirs if url not in mine]
+    return [{"urls": stun}, {"urls": turn, "username": user, "credential": password}]
 
 
 def turn_api(handler):
@@ -4057,6 +4061,7 @@ def turn_api(handler):
             return web.json_response({"error": "unauthorized"}, status=401)
         if time.time() - (key.get("last_used") or 0) > 60:
             key["last_used"] = time.time()
+            CLUSTER.tell("used", "turn", key_id, key["last_used"])
             save_state(now=False)
         try:
             return await handler(request, key_id)
@@ -4068,9 +4073,9 @@ def turn_api(handler):
 @turn_api
 async def turn_generate(request: web.Request, key_id: str) -> web.Response:
     body = await request.json()
-    issued = ice_servers(key_id, body.get("ttl"), body.get("customIdentifier"))
+    user, password, _, others = await TURN_SHARE.issue(key_id, body.get("ttl"), body.get("customIdentifier"))
     broadcast_refresh()
-    servers: Any = issued["iceServers"]
+    servers: Any = ice_servers(user, password, others)
     if request.path.endswith("/generate"):  # 예전 형식은 항목 하나에 모두 담는다
         servers = {**servers[1], "urls": servers[0]["urls"] + servers[1]["urls"]}
     return web.json_response({"iceServers": servers}, status=201)
@@ -4078,11 +4083,7 @@ async def turn_generate(request: web.Request, key_id: str) -> web.Response:
 
 @turn_api
 async def turn_revoke(request: web.Request, key_id: str) -> web.Response:
-    if not await TURN.revoke(key_id, request.match_info["username"]):
-        for server, live in CLUSTER.others() if "passed_by" not in request else ():
-            answer = await pass_on(request, server) if live["turn"] else None
-            if answer is not None and answer.status == 204:
-                return answer
+    if not await TURN_SHARE.revoke(key_id, request.match_info["username"]):
         return web.json_response({"error": "not_found"}, status=404)
     return web.Response(status=204)
 
@@ -4111,12 +4112,12 @@ async def api_turn_key_delete(request: web.Request) -> web.Response:
 
 @require_admin
 async def api_turn_credentials(request: web.Request) -> web.Response:
-    return ok(items=TURN.credentials(request.match_info["key"]))
+    return ok(items=await TURN_SHARE.credentials(request.match_info["key"]))
 
 
 @require_admin
 async def api_turn_credential_revoke(request: web.Request) -> web.Response:
-    return ok() if await TURN.revoke(request.match_info["key"], request.match_info["username"]) else fail("not_found", 404)
+    return ok() if await TURN_SHARE.revoke(request.match_info["key"], request.match_info["username"]) else fail("not_found", 404)
 
 
 @require_admin
@@ -4132,11 +4133,15 @@ async def api_turn_limits(request: web.Request) -> web.Response:
 
 @require_admin
 async def api_turn_test(request: web.Request) -> web.Response:
-    """대시보드의 연결 시험. 1분짜리 인증을 만들어 브라우저가 직접 중계를 열어 본다."""
+    """대시보드의 연결 시험. 1분짜리 인증을 만들어 브라우저가 서버마다 직접 중계를 열어 본다."""
     try:
-        return ok(**ice_servers(TURN_TEST_KEY, 60))
+        user, password, expires = TURN.issue(TURN_TEST_KEY, 60)
     except TurnError as exc:
         return fail(str(exc))
+    relays = TURN_SHARE.relays()
+    placed = await TURN_SHARE.place(list(relays), TURN_TEST_KEY, user, password, "", expires - 60, expires)
+    return ok(iceServers=ice_servers(user, password, placed, every=True),
+              missing=[r["host"] for r in relays.values() if r["host"] not in [p["host"] for p in placed]])
 
 
 # ===== 서버 여러 대 (cluster.py) =====
@@ -4154,7 +4159,7 @@ class ServerHooks(Hooks):
                     "ips": sorted({ip for ip, _, _ in t.present})[:MAX_PRESENT] if listed else [],
                     "connections": len(t.streams) + len(t.flows) + len(t.http), "errors": t.port_errors,
                     "last_errors": t.route_errors, "tx": t.total_tx, "rx": t.total_rx} for sub, t in TUNNELS.items()},
-                "now": len({ip for t in TUNNELS.values() for ip, _, _ in t.present}), "turn": TURN.running,
+                "now": len({ip for t in TUNNELS.values() for ip, _, _ in t.present}), "turn": TURN.running, "relay": TURN.relay_info(),
                 "today": TODAY.data.get("total", 0) if TODAY.data.get("day") == day else 0,
                 "watched": bool(ADMIN_FEEDS), "watching": sorted(WATCHED)}
 
@@ -4300,6 +4305,8 @@ def hear(server: str, kind: str, *args: Any) -> None:
     elif kind == "disconnect" and args[0] in TUNNELS:
         tunnel = TUNNELS[args[0]]
         close_links(tunnel, [k for k in tunnel.links if not args[1] or k.info["connector"] == args[1]], b"disconnected by admin")
+    elif kind == "used" and args[0] == "turn" and args[1] in STATE["turn"]["keys"]:
+        STATE["turn"]["keys"][args[1]]["last_used"] = float(args[2])
     elif kind == "used" and args[0] in ("users", "tokens") and args[1] in ACCESS.state[args[0]]:
         ACCESS.state[args[0]][args[1]]["last_login" if args[0] == "users" else "last_used"] = float(args[2])
     broadcast_refresh()
@@ -4314,7 +4321,7 @@ def cluster_changed() -> None:
     global _sent_servers
     DASHBOARD_HOSTS.clear()
     DASHBOARD_HOSTS.update(OWN_HOSTS, CLUSTER.hosts)
-    if not os.getenv("TURN_HOST"):  # 인증 정보는 만든 서버에만 있다. 공용 이름을 주면 다른 서버로 갈 수 있다
+    if not os.getenv("TURN_HOST"):  # 서버마다 자기 이름을 준다. 공용 이름은 꺼진 서버로 갈 수 있다
         TURN.host = CLUSTER.host if CLUSTER.on else TURN.realm
     publish_hostnames()
     servers = CLUSTER.for_clients()
@@ -4627,6 +4634,7 @@ async def control_promote(request: web.Request) -> web.Response:
 
 CLUSTER = Cluster(os.path.join(DATA_DIR, "cluster.json"), APP_VERSION, BASE_DOMAIN, CLOUDFLARE, ServerHooks(),
                   atomic_write, ring_log)
+TURN_SHARE = TurnShare(TURN, CLUSTER, spawn)
 CLOUDFLARE.active = lambda: CLUSTER.is_main
 HISTORY.share = CLUSTER.note_rows
 
@@ -4750,6 +4758,7 @@ def make_app() -> web.Application:
     post("/_cluster/rekey", CLUSTER.handler(CLUSTER.on_rekey))
     post("/_cluster/leave", CLUSTER.handler(CLUSTER.on_leave))
     post("/_cluster/probe", CLUSTER.handler(CLUSTER.on_probe))
+    post("/_cluster/turn", CLUSTER.handler(TURN_SHARE.on_turn))
     post("/_cluster/challenge", CLUSTER.handler(CLUSTER.on_challenge))
     get("/.well-known/acme-challenge/{name:[A-Za-z0-9_-]{5,128}}", acme_challenge)
     post("/api/servers", api_server_add)
