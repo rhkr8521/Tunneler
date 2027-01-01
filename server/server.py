@@ -2402,6 +2402,7 @@ async def admin_ws(request: web.Request) -> web.WebSocketResponse:
         await ws.send_json({"kind": "bandwidth_history", "items": list(BW_HISTORY)})
         await ws.send_json({"kind": "snapshot", "snapshot": snapshot(), "me": client_ip(request)})
         ADMIN_FEEDS.add(feed)
+        UPDATE.opened()
         sender = spawn(feed.run())
         try:
             async for msg in ws:

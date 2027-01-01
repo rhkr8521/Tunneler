@@ -79,6 +79,48 @@ def test_version_check_can_be_turned_off_and_survives_a_failure(run, releases):
     run(body)
 
 
+def test_opening_the_dashboard_looks_again(run, releases):
+    async def body(env):
+        (env.dir / "VERSION").write_text("9.9.9")
+        # 마지막 확인이 오래된 것으로 보는 기준만 짧게 한다
+        (env.dir / "sitecustomize.py").write_text(
+            f"import sys; sys.path.insert(0, {str(ROOT / 'server')!r}); import update; update.FRESH_SECONDS = 2")
+        await env.server(UPDATE_CHECK="", RELEASES_URL=releases["url"], TUNNELER_VERSION_FILE=str(env.dir / "VERSION"),
+                         PYTHONPATH=str(env.dir))
+        assert (await env.snapshot())["update"]["newer"] is False
+        releases["latest"] = "9.9.10"
+        await asyncio.sleep(2.2)
+
+        # 대시보드를 열어 두면 새로 고치지 않아도 바뀐다
+        async with env.http.ws_connect(env.url + "/admin_ws", auth=AUTH) as ws:
+            while True:
+                message = await asyncio.wait_for(ws.receive_json(), 6)
+                if message["kind"] == "snapshot" and message["snapshot"]["update"]["newer"]:
+                    break
+        asked = len(releases["asked"])
+        assert asked == 2 and message["snapshot"]["update"]["latest"] == "9.9.10"
+        for _ in range(2):  # 바로 전에 확인했으면 다시 묻지 않는다
+            await (await env.http.ws_connect(env.url + "/admin_ws", auth=AUTH)).close()
+        assert len(releases["asked"]) == asked
+    run(body)
+
+
+def test_version_is_checked_again_by_itself(releases, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "server"))
+    import update
+    monkeypatch.setattr(update, "CHECK_SECONDS", 0.1)
+
+    async def main():
+        check = update.UpdateCheck("9.9.9", releases["url"], True, lambda: None, lambda line: None)
+        check.opened()  # 시작하기 전에 불려도 괜찮다
+        await check.start()
+        releases["latest"] = "9.9.10"
+        await asyncio.sleep(0.6)
+        assert check.snapshot() == {"latest": "9.9.10", "newer": True} and len(releases["asked"]) > 2
+        await check.stop()
+    asyncio.run(main())
+
+
 def test_pages_show_this_year(run):
     async def body(env):
         await env.server()

@@ -252,7 +252,7 @@ sudo tunneler-server setup
 | `REQUEST_TIMEOUT` | `60` | 로컬 웹 서버가 아무 데이터도 보내지 않을 때 기다리는 시간(초) |
 | `HISTORY_RETENTION_DAYS` | `90` | 접속 기록 보관 기간(일) |
 | `GEO_SOURCE` | | `off`로 두면 국가 데이터를 내려받지 않습니다. 국가 표시와 국가별 제한을 쓸 수 없습니다. |
-| `UPDATE_CHECK` | | `off`로 두면 새 버전이 있는지 확인하지 않습니다. 기본값은 하루에 한 번 GitHub에서 확인합니다. |
+| `UPDATE_CHECK` | | `off`로 두면 새 버전이 있는지 확인하지 않습니다. 기본값은 한 시간마다, 그리고 대시보드를 열 때 GitHub에서 확인합니다. |
 
 ## 문제 해결
 
