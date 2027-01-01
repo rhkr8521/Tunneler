@@ -1472,37 +1472,61 @@ async def on_message(link: Link, data: Dict[str, Any]) -> None:
 
 
 # ===== 공개 HTTP 프록시 =====
-ERROR_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{code} {title}</title><style>:root{{color-scheme:light dark}}body{{margin:0;min-height:100vh;display:grid;
-place-items:center;font:16px/1.6 system-ui,sans-serif;background:light-dark(#f3f5f2,#0f1512);
-color:light-dark(#18231d,#e3ebe5)}}main{{max-width:30rem;padding:2rem}}b{{font-size:.85rem;opacity:.65}}
-h1{{font-size:1.4rem;margin:.3rem 0 .6rem}}p{{margin:0;opacity:.8}}</style>
-<main><b>{code}</b><h1>{title}</h1><p>{text}</p></main>"""
-
+# 키: (상태 코드, 막힌 곳, 다시 시도 버튼, {언어: (제목, 설명, 막힌 곳의 상태)})
 ERRORS = {
-    "no_route": (404, "페이지를 찾을 수 없습니다", "이 주소에 맞는 경로가 등록되어 있지 않습니다.",
-                 "Not found", "No route matches this address."),
-    "tunnel_down": (502, "터널이 연결되어 있지 않습니다", "이 주소를 제공하는 클라이언트가 꺼져 있거나 네트워크에 문제가 있습니다.",
-                    "Tunnel offline", "The client that serves this address is offline or unreachable."),
-    "forbidden": (403, "접근할 수 없습니다", "이 터널의 접근 정책에 따라 차단되었습니다.",
-                  "Access denied", "Blocked by this tunnel's access policy."),
-    "quota": (429, "사용량을 초과했습니다", "이 터널에 설정된 대역폭 한도를 모두 사용했습니다.",
-              "Quota exceeded", "This tunnel has used up its bandwidth limit."),
-    "bad_gateway": (502, "앱에 연결할 수 없습니다", "터널은 연결되어 있지만 뒤에 있는 앱이 응답하지 않습니다.",
-                    "App unreachable", "The tunnel is up, but the app behind it did not respond."),
-    "timeout": (504, "응답 시간이 초과되었습니다", "앱이 제한 시간 안에 응답하지 않았습니다.",
-                "Timed out", "The app did not respond in time."),
+    "no_route": (404, "service", False, {
+        "ko": ("페이지를 찾을 수 없습니다", "이 주소에 연결된 서비스가 없습니다.\n주소를 다시 확인해 주세요.", "등록되지 않음"),
+        "en": ("Page not found", "No service is connected to this address.\nCheck the address and try again.", "Not registered")}),
+    "tunnel_down": (502, "service", True, {
+        "ko": ("서비스가 오프라인 상태입니다", "{host}에서 응답이 없습니다.\n잠시 후 다시 시도해 주세요.", "오프라인"),
+        "en": ("Service offline", "{host} is not responding.\nPlease try again in a moment.", "Offline")}),
+    "forbidden": (403, "server", False, {
+        "ko": ("접근할 수 없습니다", "이 주소에 접근할 권한이 없습니다.", "차단됨"),
+        "en": ("Access denied", "You do not have permission to open this address.", "Blocked")}),
+    "quota": (429, "server", False, {
+        "ko": ("사용량을 초과했습니다", "이 주소에 정해진 사용량을 모두 썼습니다.\n나중에 다시 시도해 주세요.", "한도 초과"),
+        "en": ("Quota exceeded", "This address has used up its bandwidth limit.\nPlease try again later.", "Over limit")}),
+    "bad_gateway": (502, "service", True, {
+        "ko": ("서비스에 연결할 수 없습니다", "{host}에서 응답이 없습니다.\n잠시 후 다시 시도해 주세요.", "응답 없음"),
+        "en": ("Service unreachable", "{host} is not responding.\nPlease try again in a moment.", "No response")}),
+    "timeout": (504, "service", True, {
+        "ko": ("응답 시간이 초과되었습니다", "{host}에서 제시간에 응답하지 않았습니다.\n잠시 후 다시 시도해 주세요.", "시간 초과"),
+        "en": ("Timed out", "{host} took too long to respond.\nPlease try again in a moment.", "Timed out")}),
+}
+ERROR_WORDS = {
+    "ko": {"BROWSER": "브라우저", "SERVER": "서버", "SERVICE": "서비스", "OK": "정상", "IDLE": "연결 안 함",
+           "ERROR": "오류", "RETRY": "다시 시도"},
+    "en": {"BROWSER": "Browser", "SERVER": "Server", "SERVICE": "Service", "OK": "Working", "IDLE": "Not contacted",
+           "ERROR": "Error", "RETRY": "Try again"},
 }
 
 
+def error_page(key: str, lang: str) -> str:
+    """오류 화면. 방문자마다 달라지는 {host}만 남겨 둔다."""
+    code, where, retry, texts = ERRORS[key]
+    title, text, note = texts[lang]
+    words = ERROR_WORDS[lang]
+    at_server = where == "server"
+    values = {**words, "LANG": lang, "TITLE": title, "TEXT": text.replace("\n", "<br>"), "CODE": str(code),
+              "SERVER_STATE": "bad" if at_server else "ok", "SERVER_NOTE": note if at_server else words["OK"],
+              "SERVICE_STATE": "idle" if at_server else "bad", "SERVICE_NOTE": words["IDLE"] if at_server else note,
+              "RETRY": f'<a href="">{words["RETRY"]}</a>' if retry else ""}
+    with open(os.path.join(WEB_DIR, "error.html"), "r", encoding="utf-8") as f:
+        return re.sub(r"{{(\w+)}}", lambda m: values[m.group(1)], f.read())
+
+
+ERROR_PAGES = {(key, lang): error_page(key, lang) for key in ERRORS for lang in ERROR_WORDS}
+
+
 def error_response(request: web.Request, key: str) -> web.Response:
-    code, title, text, title_en, text_en = ERRORS[key]
-    if not request.headers.get("Accept-Language", "").lower().startswith("ko"):
-        title, text = title_en, text_en
+    lang = "ko" if request.headers.get("Accept-Language", "").lower().startswith("ko") else "en"
+    code, _, _, texts = ERRORS[key]
+    headers = {"Cache-Control": "no-store"}
     if "text/html" in request.headers.get("Accept", ""):
-        return web.Response(status=code, content_type="text/html",
-                            text=ERROR_PAGE.format(code=code, title=title, text=text))
-    return web.Response(status=code, text=title)
+        # Host 헤더는 방문자가 마음대로 보낼 수 있으므로 반드시 이스케이프한다
+        page = ERROR_PAGES[key, lang].replace("{host}", html.escape(request.host[:255]))
+        return web.Response(status=code, content_type="text/html", text=page, headers=headers)
+    return web.Response(status=code, text=texts[lang][0], headers=headers)
 
 
 def strip_admin_cookie(value: str) -> str:
