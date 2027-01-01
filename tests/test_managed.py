@@ -339,7 +339,38 @@ def test_restarting_the_client_does_not_show_errors(run):
         await asyncio.sleep(0.2)
         stop.set()
         await task
-        assert len(seen) > 20 and set(seen) == {200}
+        assert set(seen) == {200}, seen
+        assert len(seen) > 20
+    run(body)
+
+
+def test_visitors_wait_while_the_client_finishes_its_last_request(run):
+    """종료를 예고했지만 진행 중인 요청 때문에 아직 끊기지 않은 연결만 남은 때."""
+    async def body(env):
+        await env.server()
+        started = asyncio.Event()
+
+        async def slow(request):
+            started.set()
+            await asyncio.sleep(1)
+            return web.Response(text="slow")
+        base = await env.app(web.get("/slow", slow), web.get("/", lambda r: web.Response(text="ok")))
+        tid, token = await env.create()
+        proc = await env.connect(token, env={"CONNECTIONS": "1"}, wait=1)
+        await env.route(tid, **http_route("app.example.com", base))
+
+        async def get(path):
+            async with env.visit("GET", path, host="app.example.com") as r:
+                return r.status, await r.text()
+        last = asyncio.create_task(get("/slow"))
+        await started.wait()
+        proc.terminate()
+        await asyncio.sleep(0.2)
+        early = [asyncio.create_task(get("/")) for _ in range(5)]
+        assert await last == (200, "slow")
+        await proc.wait()
+        await env.connect(token, env={"CONNECTIONS": "1"}, wait=1)
+        assert await asyncio.gather(*early) == [(200, "ok")] * 5
     run(body)
 
 

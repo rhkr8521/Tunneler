@@ -1036,14 +1036,16 @@ class Tunnel:
     async def ready_link(self, avoid: Optional[Link] = None) -> Optional[Link]:
         """쓸 수 있는 연결. 클라이언트가 막 재시작하는 중이면 방문자에게 오류를 보이지 않고 잠깐 기다린다."""
         link = self.pick(avoid)
-        deadline = self.lost_at + RESTART_GRACE
-        while link is None and time.monotonic() < deadline and self.waiting < 1000:
+        while link is None and self.waiting < 1000:
+            left = self.lost_at + RESTART_GRACE - time.monotonic()  # 기다리는 사이에 다른 연결이 끊기면 늘어난다
+            if left <= 0:
+                break
             self.arrived.clear()
             self.waiting += 1
             try:
-                await asyncio.wait_for(self.arrived.wait(), deadline - time.monotonic())
+                await asyncio.wait_for(self.arrived.wait(), left)
             except asyncio.TimeoutError:
-                break
+                pass
             finally:
                 self.waiting -= 1
             link = self.pick(avoid)
@@ -1464,6 +1466,7 @@ async def on_message(link: Link, data: Dict[str, Any]) -> None:
             exchange.fail(str(data.get("reason") or "upstream error"))
     elif mtype == "drain":
         link.draining = True
+        link.tunnel.lost_at = time.monotonic()
     elif mtype == "log":
         tunnel.event("warning", link=link, message=str(data.get("message") or "")[:300])
 
