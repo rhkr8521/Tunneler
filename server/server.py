@@ -2672,6 +2672,35 @@ async def api_history(request: web.Request) -> web.Response:
 
 
 @require_admin
+async def api_stats(request: web.Request) -> web.Response:
+    """통계 화면: 최근 며칠의 접속과 사용량"""
+    days, sub = query_int(request, "days", 30, 1, 400), request.query.get("tunnel", "")
+    data = await HISTORY.stats(sub, days, 10)
+    today = datetime.date.today()
+    keys = [(today - datetime.timedelta(days=i)).isoformat() for i in reversed(range(2 * days))]
+    usage = {k: v.get("daily") or {} for k, v in USAGE.data.items() if (k == sub if sub else not k.startswith("turn:"))}
+
+    def sent(bucket: Dict[str, Any], wanted: List[str]) -> Dict[str, int]:
+        return {way: sum(bucket[k][way] for k in wanted if k in bucket) for way in ("tx", "rx")}
+
+    def total(wanted: List[str]) -> Dict[str, int]:
+        each = [sent(bucket, wanted) for bucket in usage.values()]
+        return {way: sum(e[way] for e in each) for way in ("tx", "rx")}
+    now, oldest = keys[days:], min((min(v["daily"]) for v in USAGE.data.values() if v.get("daily")), default="9999")
+    tunnels: Dict[str, int] = {}
+    for key, bucket in usage.items():
+        name = key if key in STATE["managed_tunnels"] else ""  # 지운 터널은 하나로 모은다
+        tunnels[name] = tunnels.get(name, 0) + sum(sent(bucket, now).values())
+    for item in data["top"]:
+        item["country"], item["blocked"] = country_of(item["ip"]), item["ip"] in deny_rules(item["tunnel"])[0]
+    return ok(**{**data, "today": today.isoformat(), "keep_days": HISTORY_DAYS,
+                 "days": [{"date": k, **(data["days"].get(k) or {"ips": 0, "visits": 0}), **total([k])} for k in now],
+                 "total": {**data["total"], **total(now)},
+                 "previous": {**(data["previous"] or {}), **(total(keys[:days]) if oldest <= keys[0] else {})},
+                 "tunnels": sorted(({"tunnel": k, "total": n} for k, n in tunnels.items() if n), key=lambda t: -t["total"])})
+
+
+@require_admin
 async def api_ip_sessions(request: web.Request) -> web.Response:
     sub, ip = request.match_info["sub"], request.query.get("ip", "").strip()
     if not ip:
@@ -3836,6 +3865,7 @@ def make_app() -> web.Application:
     get("/api/admin/clients/{sub}/history", api_client_history)
     get("/api/admin/clients/{sub}/sessions", api_ip_sessions)
     get("/api/admin/history", api_history)
+    get("/api/admin/stats", api_stats)
     get("/api/logs/list", api_logs_list)
     get("/api/logs/get", api_logs_get)
     app.on_startup.append(on_startup)
