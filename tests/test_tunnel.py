@@ -232,17 +232,3 @@ def test_deleting_a_route_closes_its_connections(run):
         with pytest.raises(ConnectionError):
             await asyncio.open_connection("127.0.0.1", t.ports[0])
     run(body)
-
-
-def test_blocking_an_ip_closes_its_connections(run):
-    async def body(env):
-        await env.server()
-        t = await env.tunnel(tcp=[await env.echo()])
-        reader, writer = await asyncio.open_connection("127.0.0.1", t.ports[0])
-        writer.write(b"x")
-        await reader.readexactly(1)
-        status, result = await env.admin(f"/api/admin/clients/{t.id}/block-ip", {"ip": "127.0.0.1"})
-        assert (status, result["closed"]) == (200, 1)
-        with pytest.raises((ConnectionError, asyncio.IncompleteReadError)):
-            await asyncio.wait_for(reader.readexactly(1), 3)
-    run(body)

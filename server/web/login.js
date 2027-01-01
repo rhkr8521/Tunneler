@@ -9,6 +9,10 @@
     username: '아이디', password: '비밀번호', signin: '로그인', busy: '확인하는 중…',
     invalid_credentials: '아이디 또는 비밀번호가 맞지 않습니다.',
     too_many_attempts: s => `로그인에 여러 번 실패했습니다. ${s}초 뒤에 다시 시도하세요.`,
+    left: n => ` ${n}번 더 틀리면 이 IP가 차단됩니다.`,
+    ip_blocked: ip => `로그인에 5번 실패해 이 IP(${ip})를 차단했습니다. 서버에서 sudo tunneler-server unblock ${ip} 를 실행하면 풀립니다.`,
+    code: '인증 번호', code_hint: 'Google Authenticator 앱에 나온 6자리 번호를 입력하세요.', back: '처음으로',
+    invalid_code: '인증 번호가 맞지 않습니다. 새 번호가 나오면 다시 입력하세요.', empty_code: '6자리 번호를 입력하세요.',
     forbidden_by_ip: '이 IP에서는 대시보드에 접속할 수 없습니다.',
     admin_not_configured: '관리자 계정이 설정되지 않았습니다. 서버에서 sudo tunneler-server setup을 실행하세요.',
     access: '이 주소는 로그인한 사람만 볼 수 있습니다.', access_denied: u => `${u} 사용자는 이 주소를 볼 수 없습니다. 다른 사용자로 로그인하세요.`,
@@ -18,6 +22,10 @@
     username: 'Username', password: 'Password', signin: 'Sign in', busy: 'Checking…',
     invalid_credentials: 'The username or password is incorrect.',
     too_many_attempts: s => `Too many failed attempts. Try again in ${s} seconds.`,
+    left: n => ` ${n} more failed ${n === 1 ? 'attempt' : 'attempts'} will block this IP address.`,
+    ip_blocked: ip => `This IP address (${ip}) is blocked after 5 failed sign-ins. To release it, run sudo tunneler-server unblock ${ip} on the server.`,
+    code: 'Verification code', code_hint: 'Enter the 6-digit code from Google Authenticator.', back: 'Start over',
+    invalid_code: 'That code is not right. Try the next one the app shows.', empty_code: 'Enter the 6-digit code.',
     forbidden_by_ip: 'The dashboard is not available from this IP address.',
     admin_not_configured: 'No admin account is set up. Run sudo tunneler-server setup on the server.',
     access: 'Sign in to open this address.', access_denied: u => `${u} cannot open this address. Sign in as someone else.`,
@@ -32,7 +40,16 @@
   const form = document.getElementById('login');
   const error = document.getElementById('error');
   const button = form.querySelector('button');
-  let timer = 0;
+  const second = document.getElementById('second'), back = document.getElementById('back');
+  let timer = 0, asking = false;
+  const ask = on => {  // 비밀번호가 맞으면 인증 번호만 묻는다
+    asking = on;
+    document.getElementById('account').hidden = on;
+    second.hidden = back.hidden = !on;
+    form.code.value = '';
+    (on ? form.code : form.password).focus();
+  };
+  if (back) back.addEventListener('click', () => { form.password.value = ''; show(''); ask(false); });
   const show = message => { error.textContent = message; error.hidden = !message; };
 
   function countdown(seconds) {
@@ -50,19 +67,24 @@
     event.preventDefault();
     const username = form.username.value.trim();
     const password = form.password.value;
+    const code = asking ? form.code.value.replace(/\s/g, '') : '';
     if (!username || !password) return show(text.empty);
+    if (asking && !/^\d{6}$/.test(code)) { form.code.focus(); return show(text.empty_code); }
     show('');
     button.disabled = true;
     button.textContent = text.busy;
     try {
       const response = await fetch(access ? '/access/login' : '/api/login', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, to: new URLSearchParams(location.search).get('to') }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, code, to: new URLSearchParams(location.search).get('to') }),
       });
       const data = await response.json();
       if (data.ok) { location.replace(access ? data.location : '/dashboard' + location.hash); return; }
-      if (data.retry_after > 0) countdown(data.retry_after);
-      else show(typeof text[data.reason] === 'string' ? text[data.reason] : text.network);
-      if (data.reason === 'invalid_credentials') form.password.select();
+      if (data.reason === 'code_required') ask(true);
+      else if (data.reason === 'ip_blocked') show(text.ip_blocked(data.ip));
+      else if (data.retry_after > 0) countdown(data.retry_after);
+      else show(typeof text[data.reason] === 'string' ? text[data.reason] + (data.left ? text.left(data.left) : '') : text.network);
+      if (data.reason === 'invalid_credentials') { if (asking) ask(false); form.password.select(); }
+      if (data.reason === 'invalid_code') form.code.select();
     } catch {
       show(text.network);
     }

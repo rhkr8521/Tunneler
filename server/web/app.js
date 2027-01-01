@@ -15,6 +15,7 @@ const REASONS = {
   tunnel_offline: L('클라이언트가 연결되어 있지 않습니다.', 'The client is not connected.'),
   port_unavailable: L('이미 사용 중이거나 열 수 없는 포트입니다.', 'That port is in use or cannot be opened.'),
   bad_rule: L('IP 주소 또는 CIDR 형식이 아닙니다', 'Not a valid IP address or CIDR range'),
+  too_many_rules: L('IP를 5,000개까지 차단할 수 있습니다. 대역(예: 203.0.113.0/24)으로 묶어 보세요.', 'You can block up to 5,000 entries. Try grouping them into ranges such as 203.0.113.0/24.'),
   bad_country_rule: L('국가 설정을 확인하세요.', 'Check the country settings.'),
   no_country: L('국가를 하나 이상 고르세요.', 'Choose at least one country.'),
   geo_unavailable: L('국가 데이터를 내려받지 못해 저장하지 않았습니다. 서버가 인터넷(cdn.jsdelivr.net)에 연결되는지 확인하세요.', 'Not saved: the country data could not be downloaded. Check that the server can reach cdn.jsdelivr.net.'),
@@ -89,6 +90,7 @@ function ago(iso) {
   if (s < 86400) return L(`${Math.floor(s / 3600)}시간`, `${Math.floor(s / 3600)}h`);
   return L(`${Math.floor(s / 86400)}일`, `${Math.floor(s / 86400)}d`);
 }
+const day = iso => { const d = new Date(iso); return isNaN(d) ? '-' : d.toLocaleDateString(locale, { month: 'short', day: 'numeric', ...(d.getFullYear() !== new Date().getFullYear() && { year: 'numeric' }) }); };
 const mask = t => (t.length > 12 ? t.slice(0, 4) + '…' + t.slice(-4) : t.slice(0, 2) + '…');
 
 /* ===== DOM: 문자열은 항상 텍스트로만 넣는다 ===== */
@@ -110,8 +112,16 @@ const button = (label, onclick, kind = '', attrs = {}) => h('button', { type: 'b
 const field = (label, input, hint) => h('label', { class: 'field' }, h('span', {}, label), input, hint && h('span', { class: 'hint' }, hint));
 const panel = (title, note, tools, ...body) => h('section', { class: 'panel' },
   h('header', {}, h('div', {}, h('h2', {}, title), note && h('p', {}, note)), tools && h('div', { class: 'actions' }, tools)), ...body);
+const flat = (title, note, tools, ...rest) => h('section', { class: 'flat' }, h('h2', {}, title), note && h('p', { class: 'muted small' }, note), ...rest);
 const body = (...children) => h('div', { class: 'body' }, ...children);
 const empty = (title, ...rest) => h('div', { class: 'empty' }, h('strong', {}, title), ...rest);
+
+/* IP가 속한 국가 */
+const regionNames = lang => { const names = new Intl.DisplayNames([lang], { type: 'region' }); return code => { try { return names.of(code); } catch { return code; } }; };
+const countryName = regionNames(locale), countryEnglish = regionNames('en');
+const placeName = code => code === 'LAN' ? L('내부망', 'Local network') : code ? countryName(code) : '';
+const country = code => code ? h('span', { class: 'cc' }, h('b', {}, code), placeName(code)) : h('span', { class: 'muted' }, '-');
+const ipText = ip => h('span', { class: 'mono' }, ip);
 
 /* 표: 좁은 화면에서는 각 칸이 제목을 달고 카드로 펼쳐진다 */
 function table(columns, rows) {
@@ -119,6 +129,28 @@ function table(columns, rows) {
     h('thead', {}, h('tr', {}, columns.map(c => h('th', { scope: 'col', class: c.end && 'end' }, c.label)))),
     h('tbody', {}, rows.map(row => h('tr', row.attrs || {}, row.cells.map((cell, i) =>
       h('td', { 'data-label': columns[i].label, class: [columns[i].end && 'end', columns[i].num && 'num', (cell == null || cell === '') && 'blank'].filter(Boolean).join(' ') }, cell)))))));
+}
+
+/* 긴 목록을 쪽으로 나눈다. go(쪽)이 다시 그린 뒤에도 누른 버튼에 초점이 남는다 */
+function pageFoot(page, pages, go) {
+  if (pages < 2) return null;
+  const step = (label, to, name) => button(label, async e => {
+    const root = e.target.closest('.paged');
+    await go(to);
+    const again = [name, name === 'prev' ? 'next' : 'prev'].map(x => root?.querySelector(`[data-step="${x}"]`)).find(x => x && !x.disabled);
+    again?.focus();
+  }, '', { 'data-step': name, disabled: to < 1 || to > pages });
+  return h('div', { class: 'page-foot' }, step(L('이전', 'Previous'), page - 1, 'prev'), h('span', { class: 'muted num' }, `${page} / ${pages}`), step(L('다음', 'Next'), page + 1, 'next'));
+}
+function paged(draw, size = 20) {  // set(목록)을 부르면 지금 쪽을 지킨 채 다시 그린다
+  const holder = h('div', { class: 'paged' });
+  let page = 1, list = [];
+  const show = n => {
+    const pages = Math.max(1, Math.ceil(list.length / size));
+    page = Math.min(Math.max(n, 1), pages);
+    holder.replaceChildren(...[draw(list.slice((page - 1) * size, page * size)), pageFoot(page, pages, show)].filter(Boolean));
+  };
+  return { holder, set(items) { list = items; show(page); return holder; }, first() { page = 1; } };
 }
 
 function toast(message, bad) {
@@ -268,7 +300,7 @@ function route() {
   const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   parts = []; tickers.clear(); logSinks.clear(); eventSinks.clear();
   if (watching) watch('');
-  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, access: accessPage, alerts: alertsPage, logs: logsPage }[name] || overview;
+  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
   $('view').replaceChildren(...[page()].flat());
   renderNav();
 }
@@ -325,7 +357,7 @@ function liveChart(sub) {  // 최근 3분의 초당 전송량
 }
 
 function usageChart(rows, limit) {
-  const H = 210, PAD = { l: 64, r: 12, t: 12, b: 24 };
+  const H = 218, PAD = { l: 64, r: 12, t: 20, b: 24 };
   const box = h('div', { class: 'chart' });
   function draw(W) {
     const max = niceMax(Math.max(limit || 0, ...rows.map(r => r.total)));
@@ -373,7 +405,7 @@ const findTunnel = (id, d = state.snap) => d.tunnels.find(t => t.id === id);
 function overview() {
   const figure = (label, key) => { const dd = h('dd'); return [h('div', {}, h('dt', {}, key && h('i', { class: 'swatch ' + key }), label), dd), dd]; };
   const [online, onlineValue] = figure(L('연결된 터널', 'Connected tunnels'));
-  const [conns, connsValue] = figure(L('지금 열린 연결', 'Open connections'));
+  const [conns, connsValue] = figure(L('지금 접속 중', 'Connected now'));
   const [tx, txValue] = figure(L('송신', 'Sent'), 'tx');
   const [rx, rxValue] = figure(L('수신', 'Received'), 'rx');
   const put = (node, n, unit) => node.replaceChildren(String(n), unit ? h('small', {}, unit) : '');
@@ -385,7 +417,7 @@ function overview() {
   tick();
   parts.push({ update() {
     const list = state.snap.tunnels;
-    put(onlineValue, list.filter(t => t.replicas.length).length); put(connsValue, list.reduce((n, t) => n + t.connections, 0));
+    put(onlineValue, list.filter(t => t.replicas.length).length); put(connsValue, list.reduce((n, t) => n + t.visitor_count, 0), L('명', ''));
   } });
   parts.at(-1).update();
 
@@ -393,6 +425,7 @@ function overview() {
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('터널', 'Tunnels')), h('p', {}, L('공유기나 방화벽 안에 있는 서비스를 포트를 열지 않고 공개합니다.', 'Publish services behind a router or firewall without opening ports on it.'))),
       h('a', { class: 'btn primary', href: '#/new' }, L('터널 만들기', 'Create tunnel'))),
     h('section', { class: 'panel' }, h('dl', { class: 'figures' }, online, conns, tx, rx), h('div', { class: 'body' }, liveChart())),
+    nowPanel(),
     tunnelList(),
   ];
 }
@@ -502,7 +535,7 @@ function createPage() {
       for (let i = 0; i < 40 && !findTunnel(r.id); i++) await new Promise(done => setTimeout(done, 50));  // 목록 갱신을 기다린다
       location.hash = tunnelUrl(r.id, 'connect');
     } }, field(L('터널 이름', 'Tunnel name'), name, L('연결할 컴퓨터나 용도를 알아볼 수 있는 이름이면 됩니다. 나중에 바꿀 수 있습니다.', 'Anything that helps you recognize the computer or its purpose. You can change it later.')), error,
-    h('div', { class: 'form-foot' }, submit, h('a', { class: 'btn plain', href: '#/' }, L('취소', 'Cancel')))))];
+    h('div', { class: 'form-foot' }, h('a', { class: 'btn', href: '#/' }, L('취소', 'Cancel')), submit)))];
 }
 
 const PLATFORMS = {
@@ -522,7 +555,7 @@ function installSteps(id) {  // 운영체제 선택과 설치 명령
   function draw() {
     const [, note, where, make] = PLATFORMS[platform];
     const command = secret && make(secret.origin, secret.token);
-    holder.replaceChildren(
+    holder.replaceChildren(...[
       h('div', { class: 'seg', role: 'group', 'aria-label': L('운영체제', 'Operating system') }, Object.entries(PLATFORMS).map(([key, [label]]) =>
         h('button', { type: 'button', 'aria-pressed': String(key === platform), onclick: () => { platform = key; store.set('platform', key); draw(); } }, label))),
       h('p', { class: 'muted small' }, note),
@@ -533,7 +566,7 @@ function installSteps(id) {  // 운영체제 선택과 설치 명령
       command ? h('div', { class: 'command' }, h('pre', {}, shown ? command : command.replace(secret.token, 'eyJ' + '•'.repeat(12))),
         h('div', { class: 'actions' }, button(L('명령 복사', 'Copy command'), () => copy(command), platform === 'windows' ? '' : 'primary'), button(shown ? L('토큰 숨기기', 'Hide token') : L('토큰 보기', 'Show token'), () => { shown = !shown; draw(); }, 'plain'))) : h('p', { class: 'muted' }, L('불러오는 중…', 'Loading…')),
       h('p', { class: 'muted small' }, L('명령에는 이 터널의 토큰이 들어 있습니다. 토큰을 가진 사람은 이 터널로 연결할 수 있으니 다른 사람에게 보내지 마세요.', 'The command contains this tunnel’s token. Anyone who has it can connect as this tunnel, so keep it private.')),
-      secret && !secret.https && h('p', { class: 'note warn' }, L('이 서버는 아직 HTTPS를 쓰지 않아 토큰과 내용이 암호화되지 않습니다. 서버에서 sudo tunneler-server setup을 실행해 HTTPS를 켜세요.', 'This server does not use HTTPS yet, so the token and your traffic are not encrypted. Run sudo tunneler-server setup on the server to turn it on.')));
+      secret && !secret.https && h('p', { class: 'note warn' }, L('이 서버는 아직 HTTPS를 쓰지 않아 토큰과 내용이 암호화되지 않습니다. 서버에서 sudo tunneler-server setup을 실행해 HTTPS를 켜세요.', 'This server does not use HTTPS yet, so the token and your traffic are not encrypted. Run sudo tunneler-server setup on the server to turn it on.'))].filter(Boolean));
   }
   draw();
   api(`/api/managed/${id}/token`).then(r => { if (r.ok) { secret = r; draw(); } else toast(explain(r), true); });
@@ -552,11 +585,11 @@ function connectPage(id) {
 }
 
 /* ===== 터널 하나 ===== */
-function tunnelPage(id, tab = '') {
+function tunnelPage(id, tab = '', section = '') {
   if (tab === 'connect') return connectPage(id);
   const get = d => findTunnel(id, d);
-  const TABS = [['', L('개요', 'Overview')], ['routes', L('경로', 'Routes')], ['access', L('사용량과 접근', 'Usage and access')], ['logs', L('실시간 로그', 'Live log')]];
-  const view = { '': () => summaryTab(id, get), routes: () => routesTab(id, get), access: () => accessTab(id, get), logs: () => eventsTab(id) }[tab];
+  const TABS = [['', L('개요', 'Overview')], ['routes', L('경로', 'Routes')], ['visitors', L('접속자', 'Visitors')], ['access', L('사용량과 접근', 'Usage and access')], ['logs', L('실시간 로그', 'Live log')]];
+  const view = { '': () => summaryTab(id, get), routes: () => routesTab(id, get), visitors: () => visitorsTab(id, get, section), access: () => accessTab(id), logs: () => eventsTab(id) }[tab];
   return [h('div', { class: 'head' }, h('div', {}, h('a', { class: 'back', href: '#/' }, L('← 터널 목록', '← All tunnels')),
     live(d => { const t = get(d); return t && [t.name, t.status, t.last_seen]; }, v => v ? h('div', { class: 'title' }, h('h1', { class: 'break' }, v[0]), statusTag(v[1]), v[1] === 'down' && v[2] && h('span', { class: 'muted small' }, L(`마지막 연결 ${when(v[2])}`, `Last connected ${when(v[2])}`)))
       : h('h1', {}, L('삭제된 터널입니다', 'This tunnel was deleted')))),
@@ -579,14 +612,14 @@ function summaryTab(id, get) {
       act(`/api/managed/${id}/disconnect`, replica ? { replica } : {}, L('연결을 끊었습니다', 'Disconnected'));
   };
   return [
-    live(d => { const t = get(d); return t && [t.replicas.length, t.routes.length, t.connections, t.connected_at, t.connected_at && ago(t.connected_at)]; }, v => v && h('section', { class: 'panel' }, h('dl', { class: 'figures flat' },
-      fact(L('연결된 복제본', 'Replicas'), v[0]), fact(L('경로', 'Routes'), v[1]), fact(L('지금 열린 연결', 'Open connections'), v[2]), fact(L('연결된 시간', 'Uptime'), v[3] ? v[4] : '-')))),
+    live(d => { const t = get(d); return t && [t.replicas.length, t.routes.length, t.visitor_count, t.connected_at, t.connected_at && ago(t.connected_at)]; }, v => v && h('section', { class: 'panel' }, h('dl', { class: 'figures flat' },
+      fact(L('연결된 복제본', 'Replicas'), v[0]), fact(L('경로', 'Routes'), v[1]), fact(L('지금 접속 중', 'Connected now'), h('a', { href: tunnelUrl(id, 'visitors') }, v[2] + L('명', ''))), fact(L('연결된 시간', 'Uptime'), v[3] ? v[4] : '-')))),
     live(d => { const t = get(d); return t && [t.routes, t.replicas.map(r => [r.id, r.hostname]), t.name]; }, v => v && panel(L('연결 구조', 'How it is connected'), null, null, v[0].length || v[1].length ? graph(id, ...v)
       : empty(L('아직 연결된 것이 없습니다', 'Nothing is connected yet'), h('p', { style: 'margin-top:.6rem' }, h('a', { class: 'btn', href: tunnelUrl(id, 'connect') }, L('설치 명령 보기', 'Show install command')))))),
     live(d => get(d)?.replicas.map(r => [r, ago(r.connected_at)]), list => list && panel(L('복제본', 'Replicas'), L('이 터널에 연결된 컴퓨터입니다. 여러 대면 요청을 나눠 처리합니다.', 'Computers connected to this tunnel. With more than one, requests are spread between them.'),
       [list.length > 1 && button(L('모두 연결 끊기', 'Disconnect all'), () => disconnect(), 'danger'), h('a', { class: 'btn', href: tunnelUrl(id, 'connect') }, list.length ? L('복제본 추가', 'Add replica') : L('컴퓨터 연결', 'Connect a computer'))],
-      list.length ? table([{ label: L('컴퓨터', 'Computer') }, { label: L('접속 IP', 'Public IP') }, { label: L('내부 IP', 'Private IP') }, { label: L('연결', 'Links') }, { label: L('버전', 'Version') }, { label: L('연결된 시간', 'Uptime'), end: true, num: true }, { label: '', end: true }],
-        list.map(([r, up]) => ({ cells: [h('span', {}, h('strong', {}, r.hostname || r.id.slice(0, 8)), h('br'), h('span', { class: 'muted small mono' }, r.id.slice(0, 8))), h('span', { class: 'mono' }, r.ip), h('span', { class: 'mono' }, r.private_ip || '-'),
+      list.length ? table([{ label: L('컴퓨터', 'Computer') }, { label: L('접속 IP', 'Public IP') }, { label: L('국가', 'Country') }, { label: L('내부 IP', 'Private IP') }, { label: L('연결', 'Links') }, { label: L('버전', 'Version') }, { label: L('연결된 시간', 'Uptime'), end: true, num: true }, { label: '', end: true }],
+        list.map(([r, up]) => ({ cells: [h('span', {}, h('strong', {}, r.hostname || r.id.slice(0, 8)), h('br'), h('span', { class: 'muted small mono' }, r.id.slice(0, 8))), h('span', { class: 'mono' }, r.ip), country(r.country), h('span', { class: 'mono' }, r.private_ip || '-'),
           h('span', { class: 'num' }, `${r.links}/${r.expected} `, h('span', { class: 'muted' }, r.transport.map(x => ({ websocket: 'WebSocket', quic: 'QUIC' }[x] || x)).join(', '))), h('span', {}, r.version, h('span', { class: 'muted' }, ` ${r.arch}`)), up,
           menu([[L('ID 복사', 'Copy ID'), () => copy(r.id)], [L('연결 끊기', 'Disconnect'), () => disconnect(r.id, r.hostname), true]])] }))) : empty(L('연결된 컴퓨터가 없습니다', 'No computer is connected')))),
     live(d => !!get(d), on => on && h('section', { class: 'panel' }, h('header', {}, h('h2', {}, L('실시간 전송량', 'Live traffic')), legend()), body(liveChart(id)))),
@@ -790,11 +823,11 @@ function routeDialog(id, edit) {
 }
 
 /* ===== 사용량과 접근, 실시간 로그 ===== */
-function accessTab(id, get) {
-  return [usagePanel(id), h('div', { class: 'cols' }, limitPanel(id, id), scheduleEditor({
+function accessTab(id) {
+  return [usagePanel(id), h('div', { class: 'cols even' }, limitPanel(id, id), scheduleEditor({
     title: L('접속 허용 시간', 'Allowed hours'), note: L('비워 두면 전체 정책을 따릅니다.', 'Leave empty to follow the global policy.'),
     read: () => api(`/api/admin/schedule/${id}`).then(r => r.items || []), url: `/api/admin/schedule/${id}`,
-  })), countryEditor(id), visitorsPanel(id, id, get)];
+  })), countryEditor(id)];
 }
 
 const EVENTS = {
@@ -806,13 +839,13 @@ function eventsTab(id) {
   let items = [], paused = false, filter = '';
   const box = h('div', { class: 'events', tabindex: 0, 'aria-label': L('실시간 로그', 'Live log') });
   const text = e => e.kind === 'http' ? `${e.method} ${e.host}${e.path} ${e.status}` : ['tcp', 'udp'].includes(e.kind) ? `${e.kind.toUpperCase()} ${e.name || ''} :${e.port}` : EVENTS[e.kind]?.(e) || e.kind;
-  const match = e => !filter || [text(e), e.ip, e.error].some(x => (x || '').toLowerCase().includes(filter));
+  const match = e => !filter || [text(e), e.ip, e.error, placeName(e.country), e.country].some(x => (x || '').toLowerCase().includes(filter));
   const line = e => {
     const bad = e.error || e.status >= 500, note = e.error ? serviceError(e.error) : '';
     return h('div', { class: 'event' + (bad ? ' bad' : '') }, h('time', { class: 'muted num' }, new Date(e.at).toLocaleTimeString('en-GB')),
       h('span', { class: 'what' }, e.kind === 'http' ? String(e.status || '-') : ['tcp', 'udp'].includes(e.kind) ? e.kind.toUpperCase() : L('터널', 'Tunnel')),
       h('span', { class: 'break' }, e.kind === 'http' ? [h('b', {}, e.method), ` ${e.host}${e.path}`] : text(e), note && h('span', { class: 'problem' }, ` ${note}`)),
-      h('span', { class: 'muted num' }, [e.ms != null && e.kind === 'http' && `${Math.round(e.ms)}ms`, e.ip].filter(Boolean).join('  ')));
+      h('span', { class: 'muted num' }, e.ms != null && e.kind === 'http' && `${Math.round(e.ms)}ms  `, e.ip && h('span', { class: 'cc', title: placeName(e.country) }, e.country && h('b', {}, e.country), e.ip)));
   };
   const draw = () => {
     const rows = items.filter(match);
@@ -865,7 +898,7 @@ function limitPanel(sub, path) {
     e.preventDefault();
     const limits = Object.fromEntries(PERIODS.map(([k]) => [k, Math.round((parseFloat(inputs[k].value) || 0) * GB)]));
     if ((await act(`/api/admin/limits/${path}`, limits, L('한도를 저장했습니다', 'Limits saved'))).ok) { clean(form); load(); }
-  } }, meters, h('div', { class: 'row' }, PERIODS.map(([k, label]) => field(`${label} (GB)`, inputs[k] = h('input', { type: 'number', min: 0, step: 'any', placeholder: L('제한 없음', 'No limit') })))),
+  } }, h('div', { class: 'row' }, PERIODS.map(([k, label]) => field(`${label} (GB)`, inputs[k] = h('input', { type: 'number', min: 0, step: 'any', placeholder: L('제한 없음', 'No limit') })))), meters,
   h('div', { class: 'form-foot' }, h('button', { class: 'btn primary', type: 'submit' }, L('저장', 'Save'))));
   async function load() {
     const r = await api(`/api/stats/usage/all?sub=${path}`);
@@ -883,41 +916,147 @@ function limitPanel(sub, path) {
   return panel(L('대역폭 한도', 'Bandwidth limits'), L('송신과 수신을 더한 양입니다. 한도를 넘으면 새 기간이 시작될 때까지 접속을 막습니다.', 'Counts sent plus received. Over the limit, access is blocked until the next period.'), null, body(form));
 }
 
-function visitorsPanel(sub, path, get) {
-  let page = 1, search = '', days = 30;
-  const holder = h('div');
-  const block = async (ip, on) => {
-    if (on && !await confirmDialog(L(`${ip}을(를) 차단할까요?`, `Block ${ip}?`), L('이 터널에 접속할 수 없게 되고, 열려 있는 연결도 바로 끊깁니다.', 'It can no longer use this tunnel, and its open connections are closed right away.'), L('차단', 'Block'))) return;
-    await act(`/api/admin/clients/${path}/${on ? 'block' : 'unblock'}-ip`, { ip }, on ? L('차단했습니다', 'Blocked') : L('차단을 해제했습니다', 'Unblocked'));
-  };
-  const sessions = async ip => {
-    const r = await api(`/api/admin/clients/${path}/sessions?ip=${encodeURIComponent(ip)}&days=${days}`);
-    if (!r.ok) return toast(explain(r), true);
-    dialog(L(`${ip}의 접속 기록`, `Connections from ${ip}`), h('div', { class: 'list' }, r.sessions.length ? table(
-      [{ label: L('시작', 'Started') }, { label: L('종료', 'Ended') }, { label: L('포트', 'Port') }],
-      r.sessions.map(x => ({ cells: [when(x.start), x.end ? when(x.end) : L('연결 중', 'Open'), h('span', { class: 'mono' }, `${x.mapping} ${x.remote_port}/${x.proto}`)] })))
-      : empty(L('TCP/UDP 접속 기록이 없습니다', 'No TCP or UDP connections'), L('HTTP 접속은 시각만 기록합니다.', 'For HTTP, only the times are recorded.'))), close => button(L('닫기', 'Close'), close), true);
-  };
+/* ===== 접속자와 차단 목록 ===== */
+async function blockIp(ip, sub, name) {
+  return await confirmDialog(L(`${ip} 주소를 차단할까요?`, `Block ${ip}?`), (sub ? L(`${name} 터널에 접속할 수 없게 되고, `, `It can no longer use ${name}, and `) : L('어떤 터널에도 접속할 수 없게 되고, ', 'It can no longer use any tunnel, and '))
+    + L('열려 있는 연결도 바로 끊깁니다.', 'its open connections are closed right away.'), L('차단', 'Block'))
+    && (await act(blockUrl('add', sub), { ips: [ip] }, L(`${ip} 차단함`, `${ip} blocked`))).ok;
+}
+const blockUrl = (action, sub) => `/api/admin/blocks/${action}${sub ? '/' + sub : ''}`;
+const unblockIp = (ip, sub) => act(blockUrl('remove', sub), { ips: [ip] }, L(`${ip} 차단을 해제했습니다`, `${ip} unblocked`));
+
+const visitorPlace = v => v.kind === 'http' ? [v.place, L('웹', 'Web') + (v.sockets ? L(` · 웹소켓 ${v.sockets}`, ` · ${v.sockets} WebSocket`) : '')]
+  : v.kind === 'private' ? [v.place, L('비공개 네트워크', 'Private network')] : [`${publicHost()}:${v.place}`, v.kind.toUpperCase()];
+const visitorMatch = (v, q) => !q || [v.ip, v.country, placeName(v.country), v.country && v.country !== 'LAN' && countryEnglish(v.country)].some(x => (x || '').toLowerCase().includes(q));
+
+function visitorTable(rows, { name, tools }) {
+  return table([{ label: 'IP' }, { label: L('국가', 'Country') }, name && { label: L('터널', 'Tunnel') }, { label: L('접속한 곳', 'Connected to') }, { label: L('연결', 'Connections'), end: true, num: true }, { label: L('접속 시간', 'Time') }, { label: '', end: true }].filter(Boolean),
+    rows.map(v => { const [place, kind] = visitorPlace(v); return { cells: [ipText(v.ip), country(v.country), name && h('a', { href: tunnelUrl(v.tunnel.id, 'visitors'), class: 'break' }, v.tunnel.name),
+      h('span', {}, h('span', { class: 'mono break' }, place), ' ', h('span', { class: 'muted small' }, kind)), v.open || v.sockets || '-', ago(v.since), h('span', { class: 'tools' }, tools(v))].filter(x => x !== undefined) }; }));
+}
+
+function nowPanel(id) {  // id가 없으면 모든 터널
+  const SHORT = innerWidth < 640 ? 3 : 8;
+  let search = '', all = !!id;
+  const holder = h('div'), more = button('', () => { all = !all; pages.first(); draw(); });
+  const pages = paged(rows => visitorTable(rows, { name: id ? undefined : true, tools: v => [id && button(L('기록', 'History'), () => showSessions(id, v.ip), 'plain'), button(L('차단', 'Block'), () => blockIp(v.ip, v.tunnel.id, v.tunnel.name), 'plain danger')] }));
+  const read = () => state.snap.tunnels.filter(t => !id || t.id === id).flatMap(t => t.visitors.map(v => ({ ...v, tunnel: { id: t.id, name: t.name } }))).sort((a, b) => b.since.localeCompare(a.since));
+  function draw() {
+    const list = read(), found = list.filter(v => visitorMatch(v, search)), rows = all ? found : found.slice(0, SHORT);
+    const total = state.snap.tunnels.filter(t => !id || t.id === id).reduce((n, t) => n + t.visitor_count, 0);
+    more.hidden = !!id || found.length <= SHORT;
+    more.textContent = all ? L('줄여 보기', 'Show fewer') : L('모두 보기', 'Show all');
+    box.hidden = !list.length;
+    holder.replaceChildren(rows.length ? pages.set(rows)
+      : empty(search ? L('검색 결과가 없습니다', 'No matches') : L('지금 접속 중인 사람이 없습니다', 'Nobody is connected right now')),
+    total > list.length && !search ? h('p', { class: 'muted small pad' }, L('터널마다 최근에 접속한 500곳까지 보여 줍니다.', 'Showing the 500 most recent per tunnel.')) : '');
+  }
+  const box = h('input', { type: 'search', placeholder: L('IP 또는 국가 검색', 'Search IP or country'), 'aria-label': L('IP 또는 국가 검색', 'Search IP or country'), style: 'width:13rem', oninput: () => { search = box.value.trim().toLowerCase(); pages.first(); draw(); } });
+  const part = { last: '', update() {
+    const now = JSON.stringify(read().map(v => [v, ago(v.since)]));
+    if (now === part.last) return;
+    part.last = now;
+    const at = holder.contains(document.activeElement) ? [...holder.querySelectorAll('button, a')].indexOf(document.activeElement) : -1;
+    draw();
+    if (at >= 0) [...holder.querySelectorAll('button, a')][at]?.focus();
+  } };
+  parts.push(part);
+  part.update();
+  const note = L('웹 방문자는 마지막 요청 후 1분까지 표시합니다.', 'Web visitors are listed until one minute after their last request.');
+  return h('section', { class: 'panel' }, h('header', {}, id ? h('p', {}, note + L(' 목록은 자동으로 바뀝니다.', ' The list updates by itself.'))
+    : h('div', {}, h('h2', {}, h('i', { class: 'live-dot' }), L('지금 접속 중', 'Connected now')), h('p', {}, note)), h('div', { class: 'actions' }, box, more)), holder);
+}
+
+async function showSessions(id, ip, days = 30) {
+  const r = await api(`/api/admin/clients/${id}/sessions?ip=${encodeURIComponent(ip)}&days=${days}`);
+  if (!r.ok) return toast(explain(r), true);
+  dialog(L(`${ip}의 접속 기록`, `Connections from ${ip}`), h('div', { class: 'list' }, r.sessions.length ? table(
+    [{ label: L('시작', 'Started') }, { label: L('종료', 'Ended') }, { label: L('포트', 'Port') }],
+    r.sessions.map(x => ({ cells: [when(x.start), x.end ? when(x.end) : L('연결 중', 'Open'), h('span', { class: 'mono' }, `${x.mapping} ${x.remote_port}/${x.proto}`)] })))
+    : empty(L('TCP/UDP 접속 기록이 없습니다', 'No TCP or UDP connections'), L('HTTP 접속은 시각만 기록합니다.', 'For HTTP, only the times are recorded.'))), close => button(L('닫기', 'Close'), close), true);
+}
+
+function historyPanel(id, get, onTotal) {
+  let page = 1, search = '', days = 30, timer;
+  const holder = h('div', { class: 'paged' });
   async function load() {
-    const r = await api(`/api/admin/clients/${path}/history?days=${days}&page=${page}&search=${encodeURIComponent(search)}`);
+    const r = await api(`/api/admin/clients/${id}/history?days=${days}&page=${page}&search=${encodeURIComponent(search)}`);
     if (!r.ok) return;
     page = r.page;
-    const blocked = new Set((await api(`/api/admin/clients/${path}?days=1`)).blocked_ips || []);
-    holder.replaceChildren(r.items.length ? table([{ label: 'IP' }, { label: L('날짜', 'Date') }, { label: L('처음', 'First') }, { label: L('마지막', 'Last') }, { label: L('접속 수', 'Visits'), end: true, num: true }, { label: '', end: true }],
-      r.items.map(x => ({ cells: [h('span', { class: 'mono' }, x.ip), x.date, x.first_seen, x.last_seen, x.count >= 200 ? '200+' : x.count,
-        h('span', {}, button(L('기록', 'History'), () => sessions(x.ip), 'plain'), blocked.has(x.ip) ? button(L('차단 해제', 'Unblock'), () => block(x.ip, false).then(load), 'plain') : button(L('차단', 'Block'), () => block(x.ip, true).then(load), 'plain danger'))] })))
+    if (!search) onTotal(r.total);
+    const toggle = async x => { if (await (x.blocked ? unblockIp(x.ip, id) : blockIp(x.ip, id, get(state.snap).name))) load(); };
+    holder.replaceChildren(...[r.items.length ? table([{ label: 'IP' }, { label: L('국가', 'Country') }, { label: L('날짜', 'Date') }, { label: L('처음', 'First') }, { label: L('마지막', 'Last') }, { label: L('접속 수', 'Visits'), end: true, num: true }, { label: '', end: true }],
+      r.items.map(x => ({ cells: [ipText(x.ip), country(x.country), x.date, x.first_seen, x.last_seen, x.count >= 200 ? '200+' : x.count,
+        h('span', { class: 'tools' }, button(L('기록', 'History'), () => showSessions(id, x.ip, days), 'plain'), x.blocked ? button(L('차단 해제', 'Unblock'), () => toggle(x), 'plain') : button(L('차단', 'Block'), () => toggle(x), 'plain danger'))] })))
       : empty(search ? L('검색 결과가 없습니다', 'No matches') : L('접속 기록이 없습니다', 'No visitors yet')),
-    r.pages > 1 && body(h('div', { class: 'form-foot', style: 'padding-top:1rem' }, button(L('이전', 'Previous'), () => { page--; load(); }, '', { disabled: page <= 1 }), h('span', { class: 'muted num' }, `${page} / ${r.pages}`), button(L('다음', 'Next'), () => { page++; load(); }, '', { disabled: page >= r.pages }))) || '');
+    pageFoot(page, r.pages, n => { page = n; return load(); })].filter(Boolean));
   }
-  let timer;
   const range = h('select', { 'aria-label': L('기간', 'Period'), style: 'width:auto', onchange: () => { days = +range.value; page = 1; load(); } }, [[1, L('오늘', 'Today')], [7, L('최근 7일', 'Last 7 days')], [30, L('최근 30일', 'Last 30 days')], [90, L('최근 90일', 'Last 90 days')]].map(([v, t]) => h('option', { value: v, selected: v === days }, t)));
   const box = h('input', { type: 'search', placeholder: L('IP 검색', 'Search IP'), 'aria-label': L('IP 검색', 'Search IP'), style: 'width:11rem', oninput: () => { clearTimeout(timer); timer = setTimeout(() => { search = box.value.trim(); page = 1; load(); }, 250); } });
   load();
-  return h('div', { style: 'margin-top:1.25rem' },
-    live(d => { const t = get(d); return t && [t.current_ips, t.blocked_ips]; }, v => v && (v[0].length || v[1].length) ? panel(L('지금 접속 중인 IP', 'Connected now'), null, null, body(
-      v[0].length ? h('div', { class: 'ports mono' }, v[0].slice(0, 200).map(ip => h('span', {}, ip, button(L('차단', 'Block'), () => block(ip, true).then(load), 'plain danger')))) : h('p', { class: 'muted' }, L('없음', 'None')),
-      v[1].length > 0 && h('p', { class: 'small', style: 'margin-top:.8rem' }, h('span', { class: 'muted' }, L('차단한 IP: ', 'Blocked: ')), v[1].map(ip => h('span', { class: 'mono' }, ip, button(L('해제', 'Unblock'), () => block(ip, false).then(load), 'plain')))))) : null),
-    panel(L('접속 기록', 'Visitors'), null, [range, box], holder));
+  parts.push({ last: JSON.stringify(get(state.snap)?.visitors), at: Date.now(), update() {  // 새 방문자가 오면 다시 읽는다
+    const now = JSON.stringify(get(state.snap)?.visitors);
+    if (now === this.last || Date.now() - this.at < 8000 || holder.contains(document.activeElement)) return;
+    this.last = now; this.at = Date.now(); load();
+  } });
+  return h('section', { class: 'panel' }, h('header', {}, h('p', {}, L('날짜와 IP마다 한 줄로 모았습니다.', 'One line per address and day.')), h('div', { class: 'actions' }, range, box)), holder);
+}
+
+function blockList(sub) {  // 차단 추가 양식과 목록. sub가 없으면 모든 터널에 적용된다
+  const ip = h('input', { 'aria-label': L('차단할 IP 또는 대역', 'IP address or range to block'), placeholder: L('차단할 IP 또는 대역 (예: 203.0.113.7)', 'IP or range to block, for example 203.0.113.7'), spellcheck: 'false', autocapitalize: 'none' });
+  const note = h('input', { 'aria-label': L('메모', 'Note'), placeholder: L('메모 (선택)', 'Note (optional)'), maxlength: 200 });
+  const added = r => L(`${r.count}개를 차단했습니다`, `${r.count} blocked`) + (r.blocks_me ? L('. 지금 내 IP도 포함되어 있습니다.', '. This includes your own address.') : '');
+  const add = (ips, text) => api(blockUrl('add', sub), { ips, note: text });
+  const form = h('form', { class: 'adder', onsubmit: async e => {
+    e.preventDefault();
+    if (!lines(ip.value).length) return ip.focus();
+    const r = await add(lines(ip.value), note.value);
+    if (!r.ok) return toast(explain(r), true);
+    toast(added(r), r.blocks_me); ip.value = note.value = ''; ip.focus();
+  } }, ip, note, h('button', { class: 'btn primary', type: 'submit' }, L('차단 추가', 'Block')), button(L('여러 개 붙여넣기', 'Paste a list'), () => {
+    const area = h('textarea', { spellcheck: 'false', placeholder: '203.0.113.7\n198.51.100.0/24', required: true }), text = h('input', { maxlength: 200 });
+    formDialog(L('여러 IP 차단', 'Block several addresses'), [field(L('IP 또는 대역', 'Addresses or ranges'), area, L('한 줄에 하나씩, 또는 쉼표로 나눠 넣으세요.', 'One per line, or separated by commas.')), field(L('메모 (선택)', 'Note (optional)'), text)], L('차단 추가', 'Block'), async () => {
+      const r = await add(lines(area.value), text.value);
+      if (r.ok) toast(added(r), r.blocks_me);
+      return r;
+    });
+    area.focus();
+  }));
+  const edit = b => {
+    const text = h('input', { value: b.note, maxlength: 200 });
+    formDialog(L(`${b.ip} 메모`, `Note for ${b.ip}`), field(L('메모', 'Note'), text), L('저장', 'Save'), () => api(blockUrl('note', sub), { ips: [b.ip], note: text.value }));
+    text.focus();
+  };
+  let page = 1, search = '', timer;
+  const holder = h('div', { class: 'paged' });
+  const find = h('input', { type: 'search', placeholder: L('IP 또는 메모 검색', 'Search IP or note'), 'aria-label': L('IP 또는 메모 검색', 'Search IP or note'), oninput: () => { clearTimeout(timer); timer = setTimeout(() => { search = find.value.trim(); page = 1; load(); }, 250); } });
+  const searchRow = h('div', { class: 'list-search', hidden: true }, find);
+  async function load() {
+    const r = await api(`/api/admin/blocks${sub ? '/' + sub : ''}?page=${page}&search=${encodeURIComponent(search)}`);
+    if (!r.ok) return;
+    page = r.page;
+    if (!search) searchRow.hidden = r.pages < 2;
+    holder.replaceChildren(...[draw(r.items), pageFoot(page, r.pages, n => { page = n; return load(); })].filter(Boolean));
+  }
+  const draw = items => (items.length ? table([{ label: 'IP' }, { label: L('국가', 'Country') }, { label: L('메모', 'Note') }, { label: L('차단한 날', 'Blocked on') }, { label: '', end: true }],
+    items.map(b => ({ cells: [ipText(b.ip), country(b.country), b.note ? h('span', { class: 'break' }, b.note) : h('span', { class: 'muted' }, '-'), h('span', { title: b.at && when(b.at) }, b.at ? day(b.at) : '-'),
+      h('span', { class: 'tools' }, button(L('메모', 'Note'), () => edit(b), 'plain'), button(L('차단 해제', 'Unblock'), () => unblockIp(b.ip, sub), 'plain'))] }))) : empty(search ? L('검색 결과가 없습니다', 'No matches') : L('차단한 IP가 없습니다', 'No addresses are blocked')));
+  const part = { last: null, update() { if (state.snap.blocks_rev !== part.last) { part.last = state.snap.blocks_rev; load(); } } };
+  parts.push(part);
+  part.update();
+  return [form, h('div', {}, searchRow, holder)];
+}
+
+function visitorsTab(id, get, section) {
+  const count = h('i');
+  const total = n => { count.textContent = n.toLocaleString(locale); };
+  const SECTIONS = [['', L('지금 접속 중', 'Connected now'), live(d => get(d)?.visitor_count, n => h('i', {}, n ?? 0))], ['history', L('접속 기록', 'History'), count], ['blocked', L('차단 목록', 'Blocked'), live(d => get(d)?.blocked, n => h('i', {}, n ?? 0))]];
+  if (section !== 'history') api(`/api/admin/clients/${id}/history?days=30&page=1`).then(r => r.ok && total(r.total));
+  const content = { history: () => historyPanel(id, get, total), blocked: () => {
+    const [form, list] = blockList(id);
+    return h('section', { class: 'panel' }, h('div', { class: 'pad' }, form), list, live(d => d.blocked, n => n > 0 && h('div', { class: 'waiting' }, h('span', {}, L(`모든 터널에서 차단한 IP ${n}개도 이 터널에 적용됩니다.`, `${n} blocked on all tunnels also ${n === 1 ? 'applies' : 'apply'} here.`)), h('a', { class: 'btn plain', href: '#/access' }, L('접근 정책에서 보기', 'See Access')))));
+  } }[section] || (() => nowPanel(id));
+  return [h('nav', { class: 'subtabs', 'aria-label': L('접속자', 'Visitors') }, SECTIONS.map(([key, label, n]) => h('a', { href: tunnelUrl(id, 'visitors' + (key && '/' + key)), 'aria-current': key === section && 'page' }, label, n))), content()];
 }
 
 /* ===== 접속 시간 편집기 ===== */
@@ -932,9 +1071,9 @@ function parseDays(spec) {
   }
   return out;
 }
-function scheduleEditor({ title, note, read, url }) {
+function scheduleEditor({ title, note, read, url, wrap = panel }) {
   let rules = [];
-  const list = h('div'), foot = h('div', { class: 'form-foot', style: 'margin-top:.8rem' });
+  const list = h('div'), foot = h('div', { class: 'form-foot' });
   const root = body(list, foot);
   function draw() {
     list.replaceChildren(...(rules.length ? rules.map((r, i) => h('div', { class: 'rule' },
@@ -943,7 +1082,7 @@ function scheduleEditor({ title, note, read, url }) {
         h('input', { type: 'time', value: r.end, 'aria-label': L('끝', 'To'), oninput: e => { r.end = e.target.value; dirty(root); hint(); } }), r.hint = h('span', { class: 'muted small' })),
       button(L('삭제', 'Remove'), () => { rules.splice(i, 1); dirty(root); draw(); }, 'plain danger'))) : [h('p', { class: 'muted' }, L('시간 제한이 없습니다. 언제든 접속할 수 있습니다.', 'No time limit. Access is allowed at any time.'))]));
     hint();
-    foot.replaceChildren(button(L('시간대 추가', 'Add hours'), () => { rules.push({ days: new Set(KEYS.slice(0, 5)), start: '09:00', end: '18:00' }); dirty(root); draw(); }),
+    foot.replaceChildren(button(L('시간대 추가', 'Add hours'), () => { rules.push({ days: new Set(KEYS.slice(0, 5)), start: '09:00', end: '18:00' }); dirty(root); draw(); }, 'left'),
       busy(L('저장', 'Save'), save, 'primary'));
   }
   const hint = () => rules.forEach(r => { r.hint.textContent = r.start && r.end && r.start > r.end ? L('다음 날까지', 'next day') : ''; });
@@ -953,19 +1092,17 @@ function scheduleEditor({ title, note, read, url }) {
     if ((await act(url, { items }, L('접속 시간을 저장했습니다', 'Allowed hours saved'))).ok) clean(root);
   }
   Promise.resolve(read()).then(items => { rules = items.map(i => ({ days: parseDays(i.days), start: i.start.padStart(5, '0'), end: i.end.padStart(5, '0') })); draw(); });
-  return panel(title, note, null, root);
+  return wrap(title, note, null, root);
 }
 
 /* ===== 국가 ===== */
-const regionNames = lang => { const names = new Intl.DisplayNames([lang], { type: 'region' }); return code => { try { return names.of(code); } catch { return code; } }; };
-const countryName = regionNames(locale), countryEnglish = regionNames('en');
 const ruleText = rule => {
   if (!rule || !['deny', 'allow'].includes(rule.mode)) return L('제한 없음', 'no restriction');
   const names = rule.countries.slice(0, 5).map(countryName).join(', '), more = rule.countries.length - 5;
   const all = names + (more > 0 ? L(` 외 ${more}곳`, ` and ${more} more`) : '');
   return rule.mode === 'deny' ? L(`${all} 차단`, `${all} blocked`) : L(`${all}만 허용`, `only ${all} allowed`);
 };
-function countryEditor(sub) {  // sub가 없으면 모든 터널에 적용되는 설정
+function countryEditor(sub, wrap = panel) {  // sub가 없으면 모든 터널에 적용되는 설정
   const read = d => (sub ? findTunnel(sub, d)?.country_rule : d.country_rule.mode && d.country_rule) || { mode: sub ? 'inherit' : 'off', countries: [] };
   const MODES = [sub && ['inherit', L('전체 설정 따르기', 'Use the global setting')], ['off', L('제한 없음', 'No restriction')],
     ['deny', L('고른 국가 차단', 'Block selected')], ['allow', L('고른 국가만 허용', 'Allow only selected')]].filter(Boolean);
@@ -1015,7 +1152,7 @@ function countryEditor(sub) {  // sub가 없으면 모든 터널에 적용되는
     list.replaceChildren(...items.map(i => i.row));
     filter(); draw();
   });
-  return panel(L('국가별 접속 제한', 'Country restrictions'), sub ? L('이 터널만 다르게 정하면 전체 설정 대신 적용됩니다.', 'A setting made here replaces the global one for this tunnel.')
+  return wrap(L('국가별 접속 제한', 'Country restrictions'), sub ? L('이 터널만 다르게 정하면 전체 설정 대신 적용됩니다.', 'A setting made here replaces the global one for this tunnel.')
     : L('방문자의 IP가 속한 국가로 판단합니다. 대시보드 로그인에는 적용되지 않습니다.', 'Decided by the country of the visitor’s IP address. Dashboard sign-in is not affected.'), null, body(form));
 }
 
@@ -1048,7 +1185,7 @@ function turnPage() {
       enabled ? why[error] || error : L('서버에서 아래 명령을 한 번 실행하세요. 중계 프로그램 coturn을 설치하고, 방화벽 포트를 열고, 인증서를 연결합니다.', 'Run this once on the server. It installs the relay program coturn, opens the firewall ports and connects the certificate.'), null, body(command('sudo tunneler-server turn enable')))),
     live(d => { const t = d.turn; return t.running && [t.host, t.port, t.tls_port, t.relay, t.external_ip, t.private_only, t.sessions]; }, v => v && panel(L('접속 정보', 'Connection details'), null, button(L('이 브라우저에서 시험', 'Test from this browser'), () => turnTest(test)), body(
       v[5] && h('p', { class: 'note warn', style: 'margin-bottom:1rem' }, L(`이 서버의 공인 IP를 알 수 없어 인터넷에서는 중계되지 않을 수 있습니다(지금 주소 ${v[4]}). 서버에서 sudo tunneler-server turn enable --external-ip 공인IP 를 실행하세요.`, `The public IP of this server is unknown, so relaying may not work over the internet (current address ${v[4]}). Run sudo tunneler-server turn enable --external-ip YOUR_IP on the server.`)),
-      h('dl', { class: 'details' }, fact(L('주소', 'Address'), h('span', { class: 'mono' }, v[0])), fact(L('UDP, TCP 포트', 'UDP and TCP port'), v[1]), fact(L('TLS 포트', 'TLS port'), v[2] || h('span', { class: 'muted' }, L('인증서가 없어 꺼져 있습니다', 'Off, because there is no certificate'))),
+      h('dl', { class: 'details' }, fact(L('주소', 'Address'), h('span', { class: 'mono' }, v[0])), fact(L('UDP, TCP 포트', 'UDP and TCP port'), v[1]), fact(L('TLS 포트', 'TLS port'), v[2] || h('span', { class: 'muted' }, L('인증서가 없어 꺼져 있습니다. 서버에서 sudo tunneler-server turn enable 을 다시 실행하면 연결합니다.', 'Off, because there is no certificate. Run sudo tunneler-server turn enable on the server again to connect it.'))),
         fact(L('중계 포트', 'Relay ports'), `UDP ${v[3].join('-')}`), fact(L('지금 열린 중계', 'Open relays'), v[6])), test))),
     live(d => d.turn.keys, keys => keys.length || state.snap.turn.running ? panel(L('키', 'Keys'), L('앱 서버가 이 키로 임시 인증을 발급받습니다.', 'Your app server uses a key to get temporary credentials.'), null, keys.length ? table([{ label: L('이름', 'Name') }, { label: L('키 ID', 'Key ID') }, { label: L('열린 중계', 'Open relays'), end: true, num: true }, { label: L('마지막 사용', 'Last used') }, { label: '', end: true }],
       keys.map(k => ({ attrs: { class: 'link', onclick: e => { if (!e.target.closest('a, button')) location.hash = '#/turn/' + k.id; } }, cells: [h('a', { href: '#/turn/' + k.id }, k.name), h('span', { class: 'mono break' }, k.id), k.sessions, k.last_used ? when(k.last_used * 1000) : h('span', { class: 'muted' }, L('사용한 적 없음', 'Never')),
@@ -1074,11 +1211,16 @@ function turnLimits() {
   return panel(L('사용 제한', 'Limits'), L('바꾸면 TURN 서버가 다시 시작됩니다.', 'Saving restarts the TURN server.'), null, body(form));
 }
 
+function blockedPorts(failed) {  // 연결하지 못한 주소마다 열어야 할 포트
+  const ports = failed.map(x => `${x.url.startsWith('turns:') || x.url.endsWith('tcp') ? 'TCP' : 'UDP'} ${x.url.match(/:(\d+)\?/)[1]}`).join(', '), relay = state.snap.turn.relay.join('-');
+  return L(`이 브라우저에서 ${ports} 포트로 서버에 연결하지 못했습니다. 공유기의 포트 포워딩이나 클라우드 보안 그룹에서 이 포트를 서버로 열어 주세요. 중계에 쓰는 UDP ${relay} 포트도 함께 열어야 합니다.`,
+    `This browser could not reach the server on ${ports}. Forward or allow it on your router or in the cloud security group, together with the relay ports, UDP ${relay}.`);
+}
 async function turnTest(holder) {  // 1분짜리 인증으로 중계 주소를 실제로 받아 본다
   const r = await api('/api/turn/test', {});
   if (!r.ok) return toast(explain(r), true);
   const relay = r.iceServers[1], results = relay.urls.map(url => ({ url, state: null }));
-  const draw = () => holder.replaceChildren(h('div', { class: 'test-results', role: 'status' }, results.map(x => h('div', {}, h('span', { class: 'mono' }, x.url), x.state === null ? h('span', { class: 'muted' }, L('확인 중…', 'Checking…')) : h('span', { class: 'tag ' + (x.state ? 'ok' : 'bad') }, x.state ? L(`${x.state}ms 만에 연결`, `Connected in ${x.state}ms`) : L('연결 안 됨', 'Failed'))))));
+  const draw = () => holder.replaceChildren(h('div', { class: 'test-results', role: 'status' }, [ results.map(x => h('div', {}, h('span', { class: 'mono' }, x.url), x.state === null ? h('span', { class: 'muted' }, L('확인 중…', 'Checking…')) : h('span', { class: 'tag ' + (x.state ? 'ok' : 'bad') }, x.state ? L(`${x.state}ms 만에 연결`, `Connected in ${x.state}ms`) : L('연결 안 됨', 'Failed'))))], results.some(x => x.state === 0) && h('p', { class: 'note warn' }, blockedPorts(results.filter(x => x.state === 0)))));
   draw();
   await Promise.all(results.map(async x => {
     const started = performance.now(), peer = new RTCPeerConnection({ iceTransportPolicy: 'relay', iceServers: [{ ...relay, urls: [x.url] }] });
@@ -1194,57 +1336,77 @@ function usersPage() {
 
 /* ===== 접근 정책 ===== */
 const lines = text => text.split(/[\s,]+/).filter(Boolean);
-function ruleList({ title, note, read, placeholder, save }) {
+function ruleList({ title, note, read, placeholder, save, wrap = panel }) {
   const area = h('textarea', { placeholder, spellcheck: 'false', 'aria-label': title });
   const form = h('form', { class: 'stack', oninput: () => dirty(form), onsubmit: async e => { e.preventDefault(); if ((await save(lines(area.value))).ok) clean(form); } }, area,
-    h('div', { class: 'form-foot' }, h('button', { class: 'btn primary', type: 'submit' }, L('저장', 'Save')), h('span', { class: 'muted small' }, L('한 줄에 하나씩, IP 또는 CIDR', 'One IP or CIDR range per line'))));
+    h('div', { class: 'form-foot' }, h('span', { class: 'muted small left' }, L('한 줄에 하나씩, IP 또는 CIDR', 'One IP or CIDR range per line')), h('button', { class: 'btn primary', type: 'submit' }, L('저장', 'Save'))));
   parts.push({ last: null, update() { const v = read(state.snap).join('\n'); if (v !== this.last && !('dirty' in form.dataset)) { this.last = v; area.value = v; } } });
   parts.at(-1).update();
-  return panel(title, note, null, body(form));
+  return wrap(title, note, null, body(form));
 }
 
-function accessPage() {
+function botSection() {
+  const list = paged(flags => table([{ label: 'IP' }, { label: L('국가', 'Country') }, { label: L('해제 시각', 'Until') }, { label: '', end: true }],
+    flags.map(f => ({ cells: [ipText(f.ip), country(f.country), when(f.until * 1000), button(L('지금 해제', 'Unblock now'), () => act('/api/admin/bot-unblock', { ip: f.ip }, L('차단을 해제했습니다', 'Unblocked')), 'plain')] }))));
   const bot = state.snap.bot_blocking;
   const on = h('input', { type: 'checkbox', checked: bot.enabled }), blank = h('input', { type: 'checkbox', checked: bot.block_empty_ua });
   const words = h('textarea', { spellcheck: 'false', 'aria-label': L('차단할 봇 이름', 'Bot names to block') });
   words.value = bot.rules.join('\n');
-  const botForm = h('form', { class: 'stack', oninput: () => dirty(botForm), onsubmit: async e => {
+  const form = h('form', { class: 'stack', oninput: () => dirty(form), onsubmit: async e => {
     e.preventDefault();
-    if ((await act('/api/admin/bot-blocking', { enabled: on.checked, block_empty_ua: blank.checked, rules: words.value.split('\n').map(x => x.trim()).filter(Boolean) }, L('봇 차단 설정을 저장했습니다', 'Bot settings saved'))).ok) clean(botForm);
+    if ((await act('/api/admin/bot-blocking', { enabled: on.checked, block_empty_ua: blank.checked, rules: words.value.split('\n').map(x => x.trim()).filter(Boolean) }, L('봇 차단 설정을 저장했습니다', 'Bot settings saved'))).ok) clean(form);
   } }, h('label', { class: 'check' }, on, L('봇 차단 사용', 'Block bots')), h('label', { class: 'check' }, blank, L('User-Agent가 없는 HTTP 요청도 차단', 'Also block HTTP requests without a User-Agent')),
   field(L('User-Agent에 이 단어가 있으면 차단', 'Block a User-Agent containing any of these'), words), h('div', { class: 'form-foot' }, h('button', { class: 'btn primary', type: 'submit' }, L('저장', 'Save'))));
+  return [flat(L('봇 차단', 'Bot blocking'), L('짧은 시간에 여러 주소나 포트를 훑는 IP도 한 시간 동안 자동으로 막습니다.', 'Addresses that scan many paths or ports in a short time are also blocked for an hour.'), null, body(form)),
+    live(d => d.bot_flags, flags => flags.length > 0 && flat(L('자동으로 차단된 IP', 'Automatically blocked'), null, null, list.set(flags)))];
+}
 
+function dashboardSection() {
+  const list = paged(items => table([{ label: 'IP' }, { label: L('국가', 'Country') }, { label: L('차단한 때', 'Blocked at') }, { label: '', end: true }],
+    items.map(b => ({ cells: [ipText(b.ip), country(b.country), when(b.at), button(L('차단 해제', 'Unblock'), () => act('/api/admin/login-unblock', { ip: b.ip }, L('차단을 해제했습니다', 'Unblocked')), 'plain')] }))));
+  return [ruleList({ wrap: flat, title: L('대시보드 허용 IP', 'Dashboard allowlist'), note: L(`비워 두면 어디서나 로그인할 수 있습니다. 지금 내 IP는 ${state.me}입니다.`, `Leave empty to allow sign-in from anywhere. Your address is ${state.me}.`), placeholder: state.me, read: d => d.admin_ip_allow,
+    save: async allow => {
+      const r = await api('/api/admin/ip-allow', { allow });
+      if (r.ok) toast(L('허용 목록을 저장했습니다', 'Allowlist saved'));
+      else toast(r.reason === 'would_lock_out' ? L(`지금 내 IP(${r.ip})가 목록에 없어 저장하지 않았습니다. 저장하면 바로 접속이 막힙니다.`, `Not saved: your own address (${r.ip}) is not on the list, so you would be locked out.`) : explain(r), true);
+      return r;
+    } }),
+  live(d => d.login_blocks, items => flat(L('로그인 실패로 차단한 IP', 'Blocked after failed sign-ins'), L('대시보드 로그인에 5번 연속 실패하면 자동으로 차단합니다. 해제할 때까지 그 IP에서는 로그인할 수 없습니다.', 'Five failed dashboard sign-ins in a row block the address until you release it here.'), null,
+    items.length ? list.set(items) : empty(L('차단한 IP가 없습니다', 'No addresses are blocked')))),
+  live(d => d.two_factor, on => flat(L('2차 인증', 'Two-step sign-in'), on ? L('켜져 있습니다. 로그인할 때 Google Authenticator의 6자리 번호를 묻습니다. 끄려면 서버에서 sudo tunneler-server 2fa disable 을 실행하세요.', 'On. Signing in asks for the 6-digit code from Google Authenticator. To turn it off, run sudo tunneler-server 2fa disable on the server.')
+    : L('꺼져 있습니다. 서버에서 sudo tunneler-server 2fa enable 을 실행하면 켤 수 있습니다.', 'Off. Turn it on by running sudo tunneler-server 2fa enable on the server.')))];
+}
+
+function accessPage(section = '') {
+  const countryShort = rule => !['deny', 'allow'].includes(rule.mode) ? L('제한 없음', 'No restriction') : rule.mode === 'deny' ? L(`${rule.countries.length}개국 차단`, `${rule.countries.length} blocked`) : L(`${rule.countries.length}개국만 허용`, `Only ${rule.countries.length} allowed`);
+  const join = (...x) => x.filter(Boolean).join(' · ');
+  const SECTIONS = {
+    '': [L('차단한 IP', 'Blocked addresses'), d => L(`${d.blocked}개`, `${d.blocked}`), () => { const [form, list] = blockList(''); return flat(L('차단한 IP', 'Blocked addresses'), L('어떤 터널에도 접속할 수 없습니다.', 'These addresses cannot reach any tunnel.'), null, form, list); }],
+    countries: [L('국가별 접속 제한', 'Country restrictions'), d => countryShort(d.country_rule), () => countryEditor('', flat)],
+    hours: [L('접속 허용 시간', 'Allowed hours'), d => d.access_schedules.length ? L(`시간대 ${d.access_schedules.length}개`, `${d.access_schedules.length} set`) : L('언제든 접속 가능', 'Any time'),
+      () => scheduleEditor({ wrap: flat, title: L('접속 허용 시간', 'Allowed hours'), note: L('이 시간에만 터널에 접속할 수 있습니다. 서버 시간 기준입니다.', 'Tunnels are reachable only during these hours, in server time.'), read: () => state.snap.access_schedules, url: '/api/admin/schedule' })],
+    bots: [L('봇 차단', 'Bot blocking'), d => join(d.bot_blocking.enabled ? L('사용 중', 'On') : L('꺼짐', 'Off'), d.bot_flags.length && L(`${d.bot_flags.length}개 차단됨`, `${d.bot_flags.length} blocked`)), botSection],
+    dashboard: [L('대시보드 허용 IP', 'Dashboard allowlist'), d => join(d.admin_ip_allow.length ? L(`${d.admin_ip_allow.length}개만 허용`, `${d.admin_ip_allow.length} allowed`) : L('어디서나 로그인 가능', 'Sign-in from anywhere'), d.login_blocks.length && L(`${d.login_blocks.length}개 차단됨`, `${d.login_blocks.length} blocked`)), dashboardSection],
+  };
+  if (!SECTIONS[section]) section = '';
   return [
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('접근 정책', 'Access')), h('p', {}, L('모든 터널에 적용됩니다. 터널마다 다르게 정하려면 해당 터널 화면에서 바꾸세요.', 'These apply to every tunnel. To set a different policy for one tunnel, open that tunnel.')))),
-    h('div', { class: 'cols' },
-      ruleList({ title: L('터널 접속 차단', 'Blocked visitors'), note: L('이 IP는 어떤 터널에도 접속할 수 없습니다.', 'These addresses cannot reach any tunnel.'), placeholder: '203.0.113.7\n198.51.100.0/24', read: d => d.tunnel_ip_deny,
-        save: deny => act('/api/admin/tunnel-ip-deny', { deny }, L('차단 목록을 저장했습니다', 'Block list saved')) }),
-      ruleList({ title: L('대시보드 허용 IP', 'Dashboard allowlist'), note: L(`비워 두면 어디서나 로그인할 수 있습니다. 지금 내 IP는 ${state.me}입니다.`, `Leave empty to allow sign-in from anywhere. Your address is ${state.me}.`), placeholder: state.me, read: d => d.admin_ip_allow,
-        save: async allow => {
-          const r = await api('/api/admin/ip-allow', { allow });
-          if (r.ok) toast(L('허용 목록을 저장했습니다', 'Allowlist saved'));
-          else toast(r.reason === 'would_lock_out' ? L(`지금 내 IP(${r.ip})가 목록에 없어 저장하지 않았습니다. 저장하면 바로 접속이 막힙니다.`, `Not saved: your own address (${r.ip}) is not on the list, so you would be locked out.`) : explain(r), true);
-          return r;
-        } })),
-    countryEditor(),
-    h('div', { class: 'cols' }, scheduleEditor({ title: L('접속 허용 시간', 'Allowed hours'), note: L('이 시간에만 터널에 접속할 수 있습니다. 서버 시간 기준입니다.', 'Tunnels are reachable only during these hours, in server time.'), read: () => state.snap.access_schedules, url: '/api/admin/schedule' }),
-      h('div', {}, panel(L('봇 차단', 'Bot blocking'), L('짧은 시간에 여러 주소나 포트를 훑는 IP도 한 시간 동안 자동으로 막습니다.', 'Addresses that scan many paths or ports in a short time are also blocked for an hour.'), null, body(botForm)),
-        live(d => d.bot_flags, flags => flags.length > 0 && panel(L('자동으로 차단된 IP', 'Automatically blocked'), null, null, table([{ label: 'IP' }, { label: L('해제 시각', 'Until') }, { label: '', end: true }],
-          flags.map(f => ({ cells: [h('span', { class: 'mono' }, f.ip), when(f.until * 1000), button(L('지금 해제', 'Unblock now'), () => act('/api/admin/bot-unblock', { ip: f.ip }, L('차단을 해제했습니다', 'Unblocked')), 'plain')] }))))))),
+    h('div', { class: 'side' }, h('nav', { 'aria-label': L('접근 정책', 'Access') }, Object.entries(SECTIONS).map(([key, [label, short]]) => h('a', { href: '#/access' + (key && '/' + key), 'aria-current': key === section && 'page' }, h('b', {}, label), live(short, text => h('small', {}, text))))),
+      h('div', { class: 'side-body' }, SECTIONS[section][2]())),
   ];
 }
 
 /* ===== 거부된 연결 ===== */
 function alertsPage() {
+  const list = paged(alerts => table([{ label: L('시각', 'Time') }, { label: L('터널', 'Tunnel') }, { label: L('이유', 'Reason') }, { label: 'IP' }, { label: L('국가', 'Country') }],
+    alerts.map(a => ({ cells: [when(a.at), h('span', { class: 'break' }, a.tunnel || '-'), ALERTS[a.reason] || a.reason, ipText(a.peer_ip), country(a.country)] }))));
   return [
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('거부된 연결', 'Refused connections')), h('p', {}, L('연결하지 못한 클라이언트와 그 이유입니다.', 'Clients that could not connect, and why.'))),
       live(d => d.registration_alerts.length, n => n > 0 && button(L('모두 지우기', 'Clear all'), () => act('/api/admin/alerts/clear', {}, L('목록을 비웠습니다', 'Cleared'))))),
     live(d => d.registration_alerts, alerts => {
       if (alerts.length) store.set('alertSeen', alerts.at(-1).at);
       setTimeout(renderNav);
-      return h('section', { class: 'panel' }, alerts.length ? table([{ label: L('시각', 'Time') }, { label: L('터널', 'Tunnel') }, { label: L('이유', 'Reason') }, { label: 'IP' }],
-        alerts.slice().reverse().map(a => ({ cells: [when(a.at), h('span', { class: 'break' }, a.tunnel || '-'),
-          ALERTS[a.reason] || a.reason, h('span', { class: 'mono' }, a.peer_ip)] }))) : h('div', { style: 'padding-top:1.1rem' }, empty(L('거부된 연결이 없습니다', 'Nothing has been refused'))));
+      return h('section', { class: 'panel' }, alerts.length ? list.set(alerts.slice().reverse()) : h('div', { style: 'padding-top:1.1rem' }, empty(L('거부된 연결이 없습니다', 'Nothing has been refused'))));
     }),
   ];
 }

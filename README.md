@@ -146,7 +146,26 @@ Cloudflare에 없는 도메인은 경로를 추가할 때 **직접 입력**을 �
 
 -   웹, TCP, UDP, 비공개 네트워크에 모두 적용되고, 저장하면 해당 국가에서 열어 둔 연결도 끊깁니다. 대시보드 로그인과 TURN에는 적용되지 않습니다.
 -   IP가 등록된 국가로 판단하므로 VPN을 쓰는 방문자는 VPN 서버의 국가로 보입니다. 사설 IP는 막지 않습니다.
--   국가 데이터는 [ip-location-db](https://github.com/sapics/ip-location-db)의 `geo-whois-asn-country`(CC0)입니다. 국가 규칙을 처음 저장할 때 서버가 `cdn.jsdelivr.net`에서 내려받고 일주일마다 새로 받습니다. 방문자의 IP는 밖으로 보내지 않습니다.
+-   국가 데이터는 [ip-location-db](https://github.com/sapics/ip-location-db)의 `geo-whois-asn-country`(CC0)입니다. 서버가 `cdn.jsdelivr.net`에서 일주일마다 내려받아 국가 표시와 차단에 씁니다. 방문자의 IP는 밖으로 보내지 않습니다.
+
+### 접속자 보기와 IP 차단
+
+터널의 **접속자**에서 지금 접속 중인 사람, 지난 접속 기록, 차단 목록을 봅니다. 웹 방문자는 마지막 요청 후 1분까지 접속 중으로 표시합니다. 모든 터널에서 막으려면 **접근 정책 > 차단한 IP**에 추가하세요.
+
+### 대시보드 로그인 보호
+
+서버에서 실행합니다.
+
+```bash
+sudo tunneler-server 2fa enable        # 2차 인증 켜기. 나온 QR 코드를 Google Authenticator로 스캔합니다
+sudo tunneler-server 2fa disable       # 끄기. 휴대폰을 잃어버렸을 때도 씁니다
+sudo tunneler-server blocked           # 차단한 IP 모두 보기
+sudo tunneler-server unblock 203.0.113.7
+```
+
+-   대시보드 로그인에 5번 연속 실패한 IP는 풀어 줄 때까지 로그인할 수 없습니다. IPv6는 /64 대역으로 막습니다. 대시보드의 **접근 정책 > 대시보드 허용 IP**에서도 풀 수 있습니다.
+-   `unblock`은 로그인 실패, 모든 터널, 터널별, 봇 차단을 한 번에 풉니다. 더 넓은 대역으로 막은 규칙은 지우지 않고 알려 줍니다.
+-   2차 인증을 켜면 비밀번호만 쓰는 Basic 인증은 `/metrics`에서만 됩니다.
 
 ### 서비스에서 방문자의 IP 보기
 
@@ -172,6 +191,8 @@ tunneler-client access socks https://example.com                                
 ```bash
 sudo tunneler-server turn enable
 ```
+
+공유기의 포트 포워딩이나 클라우드 보안 그룹에서 TCP·UDP 3478, TCP 5349, UDP 49160-50159를 서버로 열어야 합니다. 대시보드의 **이 브라우저에서 시험**으로 확인하세요. TLS(5349)는 서버에 HTTPS 인증서가 있을 때만 켜집니다.
 
 서버가 공유기나 클라우드 NAT 뒤에 있으면 `--external-ip 공인IP`를 붙입니다. 도메인을 Cloudflare 프록시로 쓰고 있다면 프록시를 끈 이름을 따로 만들어 `--host turn.example.com`으로 지정하세요. 프록시는 TURN을 통과시키지 않습니다.
 
@@ -208,6 +229,7 @@ curl https://example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-servers 
 | `TRUSTED_PROXIES` | `loopback,cloudflare` | 방문자 IP를 `X-Forwarded-For`에서 읽어도 되는 프록시. 기본값은 이 서버의 nginx와 Cloudflare입니다. 다른 프록시를 앞에 둘 때 그 주소를 쉼표로 덧붙입니다. |
 | `REQUEST_TIMEOUT` | `60` | 로컬 웹 서버가 아무 데이터도 보내지 않을 때 기다리는 시간(초) |
 | `HISTORY_RETENTION_DAYS` | `90` | 접속 기록 보관 기간(일) |
+| `GEO_SOURCE` | | `off`로 두면 국가 데이터를 내려받지 않습니다. 국가 표시와 국가별 제한을 쓸 수 없습니다. |
 
 ## 🗑️ 제거 방법
 
@@ -225,7 +247,7 @@ curl https://example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-servers 
 
 ## 🔒 보안 권장사항
 
--   대시보드는 HTTPS로 사용하고, 가능하면 **대시보드 허용 IP**를 설정하세요.
+-   대시보드는 HTTPS로 사용하고, 2차 인증을 켜세요. 가능하면 **대시보드 허용 IP**도 설정하세요.
 -   터널마다 토큰이 다릅니다. 유출이 의심되면 터널 개요에서 **토큰 교체**를 고르세요.
 -   관리 화면처럼 공개하면 안 되는 웹 주소에는 로그인을 요구하세요.
 

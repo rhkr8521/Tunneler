@@ -1,7 +1,7 @@
 """IP 주소가 어느 나라 것인지 찾는다.
 
-데이터는 ip-location-db의 geo-whois-asn-country(CC0)를 쓴다. 국가 규칙이 있을 때만 내려받고,
-방문자의 IP는 밖으로 보내지 않는다.
+데이터는 ip-location-db의 geo-whois-asn-country(CC0)를 쓴다. 일주일마다 새로 받고,
+방문자의 IP는 밖으로 보내지 않는다. GEO_SOURCE=off면 내려받지 않는다.
 """
 from __future__ import annotations
 
@@ -61,9 +61,8 @@ def parse(text: str, kind: str, shift: int) -> Ranges:
 
 
 class GeoDB:
-    def __init__(self, path: str, needed: Callable[[], bool], changed: Callable[[], None],
-                 log: Callable[[str], None], source: str = ""):
-        self.path, self.needed, self.changed, self.log = path, needed, changed, log
+    def __init__(self, path: str, changed: Callable[[], None], log: Callable[[str], None], source: str = ""):
+        self.path, self.changed, self.log = path, changed, log
         self.source = (source or SOURCE).rstrip("/")
         self.tables: Optional[Tuple[Ranges, Ranges]] = None
         self.updated_at, self.error = 0.0, ""
@@ -167,6 +166,8 @@ class GeoDB:
         """규칙을 저장하기 전에 데이터가 있는지 확인한다."""
         async with self.lock:
             if self.tables is None:
+                if self.source == "off":
+                    raise GeoError("GEO_SOURCE=off")
                 await self.update()
 
     async def start(self) -> None:
@@ -180,7 +181,7 @@ class GeoDB:
 
     async def _run(self) -> None:
         while True:
-            if self.needed() and time.time() - self.updated_at > REFRESH_SECONDS:
+            if self.source != "off" and time.time() - self.updated_at > REFRESH_SECONDS:
                 with contextlib.suppress(GeoError):
                     async with self.lock:
                         await self.update()

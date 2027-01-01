@@ -145,7 +145,7 @@ assert events == [("tcp", {US!r}), ("udp", {US!r})]
 
 def test_lookup_and_saved_file(tmp_path):
     path, logs = str(tmp_path / "c.bin"), []
-    new = lambda: GeoDB(path, lambda: False, lambda: None, logs.append)  # noqa: E731
+    new = lambda: GeoDB(path, lambda: None, logs.append)  # noqa: E731
     db = new()
     assert db.country(KR) == "" and db.country(LAN) is None and db.country("100.64.0.1") is None
     tables = parse("1,5,KR\n6,9,KR\n20,29,US\n" + V4, "I", 0), parse(V6, "Q", 64)

@@ -537,6 +537,8 @@ write_cert_hook() {  # 인증서가 갱신되면 사본도 바꾼다. 서버가 
   chmod 755 "$CERT_HOOK"
 }
 
+connect_turn_cert() { ( copy_cert ) && write_cert_hook; }  # copy_cert가 DOMAIN을 바꾸므로 따로 실행한다
+
 coturn_untouched() {  # 배포판 coturn이 설치된 그대로인지 (사용자가 쓰는 coturn은 건드리지 않는다)
   local want
   want="$(dpkg-query -W -f '${Conffiles}\n' coturn 2>/dev/null | awk '$1 == "/etc/turnserver.conf" {print $2}')"
@@ -572,8 +574,8 @@ turn_enable() {
   ui_step "$(t '중계 프로그램(coturn) 설치' 'Relay program (coturn)')" install_coturn || die "$(t 'coturn을 설치하지 못했습니다.' 'Could not install coturn.')"
   ui_step "$(t '설정 저장' 'Configuration')" save_turn || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
   stop_default_coturn >>"$SETUP_LOG" 2>&1
-  if copy_cert >>"$SETUP_LOG" 2>&1; then
-    write_cert_hook && ui_ok "$(t 'TLS 인증서 연결' 'TLS certificate')"
+  if connect_turn_cert >>"$SETUP_LOG" 2>&1; then
+    ui_ok "$(t 'TLS 인증서 연결' 'TLS certificate')"
   else
     ui_warn "$(t '인증서가 없어 TLS 없이 켭니다' 'No certificate, so TLS stays off')"
   fi
@@ -628,6 +630,8 @@ if [[ $OPEN_FIREWALL == Y ]]; then
 fi
 setup_nginx
 setup_https
+# TURN을 켠 뒤에 HTTPS 인증서가 생겼으면 여기서 연결한다. 서버가 알아채고 TLS 포트를 연다
+if [[ "$(env_get "$ENV_FILE" TURN_ENABLED)" == 1 ]]; then connect_turn_cert >>"$SETUP_LOG" 2>&1 || true; fi
 systemctl start --no-block tunneler-domains.service >>"$SETUP_LOG" 2>&1 || true
 ui_rule
 

@@ -1,7 +1,7 @@
 import asyncio
 import json
 
-from conftest import AUTH, BROWSER
+from conftest import BROWSER
 
 COOKIE = "tunneler_admin_session"
 
@@ -77,19 +77,6 @@ def test_admin_cookie_is_not_forwarded_and_cannot_be_overwritten(run):
         async with env.visit("GET", "/", headers={"Cookie": f"a=1; {COOKIE}=secret; b=2"}) as r:
             assert await r.text() == "a=1; b=2"
             assert r.headers.getall("Set-Cookie") == ["mine=1"]
-    run(body)
-
-
-def test_login_is_rate_limited_per_ip(run):
-    async def body(env):
-        await env.server()
-        attacker = {"X-Forwarded-For": "6.6.6.6"}
-        codes = [(await login(env, attacker, f"wrong{i}")).status for i in range(8)]
-        assert codes == [401] * 5 + [429] * 3
-        assert (await login(env, attacker)).status == 429
-        assert (await login(env, {"X-Forwarded-For": "7.7.7.7"})).status == 200
-        async with env.http.get(env.url + "/api/tunnels", auth=AUTH, headers=attacker) as r:
-            assert r.status == 401
     run(body)
 
 

@@ -56,10 +56,10 @@ class App:
 
     def buttons(self, *items) -> None:
         row = ttk.Frame(self.box)
-        row.grid(sticky="w", pady=(self.px(18), 0))
+        row.grid(sticky="e", pady=(self.px(18), 0))  # 주 버튼을 맨 오른쪽에 둔다
         for text, command in items:
             button = ttk.Button(row, text=text, command=command, state="disabled" if self.busy else "normal")
-            button.pack(side="left", padx=(0, self.px(8)), ipadx=self.px(6), ipady=self.px(2))
+            button.pack(side="left", padx=(self.px(8), 0), ipadx=self.px(6), ipady=self.px(2))
 
     def draw(self, shape) -> None:
         """보여 줄 내용이 달라졌을 때만 다시 그린다 (입력 중인 내용을 지우지 않는다)."""
@@ -93,7 +93,7 @@ class App:
 
         entry.bind("<Return>", submit)
         if self.editing:
-            self.buttons((L("연결", "Connect"), submit), (L("취소", "Cancel"), self.cancel))
+            self.buttons((L("취소", "Cancel"), self.cancel), (L("연결", "Connect"), submit))
         else:
             self.buttons((L("연결", "Connect"), submit))
         entry.focus_set()
@@ -117,7 +117,7 @@ class App:
         if kind == "on":
             self.label(L("공개할 주소와 포트는 대시보드에서 등록합니다. 이 창은 닫아도 됩니다.", "Add addresses and ports in the dashboard. You can close this window."), "Muted.TLabel", 6)
         toggle = (L("시작", "Start"), lambda: self.work(self.turn_on)) if kind == "off" else (L("중지", "Stop"), lambda: self.work(self.turn_off))
-        self.buttons((L("대시보드 열기", "Open dashboard"), self.dashboard), (L("토큰 바꾸기", "Change token"), self.edit), toggle, (L("로그", "Log"), self.open_log))
+        self.buttons((L("로그", "Log"), self.open_log), toggle, (L("토큰 바꾸기", "Change token"), self.edit), (L("대시보드 열기", "Open dashboard"), self.dashboard))
 
     # ----- 동작 -----
     def work(self, job) -> None:
