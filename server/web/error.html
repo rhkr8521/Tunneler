@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{TITLE}}</title>
+<style>
+:root { color-scheme: light dark; --bg: #f3f5f2; --text: #18231d; --muted: #5a675f; --line: #aab6ae; --accent: #1f6b47; --on: #fff; --bad: #b3352c; --size: 80px; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0f1412; --text: #e4ebe6; --muted: #98a69e; --line: #55645b; --accent: #58b98a; --on: #0b1a12; --bad: #ef8379; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif; word-break: keep-all; overflow-wrap: anywhere; }
+main { width: 100%; max-width: 46rem; padding: 24px; display: grid; gap: 2.4rem; text-align: center; }
+h1 { margin: 0 0 .6rem; font-size: clamp(1.5rem, 5vw, 2.1rem); line-height: 1.25; letter-spacing: -.01em; }
+p { margin: 0; color: var(--muted); }
+ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+li { --tone: var(--accent); position: relative; display: grid; justify-items: center; align-content: start; gap: .25rem; }
+li.bad { --tone: var(--bad); }
+li.idle { --tone: var(--line); }
+li + li::before { content: ""; position: absolute; top: calc(var(--size) / 2 - 1px); left: calc(-50% + var(--size) / 2 + 9px); right: calc(50% + var(--size) / 2 + 9px); border-top: 3px solid var(--tone); }
+li.bad::before, li.idle::before { border-top-style: dashed; }
+i { width: var(--size); height: var(--size); margin-bottom: .4rem; display: grid; place-items: center; border: 3px solid var(--tone); border-radius: calc(var(--size) / 2) calc(var(--size) / 2) 12px 12px; background: var(--tone); color: var(--on); }
+.bad i, .idle i { background: none; border-style: dashed; color: var(--tone); }
+svg { width: 60%; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+li span { font-size: .92rem; font-weight: 600; color: var(--tone); }
+li.idle span { color: var(--muted); }
+footer { display: grid; gap: .7rem; justify-items: center; font-size: .9rem; }
+a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 1.25rem; border-radius: 7px; background: var(--accent); color: var(--on); font-size: 1rem; font-weight: 600; text-decoration: none; }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 520px) { :root { --size: 64px; } }
+</style>
+</head>
+<body>
+<main>
+<header><h1>{{TITLE}}</h1><p>{{TEXT}}</p></header>
+<ol>
+<li class="ok"><i><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="9" width="36" height="30" rx="4"/><path d="M6 18h36M12 13.5h.1M17 13.5h.1"/></svg></i><b>{{BROWSER}}</b><span>{{OK}}</span></li>
+<li class="{{SERVER_STATE}}"><i><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 38V24a16 16 0 0 1 32 0v14M18 38V26a6 6 0 0 1 12 0v12"/></svg></i><b>{{SERVER}}</b><span>{{SERVER_NOTE}}</span></li>
+<li class="{{SERVICE_STATE}}"><i><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="8" y="9" width="32" height="12" rx="3"/><rect x="8" y="27" width="32" height="12" rx="3"/><path d="M14 15h.1M14 33h.1"/></svg></i><b>{{SERVICE}}</b><span>{{SERVICE_NOTE}}</span></li>
+</ol>
+<footer>{{RETRY}}<p>{{ERROR}} {{CODE}}</p></footer>
+</main>
+</body>
+</html>

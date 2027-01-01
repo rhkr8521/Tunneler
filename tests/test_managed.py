@@ -395,3 +395,29 @@ def test_installer_files_match_this_server(run):
         async with env.visit("GET", "/install.sh", host="app.example.com") as r:
             assert r.status == 404
     run(body)
+
+
+def test_error_pages_show_where_it_is_blocked(run):
+    async def body(env):
+        await env.server()
+        tid, token = await env.create()
+        await env.route(tid, **http_route("*.example.com", f"http://127.0.0.1:{env.local}"))
+
+        async def get(host="app.example.com", **headers):
+            async with env.visit("GET", "/", host=host, headers=headers) as r:
+                assert r.headers["Cache-Control"] == "no-store"
+                return r.status, r.content_type, await r.text()
+
+        page = {"Accept": "text/html"}
+        status, kind, text = await get(**page, **{"Accept-Language": "ko-KR,ko;q=0.9"})
+        assert (status, kind) == (502, "text/html") and "오프라인" in text
+        await env.connect(token)
+        status, kind, text = await get(**page, **{"Accept-Language": "ko-KR,ko;q=0.9"})
+        assert (status, kind) == (502, "text/html") and "{" + "{" not in text and "{host}" not in text
+        assert "<h1>서비스에 연결할 수 없습니다</h1><p>app.example.com에서 응답이 없습니다." in text
+        assert text.count('class="ok"') == 2 and '<a href="">다시 시도</a>' in text
+        assert "<h1>Service unreachable</h1>" in (await get(**page))[2]
+        assert await get() == (502, "text/plain", "Service unreachable")
+        # Host 헤더로 화면에 태그를 끼워 넣을 수 없다
+        assert "<b>x" not in (await get("<b>x.example.com", **page))[2]
+    run(body)
