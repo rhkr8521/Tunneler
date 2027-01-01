@@ -11,7 +11,7 @@ $notes
 
 서버 (Ubuntu, Debian)
 \`\`\`bash
-curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | sudo bash -s -- server
+sudo bash -c "\$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- server
 \`\`\`
 
 클라이언트는 Windows라면 아래 \`TunnelerSetup.exe\`를, 그 밖에는 대시보드가 보여 주는 명령을 쓰세요. 자세한 안내는 [설치 페이지](https://rhkr8521.github.io/Tunneler/)에 있습니다.

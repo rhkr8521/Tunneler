@@ -60,7 +60,7 @@
 1.  **설치**: APT 저장소를 등록하고 서버를 설치합니다. 이후에는 `sudo apt upgrade`로 업데이트됩니다.
 
     ```bash
-    curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | sudo bash -s -- server
+    sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- server
     ```
 
     -   **주요 입력 항목**: 도메인, HTTPS 사용 여부, 관리자 아이디와 비밀번호, 포트 범위, 방화벽 설정
@@ -104,7 +104,7 @@ sudo apt install tunneler-server
 Ubuntu/Debian에서 APT로 관리하려면 대신 다음을 실행하고 토큰을 붙여 넣으세요.
 
 ```bash
-curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | sudo bash -s -- client
+sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- client
 ```
 
 | 명령 | 하는 일 |
