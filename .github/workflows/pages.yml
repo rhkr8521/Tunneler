@@ -1,0 +1,32 @@
+# 새 버전을 내지 않고 설치 페이지만 다시 만든다: gh workflow run pages.yml
+name: pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gh-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          git fetch -q --depth 1 origin gh-pages
+          git worktree add -q pages FETCH_HEAD
+          FINGERPRINT="$(gpg --batch --with-colons --show-keys pages/tunneler-apt-public.key | awk -F: '$1 == "fpr" { print $10; exit }')"
+          [[ "$FINGERPRINT" =~ ^[0-9A-F]{40}$ ]]
+          export FINGERPRINT
+          python3 packaging/build_site.py site pages
+          cd pages
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -q -m "site: update from ${GITHUB_SHA:0:7}"
+          git push origin HEAD:gh-pages

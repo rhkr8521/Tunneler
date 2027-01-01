@@ -3,7 +3,7 @@
 ## 구조
 
 ```text
-방문자 ── HTTPS / TCP / UDP ──> 서버 (공개 IP) <══ WebSocket 연결 4개 ══ 클라이언트 (사설망) ──> 서비스
+방문자 ── HTTPS / TCP / UDP ──> 서버 (공개 IP) <══ 서버마다 WebSocket 연결 4개 ══ 클라이언트 (사설망) ──> 서비스
 ```
 
 서버는 들어온 요청에 맞는 경로를 찾아 클라이언트로 보내고, 클라이언트는 그 경로에 등록된 서비스에 연결합니다.
@@ -12,8 +12,8 @@
 .
 ├─ server/                서버 프로그램과 대시보드(web/)
 │  ├─ server.py  routes.py(경로)  access.py(로그인)  turn.py(TURN)
-│  ├─ cloudflare.py(DNS 연동)  geo.py(국가)  history.py(접속 기록)
-│  └─ twofactor.py(2차 인증)  admin_cli.py(2fa, blocked, unblock 명령)
+│  ├─ cloudflare.py(DNS 연동)  cluster.py(서버 여러 대)  geo.py(국가)  history.py(접속 기록)
+│  └─ twofactor.py(2차 인증)  update.py(새 버전 확인)  admin_cli.py(2fa, blocked, servers 같은 관리 명령)
 ├─ client/                클라이언트 프로그램(client.py)
 │  ├─ install.sh install.ps1 run.py   대시보드가 안내하는 설치 명령이 내려받는 파일
 │  ├─ tunneler-client service.sh      설치한 뒤 쓰는 관리 명령
@@ -36,9 +36,11 @@ packaging/build_deb.sh server 0.0.1   # dist/에 .deb를 만듭니다
 
 ## 배포
 
-1. [CHANGELOG.md](../CHANGELOG.md)에 `## 3.3.0`처럼 새 버전의 내용을 적고 `main`에 합칩니다.
-2. 태그를 올립니다: `git tag v3.3.0 && git push origin v3.3.0`
+1. [CHANGELOG.md](../CHANGELOG.md)에 `## 4.1.0`처럼 새 버전의 내용을 적고 `main`에 합칩니다.
+2. 태그를 올립니다: `git tag v4.1.0 && git push origin v4.1.0`
 
 나머지는 자동입니다. 테스트를 통과하면 APT 저장소와 [설치 페이지](https://rhkr8521.github.io/Tunneler/), GitHub Release를 차례로 배포하고, 마지막에 공개된 주소에서 실제로 설치해 확인합니다. 도중에 실패하면 Actions에서 실패한 작업만 다시 실행하면 됩니다. 이미 배포한 버전보다 낮거나 같은 태그는 시작할 때 거부합니다.
+
+설치 페이지만 고쳤다면 `main`에 합친 뒤 `gh workflow run pages.yml`로 바로 반영합니다. 새 버전은 나오지 않습니다.
 
 Windows 설치 파일은 [windows.yml](../.github/workflows/windows.yml)이 만듭니다. 인터넷이 막힌 서버라면 `TunnelerSetup.exe`를 `/var/lib/tunneler/`에 넣어 두면 대시보드가 그 파일을 내려줍니다.
