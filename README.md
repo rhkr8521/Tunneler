@@ -40,19 +40,29 @@
 | **비공개&nbsp;네트워크** | 인터넷에 공개하지 않고, 로그인한 컴퓨터만 내부망에 접속하게 합니다. |
 | **Cloudflare&nbsp;도메인** | API 토큰을 한 번 연결하면 이름만 정해도 DNS와 인증서가 준비됩니다. |
 | **로그인&nbsp;요구** | 관리 화면 같은 주소는 허락한 사용자만 들어오게 합니다. |
-| **접속자와&nbsp;차단** | 지금 누가 어느 나라에서 접속 중인지 보고, 지난 기록은 달력과 통계로 봅니다. IP나 국가별로 막을 수 있습니다. 허용 시간과 대역폭 한도도 정할 수 있습니다. |
+| **접속자와&nbsp;통계** | 지금 누가 어느 나라에서 접속 중인지 보고, 지난 기록은 달력에서 찾습니다. 날짜, 국가, 시간대별 접속과 사용량은 통계로 봅니다. |
+| **접근&nbsp;제한** | IP나 국가별로 막고, 접속을 허용할 시간과 대역폭 한도를 정합니다. 경로를 훑는 봇은 자동으로 막습니다. |
+| **대시보드&nbsp;보호** | Google Authenticator로 2차 인증을 하고, 로그인을 5번 실패한 IP는 차단합니다. |
 | **TURN&nbsp;서버** | 화상 통화 앱에 쓸 중계 서버와 임시 인증 API를 제공합니다. |
 | **끊기지&nbsp;않는&nbsp;연결** | 컴퓨터가 켜지면 자동으로 연결되고, 같은 터널을 여러 대에서 실행하면 한 대가 꺼져도 이어집니다. |
-| **서버&nbsp;여러&nbsp;대** | 터널 서버를 늘려 트래픽을 나눠 받습니다. 한 대가 꺼지면 방문자는 다른 서버로 들어갑니다. [설정 방법](docs/guide.md#서버-여러-대로-나눠-받기) |
+| **서버&nbsp;여러&nbsp;대** | 터널 서버를 늘려 방문자를 나눠 받습니다. 한 대가 꺼지면 다른 서버로 들어갑니다. [아래에서 자세히](#서버-늘리기) |
 
 <table>
   <tr>
     <td width="50%"><img src="docs/images/visitors.png" alt="접속자 탭. 접속 중인 IP와 국가, 접속한 주소가 표로 보입니다."></td>
-    <td width="50%"><img src="docs/images/countries.png" alt="접근 정책의 국가별 접속 제한 화면. 차단할 국가를 고릅니다."></td>
+    <td width="50%"><img src="docs/images/stats.png" alt="통계 화면. 접속한 IP, 접속 횟수, 송수신량과 날짜별 그래프가 보입니다."></td>
   </tr>
   <tr>
     <td align="center">터널마다 접속자, 접속 기록, 차단 목록</td>
+    <td align="center">날짜, 국가, 시간대별 통계</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/countries.png" alt="접근 정책의 국가별 접속 제한 화면. 차단할 국가를 고릅니다."></td>
+    <td width="50%"><img src="docs/images/servers-light.png" alt="서버 화면. 방문자가 서버 두 대로 나뉘고, 두 서버가 컴퓨터 세 대에 모두 연결된 그림과 서버 목록이 보입니다."></td>
+  </tr>
+  <tr>
     <td align="center">국가별 접속 제한</td>
+    <td align="center">서버 여러 대로 나눠 받기</td>
   </tr>
 </table>
 
@@ -92,6 +102,16 @@ sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- s
 > [!IMPORTANT]
 > 대시보드를 인터넷에 공개하므로 2차 인증을 켜 두세요. 서버에서 `sudo tunneler-server 2fa enable`을 실행하고 QR 코드를 Google Authenticator로 스캔합니다.
 
+## 서버 늘리기
+
+서버를 한 대 더 붙이면 방문자를 나눠 받고, 한 대가 꺼져도 다른 서버로 이어집니다. 웹 주소와 토큰은 그대로입니다.
+
+1. 서버 도메인을 대시보드의 **도메인**에서 Cloudflare와 연결합니다. 나눠 받는 데 Cloudflare DNS를 씁니다.
+2. **서버 > 서버 추가**에서 이름과 주소(예: `tunnel-2.example.com`)를 정하고, 나온 명령을 새 서버에서 실행합니다.
+3. 새 서버의 포트가 모두 **확인됨**이 되면 **트래픽 받기 시작**을 누릅니다.
+
+터널, 경로, 차단 목록은 메인 서버에서 바꾸면 다른 서버에 바로 복사됩니다. 한 대만 받고 나머지는 예비로 둘 수도 있습니다. 필요한 조건과 장애 때 동작은 [사용 설명서](docs/guide.md#서버-여러-대로-나눠-받기)에 있습니다.
+
 ## 자주 쓰는 명령
 
 <table>
@@ -103,6 +123,7 @@ sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- s
 <tr><td><code>sudo tunneler-server blocked</code></td><td>차단한 IP 보기 (풀기: <code>unblock IP</code>)</td></tr>
 <tr><td><code>sudo tunneler-server turn enable</code></td><td>TURN 서버 켜기 (끄기: <code>turn disable</code>)</td></tr>
 <tr><td><code>sudo tunneler-server servers</code></td><td>서버가 여러 대일 때 상태 보기</td></tr>
+<tr><td><code>sudo tunneler-server promote</code></td><td>메인 서버가 꺼졌을 때 이 서버를 메인으로 바꾸기</td></tr>
 <tr><th align="left">클라이언트 (Linux, macOS)</th><th align="left">하는 일</th></tr>
 <tr><td><code>tunneler-client status</code></td><td>상태 보기</td></tr>
 <tr><td><code>sudo tunneler-client logs</code></td><td>실시간 로그</td></tr>
@@ -110,15 +131,19 @@ sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- s
 <tr><td><code>sudo tunneler-client service install &lt;토큰&gt;</code></td><td>다른 터널로 바꾸기</td></tr>
 </table>
 
-**서버 업데이트**는 아래 명령으로 합니다. 설정과 터널은 그대로 남습니다.
+## 업데이트
 
-```bash
-sudo apt update && sudo apt install tunneler-server
-```
+새 버전이 나오면 대시보드 오른쪽 위에 **새 버전** 버튼이 나옵니다. 설정과 터널은 그대로 남고, 업데이트하는 동안 연결이 잠깐 끊깁니다.
+
+| 대상 | 방법 |
+|---|---|
+| 서버 | `sudo apt update && sudo apt install tunneler-server`<br>여러 대라면 한 대씩, **정상**으로 돌아온 뒤 다음 서버를 업데이트합니다. |
+| Linux, macOS 클라이언트 | `sudo tunneler-client update` |
+| Windows 클라이언트 | 시작 메뉴의 **Tunneler**를 열고 **업데이트**를 누릅니다. |
 
 ## 더 알아보기
 
-- [사용 설명서](docs/guide.md): 도메인, 로그인 요구, 차단, 비공개 네트워크, TURN, 고급 설정, 제거 방법
+- [사용 설명서](docs/guide.md): 도메인, 로그인 요구, 차단, 비공개 네트워크, TURN, 서버 여러 대, 고급 설정, 제거 방법
 - [개발 문서](docs/development.md): 폴더 구조, 테스트, 배포 방법
 - [바뀐 점](CHANGELOG.md) · [사용한 오픈소스](THIRD_PARTY_LICENSES.md)
 

@@ -33,6 +33,9 @@ def main(source, pages):
             (pages / path.name).write_text(text, encoding="utf-8")
         else:
             shutil.copyfile(path, pages / path.name)
+    (pages / "images").mkdir(exist_ok=True)
+    for name in set(re.findall(r'images/([\w-]+\.png)', (source / "index.html").read_text(encoding="utf-8"))):
+        shutil.copyfile(source.parent / "docs/images" / name, pages / "images" / name)  # README와 같은 그림
 
 
 if __name__ == "__main__":
