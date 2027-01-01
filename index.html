@@ -44,7 +44,12 @@
       <h2><span lang="ko">서버 설치</span><span lang="en">Install the server</span></h2>
       <p><span lang="ko">공인 IP가 있는 Ubuntu 22.04, Debian 12 이상에서 실행하세요. 서버 주소와 관리자 계정을 차례로 묻습니다.</span><span lang="en">Run this on Ubuntu 22.04, Debian 12 or later with a public IP address. It asks for the server address and an admin account.</span></p>
       <div class="command"><pre id="c-server">sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- server</pre><button type="button" class="btn" data-copy="c-server"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
-      <p class="muted"><span lang="ko">먼저 DNS에서 <code>tunnel.example.com</code> 같은 서버 주소가 이 서버를 가리키게 하고, 80과 443 포트를 여세요. 웹 주소는 설치한 뒤 대시보드에서 정합니다.</span><span lang="en">First point a server address such as <code>tunnel.example.com</code> to this server in DNS, and open ports 80 and 443. You choose web addresses later in the dashboard.</span></p>
+      <p class="muted"><span lang="ko">먼저 DNS에서 <code>tunnel.example.com</code> 같은 서버 주소가 이 서버를 가리키게 하고, 포트를 여세요.</span><span lang="en">First point a server address such as <code>tunnel.example.com</code> to this server in DNS, and open these ports.</span></p>
+      <dl class="ports">
+        <div><dt>TCP 80, 443</dt><dd><span lang="ko">대시보드, 웹 주소, 컴퓨터 연결</span><span lang="en">Dashboard, web addresses, your computers</span></dd></div>
+        <div><dt>TCP 20000-20100</dt><dd><span lang="ko">TCP 터널. 설치할 때 바꿀 수 있습니다.</span><span lang="en">TCP tunnels. You can change the range during setup.</span></dd></div>
+        <div><dt>UDP 21000-21100</dt><dd><span lang="ko">UDP 터널. 설치할 때 바꿀 수 있습니다.</span><span lang="en">UDP tunnels. You can change the range during setup.</span></dd></div>
+      </dl>
     </li>
     <li>
       <h2><span lang="ko">터널 만들기</span><span lang="en">Create a tunnel</span></h2>
@@ -70,24 +75,75 @@
         </section>
       </div>
     </li>
+    <li>
+      <h2><span lang="ko">주소 정하기</span><span lang="en">Choose an address</span></h2>
+      <p><span lang="ko">연결되면 <strong>경로 추가</strong>에서 주소와 서비스를 등록하세요. 저장하면 바로 열립니다.</span><span lang="en">Once it is connected, choose <strong>Add route</strong> and enter an address and a service. It works as soon as you save.</span></p>
+      <p class="route"><code>https://rb.example.com</code><span aria-hidden="true">→</span><code>http://localhost:8888</code></p>
+      <p class="muted"><span lang="ko">대시보드는 인터넷에 공개됩니다. 서버에서 <code>sudo tunneler-server 2fa enable</code>을 실행해 2차 인증을 켜 두세요.</span><span lang="en">The dashboard is on the internet. Run <code>sudo tunneler-server 2fa enable</code> on the server to turn on two-factor sign-in.</span></p>
+    </li>
   </ol>
 </main>
 
 <section class="band sunken">
+  <h2><span lang="ko">대시보드에서 할 수 있는 것</span><span lang="en">What you can do in the dashboard</span></h2>
+  <div class="shot">
+      <picture lang="ko"><source media="(prefers-color-scheme: dark)" srcset="images/home-dark.png"><img src="images/home-light.png" width="2360" height="1696" loading="lazy" alt="대시보드 첫 화면. 연결된 터널 수, 지금 접속 중인 사람과 국가, 송수신 속도 그래프가 보입니다."></picture>
+      <picture lang="en"><source media="(prefers-color-scheme: dark)" srcset="images/home-en-dark.png"><img src="images/home-en-light.png" width="2360" height="1696" loading="lazy" alt="Dashboard home with connected tunnels, current visitors and their countries, and a traffic graph."></picture>
+  </div>
+  <dl class="features">
+    <div><dt><span lang="ko">웹 주소와 HTTPS</span><span lang="en">Web addresses with HTTPS</span></dt><dd><span lang="ko"><code>photo.example.com</code>처럼 이름을 붙이면 인증서를 자동으로 받고 갱신합니다. WebSocket도 됩니다.</span><span lang="en">Give a service a name such as <code>photo.example.com</code>. Certificates are issued and renewed for you, and WebSocket works.</span></dd></div>
+    <div><dt><span lang="ko">TCP와 UDP 포트</span><span lang="en">TCP and UDP ports</span></dt><dd><span lang="ko">SSH, 데이터베이스, 게임 서버를 <code>tunnel.example.com:20000</code>처럼 공개합니다.</span><span lang="en">Publish SSH, databases and game servers at addresses such as <code>tunnel.example.com:20000</code>.</span></dd></div>
+    <div><dt><span lang="ko">Cloudflare 도메인</span><span lang="en">Cloudflare domains</span></dt><dd><span lang="ko">API 토큰을 한 번 연결하면 이름만 정해도 DNS까지 준비됩니다.</span><span lang="en">Connect an API token once, then just pick a name. DNS is set up for you.</span></dd></div>
+    <div><dt><span lang="ko">로그인과 비공개 네트워크</span><span lang="en">Sign-in and private networks</span></dt><dd><span lang="ko">허락한 사용자만 웹 주소를 열게 하거나, 공개하지 않고 내부망에 접속하게 합니다.</span><span lang="en">Let only the people you choose open a web address, or reach your network without publishing it.</span></dd></div>
+    <div><dt><span lang="ko">접속 기록과 통계</span><span lang="en">Visitors and statistics</span></dt><dd><span lang="ko">누가 어느 나라에서 접속 중인지, 언제 얼마나 쓰는지 봅니다.</span><span lang="en">See who is connected, from which country, and how much they use.</span></dd></div>
+    <div><dt><span lang="ko">접근 제한</span><span lang="en">Access rules</span></dt><dd><span lang="ko">IP와 국가별로 막고, 허용 시간과 대역폭 한도를 정합니다.</span><span lang="en">Block by IP or country, and set allowed hours and bandwidth limits.</span></dd></div>
+    <div><dt><span lang="ko">2차 인증</span><span lang="en">Two-factor sign-in</span></dt><dd><span lang="ko">대시보드 로그인에 Google Authenticator를 씁니다. 5번 틀린 IP는 차단합니다.</span><span lang="en">Protect the dashboard with Google Authenticator. An IP is blocked after 5 failed tries.</span></dd></div>
+    <div><dt><span lang="ko">TURN 서버</span><span lang="en">TURN server</span></dt><dd><span lang="ko">화상 통화 앱에 쓸 중계 서버와 임시 인증 API를 제공합니다.</span><span lang="en">Run a relay for video-call apps, with an API for temporary credentials.</span></dd></div>
+  </dl>
+</section>
+
+<section class="band">
+  <div class="split">
+    <div>
+      <h2><span lang="ko">서버를 늘려 나눠 받기</span><span lang="en">Share the load between servers</span></h2>
+      <p><span lang="ko">서버를 한 대 더 붙이면 방문자를 나눠 받고, 한 대가 꺼져도 다른 서버로 이어집니다. 웹 주소와 토큰은 그대로입니다.</span><span lang="en">Add another server to split visitors between them. If one goes down, visitors use the other. Addresses and tokens stay the same.</span></p>
+      <ol class="plain">
+        <li><span lang="ko">대시보드의 <strong>서버 &gt; 서버 추가</strong>에서 이름과 주소를 정합니다.</span><span lang="en">Under <strong>Servers &gt; Add server</strong>, choose a name and an address.</span></li>
+        <li><span lang="ko">나온 명령을 새 서버에서 실행하고 포트를 엽니다.</span><span lang="en">Run the command it shows on the new server, and open its ports.</span></li>
+        <li><span lang="ko"><strong>트래픽 받기 시작</strong>을 누릅니다.</span><span lang="en">Press <strong>Start taking traffic</strong>.</span></li>
+      </ol>
+      <p class="muted"><span lang="ko">서버 도메인이 Cloudflare에 연결되어 있어야 합니다. <a href="https://github.com/rhkr8521/Tunneler/blob/main/docs/guide.md#서버-여러-대로-나눠-받기">자세히 보기</a></span><span lang="en">The server’s domain must be connected to Cloudflare. <a href="https://github.com/rhkr8521/Tunneler/blob/main/docs/guide.md#서버-여러-대로-나눠-받기">Read more (Korean)</a></span></p>
+    </div>
+    <div class="shot">
+      <picture lang="ko"><source media="(prefers-color-scheme: dark)" srcset="images/servers-dark.png"><img src="images/servers-light.png" width="2000" height="1440" loading="lazy" alt="서버 화면. 방문자가 서버 두 대로 나뉘고 두 서버가 컴퓨터 세 대에 모두 연결되어 있습니다."></picture>
+      <picture lang="en"><source media="(prefers-color-scheme: dark)" srcset="images/servers-en-dark.png"><img src="images/servers-en-light.png" width="2000" height="1440" loading="lazy" alt="Servers page. Visitors are split between two servers, and both are connected to all three computers."></picture>
+    </div>
+  </div>
+</section>
+
+<section class="band sunken">
   <div class="cols">
     <div>
-      <h2><span lang="ko">업데이트와 제거</span><span lang="en">Update and remove</span></h2>
-      <pre>sudo apt update &amp;&amp; sudo apt upgrade</pre>
-      <pre>sudo apt remove tunneler-server</pre>
-      <p class="note"><span lang="ko"><strong>2.1.1 이하에서 올리기 전에 확인하세요.</strong> 3.0부터는 이전 설정과 클라이언트를 이어받지 않습니다. 기존 터널이 끊기며, 서버를 다시 설정하고 컴퓨터마다 새 토큰으로 연결해야 합니다.</span><span lang="en"><strong>Before upgrading from 2.1.1 or earlier:</strong> version 3.0 does not carry over old settings or clients. Existing tunnels stop until you set the server up again and connect every computer with a new token.</span></p>
+      <h2><span lang="ko">업데이트</span><span lang="en">Update</span></h2>
+      <p><span lang="ko">새 버전이 나오면 대시보드에 표시됩니다. 설정과 터널은 그대로 남습니다.</span><span lang="en">The dashboard tells you when a new version is out. Settings and tunnels are kept.</span></p>
+      <h3><span lang="ko">서버</span><span lang="en">Server</span></h3>
+      <div class="command"><pre id="c-update">sudo apt update &amp;&amp; sudo apt install tunneler-server</pre><button type="button" class="btn" data-copy="c-update"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
+      <p class="muted"><span lang="ko">서버가 여러 대라면 한 대씩 업데이트하세요.</span><span lang="en">With several servers, update them one at a time.</span></p>
+      <h3>Linux, macOS</h3>
+      <div class="command"><pre id="c-update-client">sudo tunneler-client update</pre><button type="button" class="btn" data-copy="c-update-client"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
+      <h3>Windows</h3>
+      <p><span lang="ko">시작 메뉴의 <strong>Tunneler</strong>를 열고 <strong>업데이트</strong>를 누르세요.</span><span lang="en">Open <strong>Tunneler</strong> from the Start menu and choose <strong>Update</strong>.</span></p>
     </div>
     <div>
       <h2><span lang="ko">저장소 직접 등록</span><span lang="en">Add the repository yourself</span></h2>
       <p><span lang="ko">설치 스크립트를 쓰지 않으려면 이 명령을 차례로 실행하세요.</span><span lang="en">If you would rather not use the script, run these in order.</span></p>
-      <div class="command"><pre id="c-manual">sudo curl -fsSLo /usr/share/keyrings/tunneler-archive-keyring.gpg https://rhkr8521.github.io/Tunneler/tunneler-archive-keyring.gpg
+      <div class="command tall"><pre id="c-manual">sudo curl -fsSLo /usr/share/keyrings/tunneler-archive-keyring.gpg https://rhkr8521.github.io/Tunneler/tunneler-archive-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/tunneler-archive-keyring.gpg] https://rhkr8521.github.io/Tunneler/repo stable main" | sudo tee /etc/apt/sources.list.d/tunneler.list
 sudo apt update
 sudo apt install tunneler-server</pre><button type="button" class="btn" data-copy="c-manual"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
+      <h2><span lang="ko">제거</span><span lang="en">Remove</span></h2>
+      <p><span lang="ko">서버를 지우려면 <code>sudo apt remove tunneler-server</code>를 실행하세요. 설정과 터널은 남습니다.</span><span lang="en">To remove the server, run <code>sudo apt remove tunneler-server</code>. Settings and tunnels are kept.</span></p>
+      <p class="note"><span lang="ko"><strong>2.1.1 이하에서 올리기 전에 확인하세요.</strong> 3.0부터는 이전 설정과 클라이언트를 이어받지 않습니다. 기존 터널이 끊기며, 서버를 다시 설정하고 컴퓨터마다 새 토큰으로 연결해야 합니다.</span><span lang="en"><strong>Before upgrading from 2.1.1 or earlier:</strong> version 3.0 does not carry over old settings or clients. Existing tunnels stop until you set the server up again and connect every computer with a new token.</span></p>
     </div>
   </div>
 </section>
@@ -101,7 +157,7 @@ sudo apt install tunneler-server</pre><button type="button" class="btn" data-cop
   <p class="muted"><span lang="ko">저장소 서명 키 지문:</span><span lang="en">Repository signing key fingerprint:</span> <code>FD3F 93B9 E9F1 D90A 8024 F538 5C97 7DB2 1B49 62B9</code></p>
 </section>
 
-<footer class="band"><a href="https://github.com/rhkr8521/Tunneler#readme"><span lang="ko">사용 설명서</span><span lang="en">Documentation</span></a><a href="https://github.com/rhkr8521/Tunneler/releases"><span lang="ko">모든 버전</span><span lang="en">All releases</span></a><a href="https://github.com/rhkr8521/Tunneler/issues"><span lang="ko">문제 알리기</span><span lang="en">Report a problem</span></a></footer>
+<footer class="band"><a href="https://github.com/rhkr8521/Tunneler/blob/main/docs/guide.md"><span lang="ko">사용 설명서</span><span lang="en">Documentation</span></a><a href="https://github.com/rhkr8521/Tunneler/releases"><span lang="ko">모든 버전</span><span lang="en">All releases</span></a><a href="https://github.com/rhkr8521/Tunneler/issues"><span lang="ko">문제 알리기</span><span lang="en">Report a problem</span></a><span class="copyright">Copyright © <span id="year"></span> rhkr8521</span></footer>
 <script src="page.js"></script>
 </body>
 </html>

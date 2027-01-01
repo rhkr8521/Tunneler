@@ -1,6 +1,7 @@
 {
   const root = document.documentElement, toggle = document.getElementById('language');
   const show = lang => { root.lang = lang; toggle.textContent = lang === 'ko' ? 'English' : '한국어'; document.title = lang === 'ko' ? 'Tunneler 설치' : 'Install Tunneler'; };
+  document.getElementById('year').textContent = new Date().getFullYear();
   let saved = null;
   try { saved = localStorage.getItem('lang'); } catch { /* 저장소를 막아 둔 브라우저 */ }
   show(saved === 'ko' || saved === 'en' ? saved : /^ko/i.test(navigator.language) ? 'ko' : 'en');
