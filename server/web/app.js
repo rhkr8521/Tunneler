@@ -1168,12 +1168,14 @@ const unblockIp = (ip, sub) => act(blockUrl('remove', sub), { ips: [ip] }, L(`${
 
 const visitorPlace = v => v.kind === 'http' ? [v.place, L('웹', 'Web') + (v.sockets ? L(` · 웹소켓 ${v.sockets}`, ` · ${v.sockets} WebSocket`) : '')]
   : v.kind === 'private' ? [v.place, L('비공개 네트워크', 'Private network')] : [`${publicHost()}:${v.place}`, v.kind.toUpperCase()];
-const visitorMatch = (v, q) => !q || [v.ip, v.country, placeName(v.country), v.country && v.country !== 'LAN' && countryEnglish(v.country)].some(x => (x || '').toLowerCase().includes(q));
+const visitorServers = v => (v.servers || []).map(serverName).filter(Boolean).sort();
+const visitorMatch = (v, q) => !q || [v.ip, ...visitorServers(v), v.country, placeName(v.country), v.country && v.country !== 'LAN' && countryEnglish(v.country)].some(x => (x || '').toLowerCase().includes(q));
 
 function visitorTable(rows, { name, tools }) {
-  return table([{ label: 'IP' }, { label: L('국가', 'Country') }, name && { label: L('터널', 'Tunnel') }, { label: L('접속한 곳', 'Connected to') }, { label: L('연결', 'Connections'), end: true, num: true }, { label: L('접속 시간', 'Time') }, { label: '', end: true }].filter(Boolean),
+  const several = state.snap.servers.items.filter(i => i.state !== 'waiting').length > 1 || undefined;
+  return table([{ label: 'IP' }, { label: L('국가', 'Country') }, name && { label: L('터널', 'Tunnel') }, { label: L('접속한 곳', 'Connected to') }, several && { label: L('서버', 'Server') }, { label: L('연결', 'Connections'), end: true, num: true }, { label: L('접속 시간', 'Time') }, { label: '', end: true }].filter(Boolean),
     rows.map(v => { const [place, kind] = visitorPlace(v); return { cells: [ipText(v.ip), country(v.country), name && h('a', { href: tunnelUrl(v.tunnel.id, 'visitors'), class: 'break' }, v.tunnel.name),
-      h('span', {}, h('span', { class: 'mono break' }, place), ' ', h('span', { class: 'muted small' }, kind)), v.open || v.sockets || '-', ago(v.since), h('span', { class: 'tools' }, tools(v))].filter(x => x !== undefined) }; }));
+      h('span', {}, h('span', { class: 'mono break' }, place), ' ', h('span', { class: 'muted small' }, kind)), several && h('span', { class: 'break' }, visitorServers(v).join(', ') || '-'), v.open || v.sockets || '-', ago(v.since), h('span', { class: 'tools' }, tools(v))].filter(x => x !== undefined) }; }));
 }
 
 function nowPanel(id) {  // id가 없으면 모든 터널
@@ -1194,7 +1196,7 @@ function nowPanel(id) {  // id가 없으면 모든 터널
   }
   const box = h('input', { type: 'search', placeholder: L('IP 또는 국가 검색', 'Search IP or country'), 'aria-label': L('IP 또는 국가 검색', 'Search IP or country'), style: 'width:13rem', oninput: () => { search = box.value.trim().toLowerCase(); pages.first(); draw(); } });
   const part = { last: '', update() {
-    const now = JSON.stringify(read().map(v => [v, ago(v.since)]));
+    const now = JSON.stringify(read().map(v => [v, visitorServers(v), ago(v.since)]));
     if (now === part.last) return;
     part.last = now;
     const at = holder.contains(document.activeElement) ? [...holder.querySelectorAll('button, a')].indexOf(document.activeElement) : -1;
@@ -1419,10 +1421,11 @@ function turnPage() {
     h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', {}, L('TURN 서버', 'TURN server')), live(d => status(d.turn), ([tone, label]) => h('span', { class: 'tag ' + tone }, label))))),
     live(d => [d.turn.enabled, d.turn.running, d.turn.error, d.turn.conflict], ([enabled, running, error, conflict]) => !running && panel(enabled ? L('TURN 서버가 멈춰 있습니다', 'The TURN server is stopped') : L('TURN 서버 켜기', 'Turn on the TURN server'),
       enabled ? error === 'port_in_use' ? L(`다른 프로그램이 ${conflict} 포트를 쓰고 있습니다. 서버에서 실행하면 빈 포트로 바꿉니다.`, `Another program is using ${conflict}. Run this on the server to switch to a free port.`) : why[error] || error : L('서버에서 실행하세요.', 'Run this on the server.'), null, body(command('sudo tunneler-server turn enable')))),
-    live(d => { const t = d.turn; return t.running && [t.host, t.port, t.tls_port, t.relay, t.external_ip, t.private_only, t.sessions]; }, v => v && panel(L('접속 정보', 'Connection details'), null, button(L('이 브라우저에서 시험', 'Test from this browser'), () => turnTest(test)), body(
+    live(d => { const t = d.turn; return t.running && [t.host, t.port, t.tls_port, t.relay, t.external_ip, t.private_only, t.sessions, t.others]; }, v => v && panel(L('접속 정보', 'Connection details'), null, button(L('이 브라우저에서 시험', 'Test from this browser'), () => turnTest(test)), body(
       v[5] && h('p', { class: 'note warn', style: 'margin-bottom:1rem' }, L(`이 서버의 공인 IP를 알 수 없어 인터넷에서는 중계되지 않을 수 있습니다(지금 주소 ${v[4]}). 서버에서 sudo tunneler-server turn enable --external-ip 공인IP 를 실행하세요.`, `The public IP of this server is unknown, so relaying may not work over the internet (current address ${v[4]}). Run sudo tunneler-server turn enable --external-ip YOUR_IP on the server.`)),
       h('dl', { class: 'details' }, fact(L('주소', 'Address'), h('span', { class: 'mono' }, v[0])), fact(L('UDP, TCP 포트', 'UDP and TCP port'), v[1]), fact(L('TLS 포트', 'TLS port'), v[2] || h('span', { class: 'muted' }, L('인증서가 없어 꺼져 있습니다. 서버에서 sudo tunneler-server turn enable 을 다시 실행하면 연결합니다.', 'Off, because there is no certificate. Run sudo tunneler-server turn enable on the server again to connect it.'))),
-        fact(L('중계 포트', 'Relay ports'), `UDP ${v[3].join('-')}`), fact(L('지금 열린 중계', 'Open relays'), v[6])), test))),
+        fact(L('중계 포트', 'Relay ports'), `UDP ${v[3].join('-')}`), fact(L('지금 열린 중계', 'Open relays'), v[6]),
+        v[7].map(o => fact(o.name, o.host ? h('span', { class: 'mono' }, o.host) : h('span', { class: 'muted' }, L('꺼져 있습니다. 그 서버에서 sudo tunneler-server turn enable 을 실행하면 함께 씁니다.', 'Off. Run sudo tunneler-server turn enable on that server to share the load.'))))), test))),
     live(d => [d.turn.keys, d.turn.running], ([keys, running]) => keys.length || running ? panel(L('키', 'Keys'), null, running && button(L('키 만들기', 'Create key'), addKey, 'primary'), keys.length ? table([{ label: L('이름', 'Name') }, { label: L('키 ID', 'Key ID') }, { label: L('열린 중계', 'Open relays'), end: true, num: true }, { label: L('마지막 사용', 'Last used') }, { label: '', end: true }],
       keys.map(k => ({ attrs: { class: 'link', onclick: e => { if (!e.target.closest('a, button')) location.hash = '#/turn/' + k.id; } }, cells: [h('a', { href: '#/turn/' + k.id }, k.name), h('span', { class: 'mono break' }, k.id), k.sessions, k.last_used ? when(k.last_used * 1000) : h('span', { class: 'muted' }, L('사용한 적 없음', 'Never')),
         menu([[L('ID 복사', 'Copy ID'), () => copy(k.id)], [L('호출 예시', 'Example call'), () => dialog(L('호출 예시', 'Example call'), command(example(k.id)), close => button(L('닫기', 'Close'), close), true)], [L('삭제', 'Delete'), () => deleteTurnKey(k), true]])] }))) : empty(L('아직 키가 없습니다', 'No keys yet'))) : null),
@@ -1447,8 +1450,12 @@ function turnLimits() {
   return panel(L('사용 제한', 'Limits'), null, null, body(form));
 }
 
-function blockedPorts(failed) {  // 연결하지 못한 주소마다 열어야 할 포트
-  const ports = failed.map(x => `${x.url.startsWith('turns:') || x.url.endsWith('tcp') ? 'TCP' : 'UDP'} ${x.url.match(/:(\d+)\?/)[1]}`).join(', '), relay = state.snap.turn.relay.join('-');
+const urlHost = url => url.match(/^turns?:(.*):\d+\?/)[1];
+function blockedPorts(failed) {  // 연결하지 못한 주소마다 열어야 할 포트. failed는 모두 같은 서버의 주소다
+  const other = state.snap.turn.others.find(o => o.host === urlHost(failed[0].url)), relay = (other || state.snap.turn).relay.join('-');
+  const ports = failed.map(x => `${x.url.startsWith('turns:') || x.url.endsWith('tcp') ? 'TCP' : 'UDP'} ${x.url.match(/:(\d+)\?/)[1]}`).join(', ');
+  if (state.snap.turn.others.some(o => o.host)) return L(`${urlHost(failed[0].url)}에 연결하지 못한 포트: ${ports}. 그 서버와 서버 업체의 방화벽에서 이 포트와 UDP ${relay}를 허용하세요.`,
+    `Could not reach ${ports} on ${urlHost(failed[0].url)}. Allow it, and UDP ${relay}, in the firewalls of that server and its provider.`);
   return L(`연결하지 못한 포트: ${ports}. 서버와 서버 업체의 방화벽에서 이 포트와 UDP ${relay}를 허용하세요.`,
     `Could not reach ${ports}. Allow it, and UDP ${relay}, in the firewalls of the server and its provider.`);
 }
@@ -1456,7 +1463,8 @@ async function turnTest(holder) {  // 1분짜리 인증으로 중계 주소를 �
   const r = await api('/api/turn/test', {});
   if (!r.ok) return toast(explain(r), true);
   const relay = r.iceServers[1], results = relay.urls.map(url => ({ url, state: null }));
-  const draw = () => holder.replaceChildren(h('div', { class: 'test-results', role: 'status' }, [ results.map(x => h('div', {}, h('span', { class: 'mono' }, x.url), x.state === null ? h('span', { class: 'muted' }, L('확인 중…', 'Checking…')) : h('span', { class: 'tag ' + (x.state ? 'ok' : 'bad') }, x.state ? L(`${x.state}ms 만에 연결`, `Connected in ${x.state}ms`) : L('연결 안 됨', 'Failed'))))], results.some(x => x.state === 0) && h('p', { class: 'note warn' }, blockedPorts(results.filter(x => x.state === 0)))));
+  const draw = () => holder.replaceChildren(h('div', { class: 'test-results', role: 'status' }, [ results.map(x => h('div', {}, h('span', { class: 'mono' }, x.url), x.state === null ? h('span', { class: 'muted' }, L('확인 중…', 'Checking…')) : h('span', { class: 'tag ' + (x.state ? 'ok' : 'bad') }, x.state ? L(`${x.state}ms 만에 연결`, `Connected in ${x.state}ms`) : L('연결 안 됨', 'Failed'))))], [...new Set(results.map(x => urlHost(x.url)))].map(host => results.filter(x => x.state === 0 && urlHost(x.url) === host)).filter(f => f.length).map(f => h('p', { class: 'note warn' }, blockedPorts(f))),
+    r.missing.map(host => h('p', { class: 'note warn' }, L(`${host} 서버와 연결하지 못해 그 서버는 시험하지 못했습니다.`, `Could not reach the server ${host}, so it was not tested.`)))));
   draw();
   await Promise.all(results.map(async x => {
     const started = performance.now(), peer = new RTCPeerConnection({ iceTransportPolicy: 'relay', iceServers: [{ ...relay, urls: [x.url] }] });

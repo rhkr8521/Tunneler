@@ -11,7 +11,7 @@
 ```
 .
 ├─ server/                서버 프로그램과 대시보드(web/)
-│  ├─ server.py  routes.py(경로)  access.py(로그인)  turn.py(TURN)
+│  ├─ server.py  routes.py(경로)  access.py(로그인)  turn.py turnshare.py(TURN)
 │  ├─ cloudflare.py(DNS 연동)  cluster.py(서버 여러 대)  geo.py(국가)  history.py(접속 기록)
 │  └─ twofactor.py(2차 인증)  update.py(새 버전 확인)  admin_cli.py(2fa, blocked, servers 같은 관리 명령)
 ├─ client/                클라이언트 프로그램(client.py)

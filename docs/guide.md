@@ -186,6 +186,8 @@ curl https://tunnel.example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-s
 
 인증은 최대 48시간 유효합니다. `POST /v1/turn/keys/<키 ID>/credentials/<사용자 이름>/revoke`로 폐기하면 열려 있는 중계도 바로 끊깁니다. 서버 내부망 주소로는 중계하지 않습니다.
 
+서버가 여러 대이고 두 대 이상에서 TURN을 켰다면 `iceServers`에 다른 서버의 주소도 함께 들어갑니다(방문자를 받는 서버 중 두 대까지). 한 대가 꺼져 있어도 브라우저가 남은 서버로 바로 연결합니다. 중계하던 서버가 꺼지면 그 통화는 끊기므로, 앱에서 `restartIce()`로 다시 연결하세요. 폐기한 인증은 그때 꺼져 있던 서버에도 다시 켜진 뒤 전달합니다.
+
 ## 서버 여러 대로 나눠 받기
 
 서버를 늘리면 방문자를 나눠 받고, 한 대가 꺼져도 다른 서버로 이어집니다. 모든 서버가 `tunnel.example.com` 이름을 함께 쓰므로 웹 주소와 토큰은 그대로입니다.
@@ -216,7 +218,7 @@ curl https://tunnel.example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-s
 - 삭제한 서버에는 웹 주소의 인증서와 접속 기록이 남습니다. 서버를 반납하거나 다른 사람에게 넘기기 전에 그 서버에서 `sudo apt purge tunneler-server`를 실행하고, `sudo certbot certificates`에 나온 인증서를 `sudo certbot delete --cert-name 이름`으로 지우세요.
 - 꺼져 있는 서버를 삭제하면 그 서버 안의 토큰은 지울 수 없습니다. 그 서버를 더 이상 믿을 수 없다면 Cloudflare 토큰과 터널 토큰을 교체하세요.
 - 인증서는 서버마다 따로 받습니다. 개인 키를 서버끼리 주고받지 않습니다.
-- TURN은 서버마다 따로 켭니다.
+- TURN은 서버마다 `sudo tunneler-server turn enable`로 켭니다. 켠 서버끼리는 인증을 함께 씁니다.
 - 서버 주소와 포트 범위는 서버가 한 대일 때만 바꿀 수 있습니다.
 
 ## 상태 지표
