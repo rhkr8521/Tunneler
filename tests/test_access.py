@@ -228,7 +228,7 @@ def test_access_settings_need_admin_and_metrics(run):
                 assert r.status in (302, 401, 403), path
         session, _ = await enter(env)
         async with env.visit("GET", "/", host=HOST, headers={"Cookie": f"tunneler_access={session}"}) as r:
-            assert r.status == 200
+            assert r.status == 200 and await r.read()  # 다 읽어야 같은 연결로 이어져, 집계된 뒤에 지표를 읽는다
         async with env.http.get(env.url + "/metrics", auth=AUTH) as r:
             text = await r.text()
         assert re.search(r'^tunneler_tunnel_up\{tunnel="web",id="[^"]+"\} 1$', text, re.M)
