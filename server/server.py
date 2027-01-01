@@ -2671,33 +2671,49 @@ async def api_history(request: web.Request) -> web.Response:
               month=month.isoformat()[:7], days=days, date=day.isoformat(), total=total, items=items, pages=pages, page=page)
 
 
+def usage_stats(usage: Dict[str, Any], days: int, known: Any) -> Dict[str, Any]:
+    """최근 며칠의 날짜별 사용량과 합계. 지운 것은 이름 없이 하나로 모으고, 비교할 기록이 모자라면 previous는 비운다."""
+    today = datetime.date.today()
+    keys = [(today - datetime.timedelta(days=i)).isoformat() for i in reversed(range(2 * days))]
+    daily, now = {k: v.get("daily") or {} for k, v in usage.items()}, keys[days:]
+
+    def sent(buckets: Any, wanted: List[str]) -> Dict[str, int]:
+        return {way: sum(b[k][way] for b in buckets for k in wanted if k in b) for way in ("tx", "rx")}
+    by: Dict[str, int] = {}
+    for key, bucket in daily.items():
+        name = key if key in known else ""
+        by[name] = by.get(name, 0) + sum(sent([bucket], now).values())
+    oldest = min((min(v["daily"]) for v in USAGE.data.values() if v.get("daily")), default="9999")
+    return {"today": today.isoformat(), "keep_days": HISTORY_DAYS, "total": sent(daily.values(), now),
+            "days": [{"date": k, **sent(daily.values(), [k])} for k in now],
+            "previous": sent(daily.values(), keys[:days]) if oldest <= keys[0] else {},
+            "by": sorted(({"id": k, "total": n} for k, n in by.items() if n), key=lambda t: -t["total"])}
+
+
 @require_admin
 async def api_stats(request: web.Request) -> web.Response:
     """통계 화면: 최근 며칠의 접속과 사용량"""
     days, sub = query_int(request, "days", 30, 1, 400), request.query.get("tunnel", "")
     data = await HISTORY.stats(sub, days, 10)
-    today = datetime.date.today()
-    keys = [(today - datetime.timedelta(days=i)).isoformat() for i in reversed(range(2 * days))]
-    usage = {k: v.get("daily") or {} for k, v in USAGE.data.items() if (k == sub if sub else not k.startswith("turn:"))}
-
-    def sent(bucket: Dict[str, Any], wanted: List[str]) -> Dict[str, int]:
-        return {way: sum(bucket[k][way] for k in wanted if k in bucket) for way in ("tx", "rx")}
-
-    def total(wanted: List[str]) -> Dict[str, int]:
-        each = [sent(bucket, wanted) for bucket in usage.values()]
-        return {way: sum(e[way] for e in each) for way in ("tx", "rx")}
-    now, oldest = keys[days:], min((min(v["daily"]) for v in USAGE.data.values() if v.get("daily")), default="9999")
-    tunnels: Dict[str, int] = {}
-    for key, bucket in usage.items():
-        name = key if key in STATE["managed_tunnels"] else ""  # 지운 터널은 하나로 모은다
-        tunnels[name] = tunnels.get(name, 0) + sum(sent(bucket, now).values())
+    usage = usage_stats({k: v for k, v in USAGE.data.items() if (k == sub if sub else not k.startswith("turn:"))},
+                        days, STATE["managed_tunnels"])
     for item in data["top"]:
         item["country"], item["blocked"] = country_of(item["ip"]), item["ip"] in deny_rules(item["tunnel"])[0]
-    return ok(**{**data, "today": today.isoformat(), "keep_days": HISTORY_DAYS,
-                 "days": [{"date": k, **(data["days"].get(k) or {"ips": 0, "visits": 0}), **total([k])} for k in now],
-                 "total": {**data["total"], **total(now)},
-                 "previous": {**(data["previous"] or {}), **(total(keys[:days]) if oldest <= keys[0] else {})},
-                 "tunnels": sorted(({"tunnel": k, "total": n} for k, n in tunnels.items() if n), key=lambda t: -t["total"])})
+    return ok(**{**data, **usage, "total": {**data["total"], **usage["total"]},
+                 "previous": {**(data["previous"] or {}), **usage["previous"]},
+                 "days": [{**(data["days"].get(d["date"]) or {"ips": 0, "visits": 0}), **d} for d in usage["days"]]})
+
+
+@require_admin
+async def api_stats_turn(request: web.Request) -> web.Response:
+    """통계 화면: 최근 며칠의 TURN 사용량. 대시보드에서 시험한 것은 뺀다."""
+    days, key = query_int(request, "days", 30, 1, 400), request.query.get("key", "")
+    usage = {k[5:]: v for k, v in USAGE.data.items() if k.startswith("turn:") and k[5:] != TURN_TEST_KEY}
+    data = usage_stats({k: v for k, v in usage.items() if not key or k == key}, days, STATE["turn"]["keys"])
+    # 쓰기 시작한 지 얼마 안 됐으면 그날부터 센 하루 평균
+    first = min((min(v["daily"]) for k, v in usage.items() if v.get("daily") and (not key or k == key)), default=data["today"])
+    used = sum(d["date"] >= first for d in data["days"])
+    return ok(**data, average=sum(data["total"].values()) // max(1, used))
 
 
 @require_admin
@@ -3866,6 +3882,7 @@ def make_app() -> web.Application:
     get("/api/admin/clients/{sub}/sessions", api_ip_sessions)
     get("/api/admin/history", api_history)
     get("/api/admin/stats", api_stats)
+    get("/api/admin/stats/turn", api_stats_turn)
     get("/api/logs/list", api_logs_list)
     get("/api/logs/get", api_logs_get)
     app.on_startup.append(on_startup)

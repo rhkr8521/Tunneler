@@ -175,12 +175,37 @@ def test_statistics_over_http(run):
             await asyncio.sleep(.1)
         assert len(data["days"]) == 7 and data["days"][-1]["date"] == data["today"] and data["days"][-1]["ips"] == 1
         assert data["total"]["tx"] == data["days"][-1]["tx"] > 0 and data["previous"] == {}
-        assert data["tunnels"] == [{"tunnel": tid, "total": data["total"]["tx"] + data["total"]["rx"]}]
+        assert data["by"] == [{"id": tid, "total": data["total"]["tx"] + data["total"]["rx"]}]
         assert (data["top"][0]["ip"], data["top"][0]["blocked"]) == ("203.0.113.10", False) and sum(data["hours"]) == 1
         other = await get("?tunnel=nope")
-        assert len(other["days"]) == 30 and other["total"] == {"ips": 0, "visits": 0, "tx": 0, "rx": 0} and other["tunnels"] == []
+        assert len(other["days"]) == 30 and other["total"] == {"ips": 0, "visits": 0, "tx": 0, "rx": 0} and other["by"] == []
         await env.admin(f"/api/managed/{tid}", {}, "DELETE")
-        assert (await get())["tunnels"] == []  # 지운 터널은 사용량도 지워진다
+        assert (await get())["by"] == []  # 지운 터널은 사용량도 지워진다
         async with env.http.get(f"{env.url}/api/admin/stats") as r:
+            assert r.status == 401
+    run(body)
+
+
+def test_turn_usage_is_counted_apart_from_tunnels(run):
+    async def body(env):
+        def day(ago, tx, rx):
+            return {_day(ago): {"tx": tx, "rx": rx}}
+        (env.dir / "usage.json").write_text(json.dumps({
+            "turn:k1": {"daily": {**day(0, 100, 50), **day(3, 300, 150), **day(13, 30, 20)}},
+            "turn:gone": {"daily": day(1, 7, 3)}, "turn:test": {"daily": day(0, 999, 999)}, "t": {"daily": day(0, 5, 5)}}))
+        await env.server({"turn": {"keys": {"k1": {"name": "앱", "hash": "x", "created_at": 1}}}})
+
+        async def get(query, want=200):
+            async with env.http.get(f"{env.url}/api/admin/stats/turn{query}", auth=AUTH) as r:
+                assert r.status == want
+                return await r.json()
+        data = await get("?days=7")
+        assert data["total"] == {"tx": 407, "rx": 203} and data["previous"] == {"tx": 30, "rx": 20} and len(data["days"]) == 7
+        assert data["by"] == [{"id": "k1", "total": 600}, {"id": "", "total": 10}] and data["average"] == 610 // 7
+        assert (await get("?days=30&key=k1"))["average"] == 650 // 14  # 쓰기 시작한 날부터 센다
+        assert (await get("?key=nope"))["total"] == {"tx": 0, "rx": 0}
+        async with env.http.get(f"{env.url}/api/admin/stats?days=7", auth=AUTH) as r:
+            assert (await r.json())["total"]["tx"] == 5
+        async with env.http.get(f"{env.url}/api/admin/stats/turn") as r:
             assert r.status == 401
     run(body)
