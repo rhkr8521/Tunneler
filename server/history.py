@@ -17,13 +17,15 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS visits (
     sub TEXT, day TEXT, ip TEXT, count INTEGER, first TEXT, last TEXT, PRIMARY KEY (sub, day, ip)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS visits_day ON visits (day);
+CREATE TABLE IF NOT EXISTS hours (
+    day TEXT, sub TEXT, hour INTEGER, count INTEGER, PRIMARY KEY (day, sub, hour)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY, sub TEXT, day TEXT, ip TEXT, started TEXT, ended TEXT, proto TEXT, mapping TEXT, port INTEGER);
 CREATE INDEX IF NOT EXISTS sessions_ip ON sessions (sub, ip, day, id);
 CREATE INDEX IF NOT EXISTS sessions_day ON sessions (day);
 CREATE INDEX IF NOT EXISTS sessions_open ON sessions (id) WHERE ended IS NULL;
 """
-Batch = Tuple[List[tuple], List[tuple]]
+Batch = Tuple[List[tuple], List[tuple], List[tuple]]
 
 
 def _day(ago: int = 0) -> str:
@@ -34,6 +36,7 @@ class History:
     def __init__(self, path: str, keep_days: int, log: Callable[[str], None], country: Callable[[str], str] = lambda ip: ""):
         self.path, self.keep_days, self.log, self.country = path, keep_days, log, country
         self.visits: Dict[Tuple[str, str, str], List[Any]] = {}  # 아직 쓰지 않은 것
+        self.hours: Dict[Tuple[str, str, int], int] = {}
         self.sessions: Dict[int, Dict[str, Any]] = {}
         self.pool = ThreadPoolExecutor(1, "history")  # DB는 이 스레드에서만 쓴다
         self.flushed_at = time.monotonic()
@@ -77,6 +80,10 @@ class History:
         elif item[2] != stamp:  # 같은 초에 온 요청은 한 번으로 센다
             item[0] += 1
             item[2] = stamp
+        else:
+            return
+        hour = (key[1], sub, now.hour)
+        self.hours[hour] = self.hours.get(hour, 0) + 1
 
     def start(self, sub: str, ip: str, proto: str, mapping: str, port: int) -> Dict[str, Any]:
         now = datetime.datetime.now().replace(microsecond=0)
@@ -95,11 +102,12 @@ class History:
     def _take(self) -> Batch:
         visits = [(*key, *value) for key, value in self.visits.items()]
         sessions = [tuple(rec.values()) for rec in self.sessions.values()]
-        self.visits, self.sessions = {}, {}
-        return visits, sessions
+        hours = [(*key, count) for key, count in self.hours.items()]
+        self.visits, self.sessions, self.hours = {}, {}, {}
+        return visits, sessions, hours
 
     def _write(self, batch: Batch) -> None:
-        visits, sessions = batch
+        visits, sessions, hours = batch
         if not visits and not sessions:
             return
         try:
@@ -107,6 +115,8 @@ class History:
                 self.db.executemany(
                     "INSERT INTO visits VALUES (?,?,?,?,?,?) ON CONFLICT (sub, day, ip) DO UPDATE SET "
                     "count = count + excluded.count, last = excluded.last", visits)
+                self.db.executemany("INSERT INTO hours VALUES (?,?,?,?) ON CONFLICT (day, sub, hour) DO UPDATE SET "
+                                    "count = count + excluded.count", hours)
                 self.db.executemany("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?)", sessions)
                 keys = {(s[1], s[3], s[2]) for s in sessions}
                 self.db.executemany(
@@ -130,7 +140,7 @@ class History:
         def run() -> None:
             try:
                 with self.db:
-                    for table in ("visits", "sessions"):
+                    for table in ("visits", "sessions", "hours"):
                         self.db.execute(f"DELETE FROM {table} WHERE day < ?", (_day(self.keep_days),))
             except sqlite3.Error as exc:
                 self.log(f"HISTORY cannot prune: {exc}")
@@ -208,6 +218,38 @@ class History:
                                    "ORDER BY count DESC, last DESC, ip, sub LIMIT ? OFFSET ?",
                                    (day, *args, size, (at - 1) * size))
             return [dict(zip(("tunnel", "ip", "count", "first_seen", "last_seen"), row)) for row in rows], pages, at
+        return await self._read(query)
+
+    async def stats(self, sub: str, days: int, top: int) -> Dict[str, Any]:
+        """최근 며칠의 합계, 날짜별·국가별·시간대별 수, 자주 온 IP. 비교할 기록이 모자라면 previous는 None."""
+        start, where, args = _day(days - 1), "sub = ?" if sub else "1", (sub,) if sub else ()
+
+        def query() -> Dict[str, Any]:
+            def run(sql: str, *values: Any) -> List[tuple]:
+                return self.db.execute(sql, values).fetchall()
+
+            before, oldest = _day(2 * days - 1), run("SELECT min(day) FROM visits")[0][0]
+            previous = None
+            if oldest and oldest <= before and 2 * days <= self.keep_days:
+                previous = dict(zip(("ips", "visits"), run(
+                    f"SELECT count(DISTINCT ip), coalesce(sum(count), 0) FROM visits WHERE day BETWEEN ? AND ? AND {where}",
+                    before, _day(days), *args)[0]))
+            by_day = run(f"SELECT day, count(DISTINCT ip), sum(count) FROM visits WHERE day >= ? AND {where} GROUP BY day",
+                         start, *args)
+            countries = run(f"SELECT country(ip) c, count(*) n FROM (SELECT DISTINCT ip FROM visits WHERE day >= ? "
+                            f"AND {where}) GROUP BY c ORDER BY n DESC, c", start, *args)
+            hours = dict(run(f"SELECT hour, sum(count) FROM hours WHERE day >= ? AND {where} GROUP BY hour", start, *args))
+            return {
+                "total": {"ips": sum(n for _, n in countries), "visits": sum(n for _, _, n in by_day)},
+                "previous": previous,
+                "days": {d: {"ips": ips, "visits": n} for d, ips, n in by_day},
+                "countries": [{"country": c, "ips": n} for c, n in countries],
+                "hours": [hours.get(h, 0) for h in range(24)],
+                "hours_since": run("SELECT min(day) FROM hours")[0][0],
+                "top": [dict(zip(("tunnel", "ip", "count", "last"), row)) for row in run(
+                    f"SELECT sub, ip, sum(count) n, max(day || ' ' || last) at FROM visits WHERE day >= ? AND {where} "
+                    "GROUP BY ip, sub ORDER BY n DESC, at DESC, ip LIMIT ?", start, *args, top)],
+            }
         return await self._read(query)
 
     async def sessions_of(self, sub: str, ip: str, days: int, limit: int) -> Tuple[List[Dict[str, Any]], int]:

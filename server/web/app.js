@@ -280,7 +280,7 @@ const dirty = form => { form.dataset.dirty = ''; };
 const clean = form => { delete form.dataset.dirty; };
 
 const NAV = [
-  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['history', L('접속 기록', 'History')], ['access', L('접근 정책', 'Access')],
+  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['stats', L('통계', 'Statistics')], ['history', L('접속 기록', 'History')], ['access', L('접근 정책', 'Access')],
   ['alerts', L('거부된 연결', 'Refused')], ['logs', L('로그', 'Logs')],
 ];
 let navKey = '';
@@ -302,7 +302,7 @@ function route() {
   const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   parts = []; tickers.clear(); logSinks.clear(); eventSinks.clear();
   if (watching) watch('');
-  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, history: historyPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
+  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, stats: statsPage, history: historyPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
   $('view').replaceChildren(...[page()].flat());
   renderNav();
 }
@@ -358,38 +358,44 @@ function liveChart(sub) {  // 최근 3분의 초당 전송량
   return box;
 }
 
-function usageChart(rows, limit) {
-  const H = 218, PAD = { l: 64, r: 12, t: 20, b: 24 };
+const countMax = v => { const p = 10 ** Math.floor(Math.log10(Math.max(1, v))); return [1, 2, 4, 6, 8, 10].map(m => m * p).find(m => m >= v && m % 2 === 0); };
+// 막대 차트. 송신과 수신을 쌓거나, count가 있으면 그 수 하나만 그린다
+function usageChart(rows, limit, { count, label = L('기간별 사용량', 'Usage by period'), ticks } = {}) {
+  const H = 218, PAD = { l: 64, r: 12, t: 20, b: 24 }, text = count || size;
   const box = h('div', { class: 'chart' });
   function draw(W) {
-    const max = niceMax(Math.max(limit || 0, ...rows.map(r => r.total)));
+    const max = (count ? countMax : niceMax)(Math.max(limit || 0, ...rows.map(r => r.total)));
     const y = v => PAD.t + (H - PAD.t - PAD.b) * (1 - v / max);
-    const slot = (W - PAD.l - PAD.r) / Math.max(rows.length, 7), width = Math.min(24, slot * .62);
-    const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, height: H, role: 'group', 'aria-label': L('기간별 사용량', 'Usage by period') });
+    const slot = (W - PAD.l - PAD.r) / Math.max(rows.length, 7), width = Math.min(24, Math.max(slot * .62, slot - 2));
+    const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, height: H, role: 'group', 'aria-label': label });
     for (const f of [0, .5, 1]) svg.append(s('line', { class: f ? 'grid' : 'base', x1: PAD.l, x2: W - PAD.r, y1: y(max * f), y2: y(max * f) }),
-      s('text', { x: PAD.l - 8, y: y(max * f) + 4, 'text-anchor': 'end' }, f ? size(max * f) : '0'));
+      s('text', { x: PAD.l - 8, y: y(max * f) + 4, 'text-anchor': 'end' }, f ? count ? (max * f).toLocaleString(locale) : size(max * f) : '0'));
     const every = Math.ceil(rows.length / Math.max(2, Math.floor(W / 90)));
     rows.forEach((r, i) => {
       const cx = PAD.l + slot * (i + .5), left = cx - width / 2;
       const top = (v0, v1, k) => { // 아래는 기준선에 붙이고 위쪽만 둥글게
-        const y0 = y(v0) - (v0 ? 2 : 0), y1 = y(v0 + v1), round = Math.min(4, Math.max(0, y0 - y1));
+        const y0 = y(v0) - (v0 ? 2 : 0), y1 = y(v0 + v1), round = Math.min(4, width / 2, Math.max(0, y0 - y1));
         if (!v1 || y0 <= y1) return null;
         const rr = k === 'rx' || !r.rx ? round : 0;
         return s('path', { class: 'bar ' + k, d: `M${left},${y0}V${y1 + rr}Q${left},${y1} ${left + rr},${y1}H${left + width - rr}Q${left + width},${y1} ${left + width},${y1 + rr}V${y0}Z` });
       };
-      const label = `${r.key}: ${size(r.total)} (${L('송신', 'sent')} ${size(r.tx)}, ${L('수신', 'received')} ${size(r.rx)})`;
-      const hit = s('rect', { class: 'hit', x: cx - slot / 2, y: PAD.t, width: slot, height: H - PAD.t - PAD.b, tabindex: 0, role: 'img', 'aria-label': label });
+      const label = `${r.key}: ${text(r.total)}` + (count ? '' : ` (${L('송신', 'sent')} ${size(r.tx)}, ${L('수신', 'received')} ${size(r.rx)})`);
+      const hit = s('rect', { class: 'hit', x: cx - slot / 2, y: PAD.t, width: slot, height: H - PAD.t - PAD.b, tabindex: i === rows.length - 1 ? 0 : -1, role: 'img', 'aria-label': label });
       const show = () => {
-        const tip = h('div', { class: 'tip' }, h('span', { class: 'muted' }, r.key), h('div', {}, h('b', {}, size(r.total)), h('span', { class: 'muted' }, L('합계', 'total'))),
-          ['tx', 'rx'].map(k => h('div', {}, h('i', { class: k }), h('b', {}, size(r[k])), h('span', { class: 'muted' }, k === 'tx' ? L('송신', 'sent') : L('수신', 'received')))));
+        const tip = h('div', { class: 'tip' }, h('span', { class: 'muted' }, r.key), h('div', {}, h('b', {}, text(r.total)), !count && h('span', { class: 'muted' }, L('합계', 'total'))),
+          !count && ['tx', 'rx'].map(k => h('div', {}, h('i', { class: k }), h('b', {}, size(r[k])), h('span', { class: 'muted' }, k === 'tx' ? L('송신', 'sent') : L('수신', 'received')))));
         tip.style[cx > W / 2 ? 'right' : 'left'] = (cx > W / 2 ? W - cx + slot / 2 : cx + slot / 2) + 'px';
         hide(); box.append(tip);
       };
       const hide = () => box.querySelector('.tip')?.remove();
       hit.addEventListener('pointerenter', show); hit.addEventListener('pointerleave', hide);
       hit.addEventListener('focus', show); hit.addEventListener('blur', hide);
+      hit.addEventListener('keydown', e => {  // 탭 키로는 한 번만 들르고, 막대 사이는 화살표로 옮긴다
+        const all = [...svg.querySelectorAll('.hit')], to = all[i + ({ ArrowLeft: -1, ArrowRight: 1 }[e.key] || NaN)];
+        if (to) { e.preventDefault(); hit.setAttribute('tabindex', -1); to.setAttribute('tabindex', 0); to.focus(); }
+      });
       svg.append(...[top(0, r.tx, 'tx'), top(r.tx, r.rx, 'rx')].filter(Boolean), hit);
-      if ((rows.length - 1 - i) % every === 0) svg.append(s('text', { x: cx, y: H - 6, 'text-anchor': 'middle' }, r.key.length > 7 ? r.key.slice(5) : r.key));
+      if (ticks ? ticks.includes(i) : (rows.length - 1 - i) % every === 0) svg.append(s('text', cx + 26 > W ? { x: W, y: H - 6, 'text-anchor': 'end' } : { x: cx, y: H - 6, 'text-anchor': 'middle' }, r.key.length > 7 && !r.key.includes(' ') ? r.key.slice(5) : r.key));
     });
     if (limit) svg.append(s('line', { class: 'limit', x1: PAD.l, x2: W - PAD.r, y1: y(limit), y2: y(limit) }),
       s('text', { x: W - PAD.r, y: y(limit) - 5, 'text-anchor': 'end' }, L(`한도 ${size(limit)}`, `Limit ${size(limit)}`)));
@@ -1321,6 +1327,57 @@ function usersPage() {
       users.map(u => ({ cells: [h('strong', { class: 'break' }, u.name), when(u.created_at * 1000), last(u.last_login), menu([[L('비밀번호 바꾸기', 'Change password'), () => change(u)], [L('삭제', 'Delete'), () => removeUser(u), true]])] }))) : empty(L('아직 사용자가 없습니다', 'No users yet')))),
     live(d => d.access.tokens, tokens => panel(L('서비스 토큰', 'Service tokens'), null, button(L('토큰 만들기', 'Create token'), addToken), tokens.length ? table([{ label: L('이름', 'Name') }, { label: 'ID' }, { label: L('마지막 사용', 'Last used') }, { label: '', end: true }],
       tokens.map(t => ({ cells: [h('strong', {}, t.name), h('span', { class: 'mono break' }, t.id), last(t.last_used), button(L('삭제', 'Delete'), () => removeToken(t), 'plain danger')] }))) : empty(L('아직 토큰이 없습니다', 'No tokens yet'))))];
+}
+
+/* ===== 통계 ===== */
+function statsPage() {
+  let days = 30, tunnel = '', view = null, asked = 0;
+  const num = n => n.toLocaleString(locale), ips = n => L(`${num(n)}개`, num(n)), visits = n => L(`${num(n)}회`, num(n));
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': L('기간', 'Period') }), out = h('div', { class: 'stats' });
+  const say = text => new Date(text + 'T00:00:00Z').toLocaleDateString(locale, { month: KO ? 'long' : 'short', day: 'numeric', timeZone: 'UTC' });
+  const lastSeen = at => { const [day, time] = at.split(' '), ago = Math.round((new Date(view.today) - new Date(day)) / 864e5);
+    return ago > 1 ? say(day) : `${ago ? L('어제', 'Yesterday') : L('오늘', 'Today')} ${time.slice(0, 5)}`; };
+  function change(key) {
+    const before = view.previous[key], now = view.total[key];
+    if (!before) return null;
+    const p = Math.round((now / before - 1) * 100);
+    return h('small', {}, p ? L(`이전 ${days}일보다 ${num(Math.abs(p))}% ${p > 0 ? '많음' : '적음'}`, `${num(Math.abs(p))}% ${p > 0 ? 'more' : 'less'} than the previous ${days} days`) : L(`이전 ${days}일과 같음`, `Same as the previous ${days} days`));
+  }
+  const figure = (label, key, text) => h('div', {}, h('dt', {}, label), h('dd', {}, text(view.total[key]), change(key)));
+  function ranks(items, rest) {  // 여섯 줄이 넘으면 나머지는 하나로 모은다
+    const rows = items.length > 6 ? [...items.slice(0, 5), rest(items.slice(5))] : items, most = Math.max(...rows.map(r => r.value));
+    return h('ul', { class: 'ranks' }, rows.map(r => h('li', {}, h('span', { class: 'break' }, r.name), h('span', { class: 'bar', 'aria-hidden': 'true' }, h('i', { style: `width:${r.value / most * 100}%` })), h('span', { class: 'num' }, r.text))));
+  }
+  const sum = (list, key) => list.reduce((n, x) => n + x[key], 0), card = (title, note, wide, ...rest) => h('section', { class: 'panel' + (wide ? ' wide' : '') }, h('header', {}, h('h2', {}, title), note), ...rest);
+  function draw() {
+    const v = view, name = id => findTunnel(id)?.name || L('삭제된 터널', 'Deleted tunnel'), none = () => empty(L('접속 기록이 없습니다', 'No visitors'));
+    const reload = async done => { if (await done) load(); };
+    seg.replaceChildren(...[7, 30, 90].filter(n => n === 7 || n <= v.keep_days).map(n => h('button', { type: 'button', 'aria-pressed': String(n === days), onclick: async () => { days = n; await load(); seg.querySelector('[aria-pressed="true"]').focus(); } }, L(`${n}일`, `${n} days`))));
+    const since = v.hours_since && v.hours_since > v.days[0].date;
+    out.replaceChildren(
+      h('section', { class: 'panel wide' }, h('dl', { class: 'figures flat' }, figure(L('접속한 IP', 'Addresses'), 'ips', ips), figure(L('접속 횟수', 'Visits'), 'visits', visits), figure(L('송신', 'Sent'), 'tx', size), figure(L('수신', 'Received'), 'rx', size))),
+      card(L('날짜별 접속 IP', 'Addresses per day'), null, true, body(usageChart(v.days.map(d => ({ key: say(d.date), tx: d.ips, rx: 0, total: d.ips })), 0, { count: n => L(`IP ${num(n)}개`, `${num(n)} addresses`), label: L('날짜별 접속 IP 수', 'Addresses per day') }))),
+      card(L('날짜별 사용량', 'Usage per day'), legend(), true, body(usageChart(v.days.map(d => ({ key: say(d.date), tx: d.tx, rx: d.rx, total: d.tx + d.rx })), 0, { label: L('날짜별 사용량', 'Usage per day') }))),
+      card(L('국가별 접속 IP', 'Addresses by country'), null, !!tunnel, v.countries.length ? ranks(v.countries.map(c => ({ name: country(c.country), value: c.ips, text: ips(c.ips) })), more => ({ name: L(`그 밖의 ${more.length}개국`, `${more.length} more`), value: sum(more, 'value'), text: ips(sum(more, 'value')) })) : none()),
+      ...tunnel ? [] : [card(L('터널별 사용량', 'Usage by tunnel'), null, false, v.tunnels.length ? ranks(v.tunnels.map(t => ({ name: name(t.tunnel), value: t.total, text: size(t.total) })), more => ({ name: L(`그 밖의 ${more.length}개`, `${more.length} more`), value: sum(more, 'value'), text: size(sum(more, 'value')) })) : empty(L('아직 기록된 사용량이 없습니다', 'No usage recorded yet')))],
+      card(L('시간대별 접속', 'Visits by hour'), since && h('span', { class: 'muted' }, L(`${say(v.hours_since)}부터`, `Since ${say(v.hours_since)}`)), true, body(usageChart(v.hours.map((n, i) => ({ key: L(`${i}시`, `${i}:00`), tx: n, rx: 0, total: n })), 0, { count: n => L(`접속 ${num(n)}회`, `${num(n)} visits`), label: L('시간대별 접속 횟수', 'Visits by hour of day'), ticks: [0, 6, 12, 18, 23] }))),
+      card(L('자주 온 IP', 'Most frequent addresses'), null, true, v.top.length ? table([{ label: 'IP' }, { label: L('국가', 'Country') }, { label: L('터널', 'Tunnel') }, { label: L('횟수', 'Visits'), end: true, num: true }, { label: L('마지막 접속', 'Last visit') }, { label: '', end: true }],
+        v.top.map(x => ({ cells: [ipText(x.ip), country(x.country), findTunnel(x.tunnel) ? h('a', { class: 'break', href: tunnelUrl(x.tunnel, 'visitors') }, name(x.tunnel)) : h('span', { class: 'muted' }, name(x.tunnel)), num(x.count), lastSeen(x.last),
+          findTunnel(x.tunnel) && (x.blocked ? button(L('차단 해제', 'Unblock'), () => reload(unblockIp(x.ip, x.tunnel)), 'plain') : button(L('차단', 'Block'), () => reload(blockIp(x.ip, x.tunnel, name(x.tunnel))), 'plain danger'))] }))) : none()));
+  }
+  async function load() {
+    const turn = ++asked, r = await api('/api/admin/stats?' + new URLSearchParams({ days, tunnel }));
+    if (turn !== asked) return;
+    if (!r.ok) return toast(explain(r), true);
+    view = r; draw();
+  }
+  const pick = h('select', { 'aria-label': L('터널', 'Tunnel'), onchange: () => { tunnel = pick.value; load(); } }, h('option', { value: '' }, L('모든 터널', 'All tunnels')), state.snap.tunnels.map(t => h('option', { value: t.id }, t.name)));
+  load();
+  parts.push({ at: Date.now(), update() {  // 보고 있는 동안 1분마다 다시 읽는다
+    if (Date.now() - this.at < 60000 || document.hidden || out.contains(document.activeElement) || out.querySelector('.tip')) return;
+    this.at = Date.now(); load();
+  } });
+  return [h('div', { class: 'head' }, h('h1', {}, L('통계', 'Statistics'))), h('div', { class: 'filters' }, pick, seg), out];
 }
 
 /* ===== 접속 기록 캘린더 ===== */

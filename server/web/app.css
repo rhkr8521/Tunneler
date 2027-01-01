@@ -116,7 +116,9 @@ tbody tr.link:hover { background: var(--hover); }
 tr.link a { color: inherit; font-weight: 600; text-decoration: none; }
 tr.link a:hover { text-decoration: underline; }
 .tools { display: inline-flex; gap: .1rem; }
-.empty { padding: 1.5rem 1.15rem 1.9rem; color: var(--muted); text-align: center; }
+.empty { padding: 1.75rem 1.15rem; color: var(--muted); text-align: center; }
+/* 제목 줄과 나누어, 남은 칸의 한가운데에 오게 한다 */
+.panel > header ~ .empty, .panel > header ~ :not(.body) > .empty, .pad:has(> .adder) + div .empty { border-top: 1px solid var(--line); }
 .empty pre { text-align: left; }
 .empty strong { color: var(--text); display: block; font-weight: 600; }
 .empty pre { margin: .8rem 0 0; }
@@ -278,6 +280,20 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .side-body > * + * { margin-top: 1.25rem; }
 .side-body > :empty { display: none; }
 
+/* 통계 */
+.filters .seg { margin-left: auto; align-self: center; }
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; }
+.stats > .wide { grid-column: 1 / -1; }
+.stats .panel { border-color: var(--line-strong); margin: 0; overflow: hidden; }
+.stats .panel > header { border-bottom: 1px solid var(--line); }
+.stats .panel th, .stats .panel .empty { border-top: 0; }
+.stats .figures { background: none; border: 0; }
+.stats .figures small { display: block; margin: 0; font-size: .84rem; font-weight: 400; white-space: normal; }
+.ranks { list-style: none; margin: 0; padding: 1rem 1.15rem 1.15rem; display: grid; gap: .55rem; font-size: .93rem; }
+.ranks li { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr) 4.5rem; gap: .8rem; align-items: center; }
+.ranks .num { text-align: right; }
+.ranks i { display: block; height: 12px; min-width: 2px; background: var(--tx); border-radius: 0 4px 4px 0; }
+
 /* 접속 기록 캘린더 */
 .filters { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: 1.25rem; }
 .filters select { width: 12rem; }
@@ -285,7 +301,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .calendar { display: grid; grid-template-columns: minmax(0, 29rem) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
 .calendar .panel { border-color: var(--line-strong); margin: 0; overflow: hidden; }
 .calendar .panel > header { border-bottom: 1px solid var(--line); min-height: 3.6rem; }
-.calendar .panel th { border-top: 0; }
+.calendar .panel th, .calendar .panel .empty { border-top: 0; }
 .month-nav { display: flex; align-items: center; gap: .4rem; }
 .month-nav strong { min-width: 8rem; text-align: center; }
 .month-nav .btn { font-size: 1.2rem; line-height: 1; }
@@ -311,7 +327,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .login-box .code { font-family: var(--mono); letter-spacing: .2em; }
 .login-box input { padding: .6rem .7rem; font-size: 1rem; }
 
-@media (max-width: 1080px) {
+@media (max-width: 1160px) {
   .top { flex-wrap: wrap; gap: 0 1rem; padding: 0 1rem; }
   .top > .brand { min-height: 50px; }
   #nav { order: 3; width: calc(100% + 2rem); margin: 0 -1rem; padding: 0 .4rem; min-height: 42px; border-top: 1px solid var(--line); }
@@ -319,7 +335,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 }
 @media (max-width: 900px) {
   main { padding: 1.25rem 1rem 2.5rem; }
-  .side { grid-template-columns: minmax(0, 1fr); }
+  .side, .stats { grid-template-columns: minmax(0, 1fr); }
   .foot { padding-inline: 1rem; }
   .figures { grid-template-columns: 1fr 1fr; }
   .figures > div:nth-child(odd) { border-left: 0; }
@@ -353,7 +369,8 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
   table.fold td:first-child .ports { justify-content: flex-start; }
   table.fold .tools { justify-content: flex-end; }
   .panel .actions input[type="search"] { flex: 1; }
-  .filters > * { width: 100% !important; }
+  .filters > :not(.seg) { width: 100%; }
+  .filters .seg { margin-left: 0; }
   .weekdays, .month { gap: .25rem; padding-inline: .8rem; }
   .month button { height: 3rem; padding: .2rem .3rem; }
 }

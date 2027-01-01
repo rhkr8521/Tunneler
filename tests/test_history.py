@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+from aiohttp import web
 from conftest import AUTH
 from history import MAX_SESSIONS_PER_DAY, History, _day
 
@@ -116,5 +117,70 @@ def test_history_page_over_http(run):
         await env.admin(f"/api/managed/{tid}", {}, "DELETE")
         assert (await get())["items"][0]["tunnel"] == tid
         async with env.http.get(f"{env.url}/api/admin/history") as r:
+            assert r.status == 401
+    run(body)
+
+
+def test_statistics_add_up_and_compare_only_full_periods(tmp_path):
+    async def body():
+        db = History(str(tmp_path / "h.db"), 90, print, {"1.1.1.1": "AU", "2.2.2.2": "FR", "3.3.3.3": "FR"}.get)
+        for key, count in {("a", 0, "1.1.1.1"): 5, ("b", 0, "1.1.1.1"): 2, ("a", 6, "2.2.2.2"): 9,
+                           ("a", 7, "3.3.3.3"): 4, ("a", 13, "3.3.3.3"): 1}.items():
+            db.visits[(key[0], _day(key[1]), key[2])] = [count, "08:00:00", "09:00:00"]
+        data = await db.stats("", 7, 10)
+        # 같은 IP가 터널 두 곳에 와도 한 명으로 세고, 7일 전은 이전 기간이다
+        assert data["total"] == {"ips": 2, "visits": 16} and data["previous"] == {"ips": 1, "visits": 5}
+        assert data["days"] == {_day(): {"ips": 1, "visits": 7}, _day(6): {"ips": 1, "visits": 9}}
+        assert data["countries"] == [{"country": "AU", "ips": 1}, {"country": "FR", "ips": 1}]
+        assert [(t["tunnel"], t["count"], t["last"]) for t in data["top"]] == [
+            ("a", 9, _day(6) + " 09:00:00"), ("a", 5, _day() + " 09:00:00"), ("b", 2, _day() + " 09:00:00")]
+        assert (await db.stats("b", 7, 10))["total"] == {"ips": 1, "visits": 2}
+        assert (await db.stats("", 30, 10))["previous"] is None  # 그만큼 오래된 기록이 없다
+        assert data["hours"] == [0] * 24 and data["hours_since"] is None
+        db.visits = {}
+        for _ in range(2):
+            db.seen("a", "1.1.1.1")  # 같은 초에 온 요청은 시간대별로도 한 번
+        data = await db.stats("a", 7, 10)
+        assert sum(data["hours"]) in (1, 2) and data["hours_since"] == _day() and data["total"]["visits"] == 18 + sum(data["hours"]) - 4
+        db.hours[(_day(91), "a", 3)] = 5
+        db.seen("a", "1.1.1.1")
+        await db.stats("", 7, 1)
+        await db.prune()
+        assert db.db.execute("SELECT min(day) FROM hours").fetchone()[0] == _day()
+        db.close()
+    asyncio.run(body())
+
+
+def test_statistics_over_http(run):
+    async def page(request):
+        return web.Response(text="x" * 5000)
+
+    async def body(env):
+        await env.server()
+        base = await env.app(web.get("/", page))
+        tid, token = await env.create("홈")
+        await env.route(tid, type="http", hostname="h.example.com", service=base, path="")
+        await env.connect(token)
+        async with env.visit("GET", "/", host="h.example.com", ip="203.0.113.10") as r:
+            assert r.status == 200
+
+        async def get(query="", want=200):
+            async with env.http.get(f"{env.url}/api/admin/stats{query}", auth=AUTH) as r:
+                assert r.status == want
+                return await r.json()
+        for _ in range(50):  # 사용량은 잠시 모았다가 더한다
+            data = await get("?days=7")
+            if data["total"]["tx"]:
+                break
+            await asyncio.sleep(.1)
+        assert len(data["days"]) == 7 and data["days"][-1]["date"] == data["today"] and data["days"][-1]["ips"] == 1
+        assert data["total"]["tx"] == data["days"][-1]["tx"] > 0 and data["previous"] == {}
+        assert data["tunnels"] == [{"tunnel": tid, "total": data["total"]["tx"] + data["total"]["rx"]}]
+        assert (data["top"][0]["ip"], data["top"][0]["blocked"]) == ("203.0.113.10", False) and sum(data["hours"]) == 1
+        other = await get("?tunnel=nope")
+        assert len(other["days"]) == 30 and other["total"] == {"ips": 0, "visits": 0, "tx": 0, "rx": 0} and other["tunnels"] == []
+        await env.admin(f"/api/managed/{tid}", {}, "DELETE")
+        assert (await get())["tunnels"] == []  # 지운 터널은 사용량도 지워진다
+        async with env.http.get(f"{env.url}/api/admin/stats") as r:
             assert r.status == 401
     run(body)
