@@ -1003,7 +1003,7 @@ function blockList(sub) {  // 차단 추가 양식과 목록. sub가 없으면 �
     const r = await add(lines(ip.value), note.value);
     if (!r.ok) return toast(explain(r), true);
     toast(added(r), r.blocks_me); ip.value = note.value = ''; ip.focus();
-  } }, ip, note, h('button', { class: 'btn primary', type: 'submit' }, L('차단 추가', 'Block')), button(L('여러 개 붙여넣기', 'Paste a list'), () => {
+  } }, ip, note, button(L('여러 개 붙여넣기', 'Paste a list'), () => {
     const area = h('textarea', { spellcheck: 'false', placeholder: '203.0.113.7\n198.51.100.0/24', required: true }), text = h('input', { maxlength: 200 });
     formDialog(L('여러 IP 차단', 'Block several addresses'), [field(L('IP 또는 대역', 'Addresses or ranges'), area, L('한 줄에 하나씩', 'One per line')), field(L('메모 (선택)', 'Note (optional)'), text)], L('차단 추가', 'Block'), async () => {
       const r = await add(lines(area.value), text.value);
@@ -1011,7 +1011,7 @@ function blockList(sub) {  // 차단 추가 양식과 목록. sub가 없으면 �
       return r;
     });
     area.focus();
-  }));
+  }), h('button', { class: 'btn primary', type: 'submit' }, L('차단 추가', 'Block')));
   const edit = b => {
     const text = h('input', { value: b.note, maxlength: 200 });
     formDialog(L(`${b.ip} 메모`, `Note for ${b.ip}`), field(L('메모', 'Note'), text), L('저장', 'Save'), () => api(blockUrl('note', sub), { ips: [b.ip], note: text.value }));
@@ -1070,7 +1070,7 @@ function scheduleEditor({ title, note, read, url, wrap = panel }) {
       h('div', { class: 'days', role: 'group', 'aria-label': L('요일', 'Days') }, DAYS.map(([key, label]) => h('button', { type: 'button', 'aria-pressed': String(r.days.has(key)), onclick: () => { r.days.has(key) ? r.days.delete(key) : r.days.add(key); dirty(root); draw(); } }, label))),
       h('div', { class: 'time' }, h('input', { type: 'time', value: r.start, 'aria-label': L('시작', 'From'), oninput: e => { r.start = e.target.value; dirty(root); hint(); } }), '~',
         h('input', { type: 'time', value: r.end, 'aria-label': L('끝', 'To'), oninput: e => { r.end = e.target.value; dirty(root); hint(); } }), r.hint = h('span', { class: 'muted small' })),
-      button(L('삭제', 'Remove'), () => { rules.splice(i, 1); dirty(root); draw(); }, 'plain danger'))) : [h('p', { class: 'muted' }, L('시간 제한 없음', 'No time limit'))]));
+      button(L('삭제', 'Remove'), () => { rules.splice(i, 1); dirty(root); draw(); }, 'plain danger'))) : [empty(L('시간 제한 없음', 'No time limit'))]));
     hint();
     foot.replaceChildren(button(L('시간대 추가', 'Add hours'), () => { rules.push({ days: new Set(KEYS.slice(0, 5)), start: '09:00', end: '18:00' }); dirty(root); draw(); }),
       busy(L('저장', 'Save'), save, 'primary'));
@@ -1100,7 +1100,7 @@ function countryEditor(sub, wrap = panel) {  // sub가 없으면 모든 터널�
   const radios = MODES.map(([value, label]) => [value, h('input', { type: 'radio', name: 'country-mode', onchange: () => { mode = value; draw(); } }), label]);
   const chips = h('div', { class: 'chips' }), list = h('div', { class: 'countries', role: 'group', 'aria-label': L('국가', 'Countries') }), note = h('p', { class: 'muted small' });
   const search = h('input', { type: 'search', placeholder: L('국가 검색', 'Search countries'), 'aria-label': L('국가 검색', 'Search countries'), oninput: e => { e.stopPropagation(); filter(); }, onkeydown: e => { if (e.key === 'Enter') e.preventDefault(); } });
-  const none = h('p', { class: 'muted small', hidden: true }, L('검색 결과가 없습니다', 'No matches'));
+  const none = h('p', { class: 'muted small centered', hidden: true }, L('검색 결과가 없습니다', 'No matches'));
   const area = h('div', { class: 'stack' }, chips, search, list, none);
   const filter = () => { const q = search.value.trim().toLowerCase(); items.forEach(i => { i.row.hidden = !!q && !i.words.includes(q); }); none.hidden = !items.length || items.some(i => !i.row.hidden); };
   const pick = (code, on) => { on ? chosen.add(code) : chosen.delete(code); dirty(form); draw(); };
@@ -1167,15 +1167,14 @@ function turnPage() {
     h('p', { class: 'muted small' }, L('호출 예시', 'Example call')), command(example(r.id, r.token))),
   close => button(L('저장했습니다', 'I saved it'), close, 'primary'), true);
   return [
-    h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', {}, L('TURN 서버', 'TURN server')), live(d => status(d.turn), ([tone, label]) => h('span', { class: 'tag ' + tone }, label)))),
-    live(d => d.turn.running, on => on && button(L('키 만들기', 'Create key'), addKey, 'primary'))),
+    h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', {}, L('TURN 서버', 'TURN server')), live(d => status(d.turn), ([tone, label]) => h('span', { class: 'tag ' + tone }, label))))),
     live(d => [d.turn.enabled, d.turn.running, d.turn.error, d.turn.conflict], ([enabled, running, error, conflict]) => !running && panel(enabled ? L('TURN 서버가 멈춰 있습니다', 'The TURN server is stopped') : L('TURN 서버 켜기', 'Turn on the TURN server'),
       enabled ? error === 'port_in_use' ? L(`다른 프로그램이 ${conflict} 포트를 쓰고 있습니다. 서버에서 실행하면 빈 포트로 바꿉니다.`, `Another program is using ${conflict}. Run this on the server to switch to a free port.`) : why[error] || error : L('서버에서 실행하세요.', 'Run this on the server.'), null, body(command('sudo tunneler-server turn enable')))),
     live(d => { const t = d.turn; return t.running && [t.host, t.port, t.tls_port, t.relay, t.external_ip, t.private_only, t.sessions]; }, v => v && panel(L('접속 정보', 'Connection details'), null, button(L('이 브라우저에서 시험', 'Test from this browser'), () => turnTest(test)), body(
       v[5] && h('p', { class: 'note warn', style: 'margin-bottom:1rem' }, L(`이 서버의 공인 IP를 알 수 없어 인터넷에서는 중계되지 않을 수 있습니다(지금 주소 ${v[4]}). 서버에서 sudo tunneler-server turn enable --external-ip 공인IP 를 실행하세요.`, `The public IP of this server is unknown, so relaying may not work over the internet (current address ${v[4]}). Run sudo tunneler-server turn enable --external-ip YOUR_IP on the server.`)),
       h('dl', { class: 'details' }, fact(L('주소', 'Address'), h('span', { class: 'mono' }, v[0])), fact(L('UDP, TCP 포트', 'UDP and TCP port'), v[1]), fact(L('TLS 포트', 'TLS port'), v[2] || h('span', { class: 'muted' }, L('인증서가 없어 꺼져 있습니다. 서버에서 sudo tunneler-server turn enable 을 다시 실행하면 연결합니다.', 'Off, because there is no certificate. Run sudo tunneler-server turn enable on the server again to connect it.'))),
         fact(L('중계 포트', 'Relay ports'), `UDP ${v[3].join('-')}`), fact(L('지금 열린 중계', 'Open relays'), v[6])), test))),
-    live(d => d.turn.keys, keys => keys.length || state.snap.turn.running ? panel(L('키', 'Keys'), null, null, keys.length ? table([{ label: L('이름', 'Name') }, { label: L('키 ID', 'Key ID') }, { label: L('열린 중계', 'Open relays'), end: true, num: true }, { label: L('마지막 사용', 'Last used') }, { label: '', end: true }],
+    live(d => [d.turn.keys, d.turn.running], ([keys, running]) => keys.length || running ? panel(L('키', 'Keys'), null, running && button(L('키 만들기', 'Create key'), addKey, 'primary'), keys.length ? table([{ label: L('이름', 'Name') }, { label: L('키 ID', 'Key ID') }, { label: L('열린 중계', 'Open relays'), end: true, num: true }, { label: L('마지막 사용', 'Last used') }, { label: '', end: true }],
       keys.map(k => ({ attrs: { class: 'link', onclick: e => { if (!e.target.closest('a, button')) location.hash = '#/turn/' + k.id; } }, cells: [h('a', { href: '#/turn/' + k.id }, k.name), h('span', { class: 'mono break' }, k.id), k.sessions, k.last_used ? when(k.last_used * 1000) : h('span', { class: 'muted' }, L('사용한 적 없음', 'Never')),
         menu([[L('ID 복사', 'Copy ID'), () => copy(k.id)], [L('호출 예시', 'Example call'), () => dialog(L('호출 예시', 'Example call'), command(example(k.id)), close => button(L('닫기', 'Close'), close), true)], [L('삭제', 'Delete'), () => deleteTurnKey(k), true]])] }))) : empty(L('아직 키가 없습니다', 'No keys yet'))) : null),
     live(d => d.turn.enabled, on => on && turnLimits()),
@@ -1266,7 +1265,7 @@ function domainsPage() {
     live(d => [d.cloudflare.connected, d.cloudflare.zones, d.cloudflare.proxied, d.cloudflare.error, hosts(d), Object.values(d.https).includes('off')], ([on, zones, proxied, error, list, off]) => {
       if (!on) {
         const form = connectForm(), problem = h('p', { class: 'form-error', role: 'alert', hidden: true }), submit = h('button', { class: 'btn primary', type: 'submit' }, L('연결', 'Connect'));
-        return panel(L('Cloudflare 연결', 'Connect Cloudflare'), null, null, body(h('form', { class: 'stack narrow', onsubmit: async e => {
+        return panel(L('Cloudflare 연결', 'Connect Cloudflare'), null, null, body(h('form', { class: 'stack', onsubmit: async e => {
           e.preventDefault(); submit.disabled = true;
           const r = await send(form.token);
           submit.disabled = false; problem.hidden = r.ok;
@@ -1394,7 +1393,7 @@ function alertsPage() {
     live(d => d.registration_alerts, alerts => {
       if (alerts.length) store.set('alertSeen', alerts.at(-1).at);
       setTimeout(renderNav);
-      return h('section', { class: 'panel' }, alerts.length ? list.set(alerts.slice().reverse()) : h('div', { style: 'padding-top:1.1rem' }, empty(L('거부된 연결이 없습니다', 'Nothing has been refused'))));
+      return h('section', { class: 'panel' }, alerts.length ? list.set(alerts.slice().reverse()) : empty(L('거부된 연결이 없습니다', 'Nothing has been refused')));
     }),
   ];
 }
@@ -1412,7 +1411,7 @@ function logsPage() {
   const atEnd = () => box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   function draw() {
     const rows = (file ?? state.logs).filter(match);
-    box.replaceChildren(...(rows.length ? rows.map(line) : [h('span', { class: 'muted' }, filter.value ? L('일치하는 줄이 없습니다.', 'No matching lines.') : L('아직 로그가 없습니다.', 'Nothing logged yet.'))]));
+    box.replaceChildren(...(rows.length ? rows.map(line) : [h('p', { class: 'muted centered' }, filter.value ? L('일치하는 줄이 없습니다.', 'No matching lines.') : L('아직 로그가 없습니다.', 'Nothing logged yet.'))]));
     box.scrollTop = box.scrollHeight;
   }
   async function pick(name) {
