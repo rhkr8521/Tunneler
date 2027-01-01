@@ -69,6 +69,16 @@ jobs:
           if ($service.State -ne 'Running' -or $service.StartName -notmatch 'Local ?Service') { throw 'the service is not running' }
           if (-not (Select-String -Path "$env:ProgramData\Tunneler\client.log" -Pattern 'WARN' -Encoding UTF8)) { throw 'the client did not try to connect' }
           if (icacls "$env:ProgramData\Tunneler\client.env" | Select-String 'BUILTIN\\Users|Everyone') { throw 'the token is readable by other users' }
+          $token = Get-Content "$env:ProgramData\Tunneler\client.env" -Raw
+          $env:TUNNEL_TOKEN = ''
+          # 프로그램의 업데이트 버튼이 하는 그대로 덮어 설치한다. -Wait는 새로 연 창까지 기다리므로 쓰지 않는다
+          $update = Start-Process .\TunnelerSetup.exe -ArgumentList '/S', '/REOPEN' -PassThru
+          $null = $update.Handle
+          if (-not $update.WaitForExit(120000) -or $update.ExitCode) { throw "update: $($update.ExitCode)" }
+          Start-Sleep 5
+          if (-not (Get-Process Tunneler -ErrorAction SilentlyContinue)) { throw 'the window did not reopen' }
+          if ((Get-Service Tunneler).Status -ne 'Running') { throw 'the service did not restart after the update' }
+          if ((Get-Content "$env:ProgramData\Tunneler\client.env" -Raw) -ne $token) { throw 'the token changed' }
           Stop-Service Tunneler
           if (Select-String -Path "$env:ProgramData\Tunneler\client.log" -Pattern 'Traceback' -Encoding UTF8) { throw 'the service did not stop cleanly' }
           Start-Process "$env:ProgramFiles\Tunneler\uninstall.exe" -ArgumentList '/S', "_?=$env:ProgramFiles\Tunneler" -Wait

@@ -15,8 +15,10 @@ from tkinter import messagebox, ttk
 import win32service
 
 import manage
+import update
 
 KO = manage.korean()
+CHECK_SECONDS = 24 * 3600
 GREEN, AMBER, RED, GRAY, MUTED = "#1f6b47", "#b87c23", "#b3352c", "#98a69e", "#5a675f"
 
 
@@ -43,6 +45,17 @@ class App:
         self.unit = root.winfo_fpixels("1i") / 96
         self.box = ttk.Frame(root, padding=self.px(24))
         self.box.grid(sticky="nsew")
+        ttk.Separator(root).grid(sticky="ew")
+        self.foot = ttk.Frame(root, padding=(self.px(24), self.px(10)))
+        self.foot.grid(sticky="ew")
+        style.configure("Good.TLabel", foreground=GREEN, font=(family, 10, "bold"))
+        style.configure("New.TLabel", font=(family, 10, "bold"))
+        self.version, self.newest, self.percent, self.foot_shape = update.current(), "", 0, None
+        self.updating, self.failed = "", ""  # 받는 중이면 "download" 또는 "install", 실패했으면 그 이유
+        if update.unfinished():
+            self.newest, self.failed = update.unfinished(), "install"
+        update.clean()
+        self.look()
         self.tick()
 
     def px(self, size: int) -> int:
@@ -175,6 +188,75 @@ class App:
         if os.path.exists(manage.LOG_FILE):
             os.startfile(manage.LOG_FILE)
 
+    # ----- 업데이트 -----
+    def look(self) -> None:
+        """창을 연 동안 하루에 한 번 새 버전이 있는지 본다. 확인하지 못하면 버전만 보여 준다."""
+        def run() -> None:
+            with contextlib.suppress(update.UpdateError):
+                found = update.latest()
+                if not self.updating:
+                    self.newest = found
+        if update.parse(self.version) and not self.updating:
+            threading.Thread(target=run, daemon=True).start()
+        self.root.after(CHECK_SECONDS * 1000, self.look)
+
+    def start_update(self) -> None:
+        self.updating, self.failed, self.percent, version = "download", "", 0, self.newest
+
+        def run() -> None:
+            try:
+                path = update.download(version, lambda percent: setattr(self, "percent", percent))
+                self.updating = "install"
+                update.launch(path).wait()  # 잘되면 기다리는 동안 이 창이 닫힌다
+                self.failed, self.updating = "install", ""
+            except update.UpdateError as exc:
+                self.failed, self.updating = str(exc), ""
+            except OSError:
+                self.failed, self.updating = "install", ""
+        threading.Thread(target=run, daemon=True).start()
+        self.draw_foot()
+
+    def draw_foot(self) -> None:
+        if self.updating == "download" and self.foot_shape == "download":
+            self.bar["value"], self.share["text"] = self.percent, f"{self.percent}%"
+            return
+        newer = update.newer(self.newest, self.version)
+        shape = self.updating or (self.failed, self.newest, newer)
+        if shape == self.foot_shape:
+            return
+        self.foot_shape = shape
+        for child in self.foot.winfo_children():
+            child.destroy()
+        ttk.Frame(self.foot, height=self.px(34)).pack(side="left")  # 버튼이 없어도 높이를 그대로 둔다
+
+        def text(words: str, style: str = "Muted.TLabel") -> None:
+            ttk.Label(self.foot, text=words, style=style).pack(side="left", padx=(0, self.px(8)))
+
+        def action(words: str) -> None:
+            ttk.Button(self.foot, text=words, command=self.start_update).pack(side="right", ipadx=self.px(6), ipady=self.px(2))
+
+        if self.updating == "download":
+            text(L(f"{self.newest} 내려받는 중", f"Downloading {self.newest}"))
+            self.share = ttk.Label(self.foot, text="0%", style="Muted.TLabel", width=5, anchor="e")
+            self.share.pack(side="right")
+            self.bar = ttk.Progressbar(self.foot, maximum=100)
+            self.bar.pack(side="left", fill="x", expand=True)
+        elif self.updating:
+            text(L(f"{self.newest} 설치하는 중. 창이 다시 열립니다.", f"Installing {self.newest}. This window will reopen."))
+        elif self.failed:
+            action(L("다시 시도", "Try again"))
+            text({"network": L("내려받지 못했습니다. 인터넷 연결을 확인하세요.", "Could not download it. Check your internet connection."),
+                  "checksum": L("받은 파일이 공개된 파일과 달라 설치하지 않았습니다.", "The file did not match the published one, so it was not installed."),
+                  "install": L("새 버전을 설치하지 못했습니다.", "Could not install the new version.")}[self.failed], "Error.TLabel")
+        else:
+            if newer:
+                action(L("업데이트", "Update"))
+            text(L(f"버전 {self.version}", f"Version {self.version}"))
+            if newer:
+                text(L(f"새 버전 {self.newest}", f"New version {self.newest}"), "New.TLabel")
+            elif self.newest:
+                text(L("최신 버전", "Up to date"), "Good.TLabel")
+
     # ----- 상태 -----
     def refresh(self) -> None:
         if self.editing or (not self.busy and not manage.saved_token()):
@@ -198,7 +280,8 @@ class App:
     def tick(self) -> None:
         if not self.busy:
             self.refresh()
-        self.root.after(1000, self.tick)
+        self.draw_foot()
+        self.root.after(200 if self.updating else 1000, self.tick)
 
 
 def main() -> None:

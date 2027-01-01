@@ -97,6 +97,12 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .75; }
 .row { display: flex; gap: .6rem; align-items: end; flex-wrap: wrap; }
 .row > .field { flex: 1 1 9rem; }
 .form-error { color: var(--danger); font-size: .9rem; }
+.foot .btn { padding: 0 .2rem; min-height: 0; font-size: inherit; color: var(--accent); text-decoration: underline; }
+#version > * { margin-left: .35rem; }
+.btn.newver { border-color: var(--accent); color: var(--accent); background: none; font-size: .88rem; padding: .25rem .7rem; min-height: 0; }
+.btn.newver:hover { background: var(--hover); }
+dialog .details { grid-template-columns: max-content 1fr; gap: .35rem 1.5rem; }
+dialog .details dd { margin: 0; }
 .form-foot { display: flex; gap: .6rem; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
 .form-foot > .left { margin-right: auto; }
 .page-foot { display: flex; gap: .7rem; align-items: center; justify-content: flex-end; padding: .8rem 1.15rem; border-top: 1px solid var(--line); }
@@ -344,6 +350,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
   .figures dd { font-size: 1.3rem; }
 }
 @media (max-width: 640px) {
+  .btn.newver { display: none; }  /* 맨 아래에 같은 버튼이 있다 */
   .kinds { grid-template-columns: 1fr; }
   .event { grid-template-columns: auto auto 1fr; }
   .event > :nth-child(3) { grid-column: 1 / -1; grid-row: 2; }

@@ -57,7 +57,7 @@ Linux는 systemd를 쓰는 배포판이어야 합니다. Python 3.8 이상이 �
 
 **Windows 10 이상(64비트)**
 
-대시보드나 [설치 페이지](https://rhkr8521.github.io/Tunneler/)에서 `TunnelerSetup.exe`를 내려받아 실행하고, 열리는 창에 토큰을 붙여 넣습니다. 연결은 Windows 서비스가 맡으므로 창을 닫거나 로그아웃해도 유지됩니다. 상태 확인, 토큰 바꾸기, 중지는 시작 메뉴의 **Tunneler**에서 합니다. 설치 파일에 코드 서명이 없어 SmartScreen 경고가 나올 수 있습니다.
+대시보드나 [설치 페이지](https://rhkr8521.github.io/Tunneler/)에서 `TunnelerSetup.exe`를 내려받아 실행하고, 열리는 창에 토큰을 붙여 넣습니다. 연결은 Windows 서비스가 맡으므로 창을 닫거나 로그아웃해도 유지됩니다. 상태 확인, 토큰 바꾸기, 중지, 업데이트는 시작 메뉴의 **Tunneler**에서 합니다. 창을 열면 새 버전이 있는지 GitHub에서 확인하고, **업데이트**를 눌렀을 때만 설치합니다. 설치 파일에 코드 서명이 없어 SmartScreen 경고가 나올 수 있습니다.
 
 **Docker**
 
@@ -185,6 +185,16 @@ curl https://tunnel.example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-s
 
 `/metrics`에서 Prometheus 형식으로 읽습니다. 관리자 계정으로 Basic 인증을 사용합니다.
 
+## 업데이트
+
+대시보드 맨 아래에 지금 버전이 최신인지 나옵니다. 서버를 먼저 업데이트하고, 복제본 목록에 **업데이트 필요**가 붙은 컴퓨터를 업데이트하세요. 설정과 터널은 그대로 남고, 업데이트하는 동안 연결이 잠깐 끊깁니다.
+
+| 대상 | 방법 |
+|---|---|
+| 서버 | `sudo apt update && sudo apt install tunneler-server` |
+| Linux, macOS 클라이언트 | `sudo tunneler-client update` |
+| Windows 클라이언트 | 시작 메뉴의 **Tunneler**를 열고 **업데이트**를 누릅니다. 3.5.0 이하는 `TunnelerSetup.exe`를 다시 받아 설치합니다. |
+
 ## 서버 설정 바꾸기
 
 설치할 때 입력한 도메인, 비밀번호, 포트 범위를 바꿉니다. 터널과 접근 정책은 그대로 남습니다.
@@ -204,6 +214,7 @@ sudo tunneler-server setup
 | `REQUEST_TIMEOUT` | `60` | 로컬 웹 서버가 아무 데이터도 보내지 않을 때 기다리는 시간(초) |
 | `HISTORY_RETENTION_DAYS` | `90` | 접속 기록 보관 기간(일) |
 | `GEO_SOURCE` | | `off`로 두면 국가 데이터를 내려받지 않습니다. 국가 표시와 국가별 제한을 쓸 수 없습니다. |
+| `UPDATE_CHECK` | | `off`로 두면 새 버전이 있는지 확인하지 않습니다. 기본값은 하루에 한 번 GitHub에서 확인합니다. |
 
 ## 문제 해결
 

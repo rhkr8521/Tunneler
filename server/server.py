@@ -46,6 +46,7 @@ from cloudflare import Cloudflare, CloudflareError
 from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
 from turn import TurnError, TurnService
 from twofactor import TwoFactor
+from update import UpdateCheck
 
 APP_NAME = "tunneler-server"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2067,6 +2068,7 @@ class AdminFeed:
                 await self.ws.send_str(await self.queue.get())
 
 
+RELEASES = "https://github.com/rhkr8521/Tunneler/releases/"
 ADMIN_FEEDS: Set[AdminFeed] = set()
 WATCHED: Set[str] = set()
 BW_HISTORY: Deque[Dict[str, Any]] = deque(maxlen=180)
@@ -2089,7 +2091,7 @@ def broadcast_refresh() -> None:
 def snapshot() -> Dict[str, Any]:
     now = time.time()
     return {
-        "ok": True, "version": APP_VERSION, "base_domain": BASE_DOMAIN,
+        "ok": True, "version": APP_VERSION, "update": UPDATE.snapshot(), "base_domain": BASE_DOMAIN,
         "tcp_range": [TCP_START, TCP_END], "udp_range": [UDP_START, UDP_END],
         "admin_ip_allow": STATE["admin_ip_allow"], "access_schedules": STATE["access_schedules"],
         "bot_blocking": STATE["bot_blocking"],
@@ -2103,6 +2105,10 @@ def snapshot() -> Dict[str, Any]:
         "cloudflare": CLOUDFLARE.snapshot(),
         "tunnels": [managed_payload(t) for t in TUNNELS.values()],
     }
+
+
+UPDATE = UpdateCheck(APP_VERSION, os.getenv("RELEASES_URL", "") or RELEASES, os.getenv("UPDATE_CHECK", "").strip().lower() != "off",
+                     broadcast_refresh, lambda line: ring_log(line))
 
 
 def watch_tunnel(feed: AdminFeed, tunnel_id: str) -> None:
@@ -2156,6 +2162,10 @@ def load_page(name: str) -> str:
 PAGES = {name: load_page(name) for name in ("login.html", "dashboard.html", "access.html")}
 
 
+def admin_page(name: str) -> web.Response:
+    return web.Response(text=PAGES[name].replace("{{YEAR}}", str(datetime.date.today().year)), content_type="text/html")
+
+
 async def asset(request: web.Request) -> web.StreamResponse:
     name = request.match_info["name"]
     if name not in ("app.css", "app.js", "login.js", "favicon.svg"):
@@ -2201,7 +2211,6 @@ def client_archive() -> bytes:
 
 CLIENT_ARCHIVES = {"client.tar.gz": client_archive()} if CLIENT_FILES else {}
 WINDOWS_SETUP = os.path.join(DATA_DIR, "TunnelerSetup.exe")  # 인터넷이 막힌 곳에서는 여기에 직접 넣어 둔다
-RELEASES = "https://github.com/rhkr8521/Tunneler/releases/"
 
 
 async def windows_setup(request: web.Request) -> web.StreamResponse:
@@ -2235,12 +2244,12 @@ async def login_page(request: web.Request) -> web.Response:
         return error_response(request, "forbidden")
     if admin_session_valid(request):
         raise web.HTTPFound("/dashboard")
-    return web.Response(text=PAGES["login.html"], content_type="text/html")
+    return admin_page("login.html")
 
 
 @require_admin
 async def dashboard_page(request: web.Request) -> web.Response:
-    return web.Response(text=PAGES["dashboard.html"], content_type="text/html")
+    return admin_page("dashboard.html")
 
 
 async def api_login(request: web.Request) -> web.Response:
@@ -3791,6 +3800,7 @@ async def on_startup(app: web.Application) -> None:
     await TURN.start()
     await CLOUDFLARE.start()
     await GEO.start()
+    await UPDATE.start()
     app["ticker"] = asyncio.create_task(ticker())
     app["control"] = await start_control()
 
@@ -3801,7 +3811,7 @@ async def on_shutdown(app: web.Application) -> None:
         await app["control"].cleanup()
     for tunnel in list(TUNNELS.values()):
         tunnel.shutdown()
-    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
+    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), UPDATE.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
 
 
 async def on_cleanup(app: web.Application) -> None:
