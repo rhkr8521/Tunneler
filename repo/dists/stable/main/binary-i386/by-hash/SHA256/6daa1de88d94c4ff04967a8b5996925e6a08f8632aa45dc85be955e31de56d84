@@ -368,6 +368,46 @@ Description: Tunneler client for TCP, UDP and HTTP tunnels
  Runs as a systemd service. Hostnames and ports are managed in the server's
  dashboard.
 
+Package: tunneler-client
+Version: 4.0.0
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, curl, python3 (>= 3.8), python3-venv, ca-certificates, systemd, debconf (>= 0.5) | debconf-2.0
+Filename: pool/main/t/tunneler-client/tunneler-client_4.0.0_all.deb
+Size: 21536
+MD5sum: e235253a80729e7e78866ac664b5f1c5
+SHA1: 7d1144ab9b680390380f80693346f26b3d75d44b
+SHA256: db8e5307b849823cc3dfb658d6e14fbc3e689595578918542339e603cf0452e0
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Tunneler client for TCP, UDP and HTTP tunnels
+ Connects this computer to a Tunneler server and publishes local services, such
+ as SSH or a web app, without opening any port on the local network.
+ .
+ Runs as a systemd service. Hostnames and ports are managed in the server's
+ dashboard.
+
+Package: tunneler-client
+Version: 4.0.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, curl, python3 (>= 3.8), python3-venv, ca-certificates, systemd, debconf (>= 0.5) | debconf-2.0
+Filename: pool/main/t/tunneler-client/tunneler-client_4.0.1_all.deb
+Size: 21536
+MD5sum: 0de086a885399e63284a1cc32760df76
+SHA1: 842b4d54486b5667128f1b30db83a935d6c9d930
+SHA256: a24f507ad94838f765be1279fbe3eef8ec9008f10820a1c313e8c6686eb7c260
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Tunneler client for TCP, UDP and HTTP tunnels
+ Connects this computer to a Tunneler server and publishes local services, such
+ as SSH or a web app, without opening any port on the local network.
+ .
+ Runs as a systemd service. Hostnames and ports are managed in the server's
+ dashboard.
+
 Package: tunneler-server
 Version: 1.2.1
 Architecture: all
@@ -775,6 +815,52 @@ Size: 142380
 MD5sum: 56e027bf690269d24cf8be24f5dccf66
 SHA1: 6a701efb59acaf6f0575999de04aa664bda17abe
 SHA256: c90e8ddae0faeb82277dee93555ca1cf4156350988d4d1828e1b8189d4febc80
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Self-hosted TCP/UDP/HTTP tunnel server with a web dashboard
+ Publishes services that sit behind NAT or a firewall. Clients connect out to
+ this server over a WebSocket, and the server opens public ports and subdomains
+ for them.
+ .
+ The package sets up the systemd service, nginx and, optionally, HTTPS through
+ Let's Encrypt.
+
+Package: tunneler-server
+Version: 4.0.0
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, iproute2, debconf (>= 0.5) | debconf-2.0
+Recommends: python3-certbot-nginx, ufw | iptables-persistent | netfilter-persistent
+Suggests: coturn
+Filename: pool/main/t/tunneler-server/tunneler-server_4.0.0_all.deb
+Size: 167160
+MD5sum: 62bf7309aa595d3f3fe53afd02e4e5dd
+SHA1: 48a4ea19b8273965365d8d6cd093afcbefb452d7
+SHA256: 923b016e0018ad84912071fdf7a49e270c0ffcaf9ee67bbea9a8a4cc91a918c7
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Self-hosted TCP/UDP/HTTP tunnel server with a web dashboard
+ Publishes services that sit behind NAT or a firewall. Clients connect out to
+ this server over a WebSocket, and the server opens public ports and subdomains
+ for them.
+ .
+ The package sets up the systemd service, nginx and, optionally, HTTPS through
+ Let's Encrypt.
+
+Package: tunneler-server
+Version: 4.0.1
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, iproute2, debconf (>= 0.5) | debconf-2.0
+Recommends: python3-certbot-nginx, ufw | iptables-persistent | netfilter-persistent
+Suggests: coturn
+Filename: pool/main/t/tunneler-server/tunneler-server_4.0.1_all.deb
+Size: 168992
+MD5sum: de0fe10356a6d53b9fa8da2779c8b4ba
+SHA1: 18354e260fceb7a97caaa1afe9264975f1799bb3
+SHA256: 817d1b159da84585e7a5cf2a06409a8d45535b84c24b600047f3bff54b978016
 Section: net
 Priority: optional
 Homepage: https://github.com/rhkr8521/Tunneler
