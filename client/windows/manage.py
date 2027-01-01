@@ -56,8 +56,8 @@ def saved_token() -> str:
     return found.group() if found else ""
 
 
-def icacls(*args: str) -> None:
-    result = subprocess.run([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"), DATA, *args, "/Q"],
+def icacls(*args: str, path: str = DATA) -> None:
+    result = subprocess.run([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"), path, *args, "/Q"],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise OSError(f"icacls {' '.join(args)}: {result.returncode}")
@@ -70,6 +70,8 @@ def secure_data_dir() -> None:
         raise OSError(f"{DATA} is a link")
     icacls("/setowner", "*S-1-5-32-544", "/T", "/C")  # 다른 사용자가 미리 만들어 둔 폴더일 수 있다
     icacls("/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-19:(OI)(CI)M")
+    for name in os.listdir(DATA):  # 미리 만들어 둔 파일에는 그 사용자의 권한이 따로 남아 있을 수 있다
+        icacls("/reset", path=os.path.join(DATA, name))
 
 
 @contextlib.contextmanager
@@ -163,7 +165,9 @@ def connect(token: str) -> None:
     token = read_token(token)
     stop()
     secure_data_dir()
-    with open(ENV_FILE, "w", encoding="utf-8") as f:
+    with contextlib.suppress(FileNotFoundError):  # 다른 사용자가 이미 열어 둔 파일에 이어 쓰지 않는다
+        os.unlink(ENV_FILE)
+    with open(ENV_FILE, "x", encoding="utf-8") as f:
         f.write(f'TUNNEL_TOKEN="{token}"\n')
     register()
     start()

@@ -11,7 +11,7 @@
 
 | 필요한 것 | 내용 |
 |---|---|
-| 운영체제 | Ubuntu 20.04+ (24.04 권장), Debian 12+ |
+| 운영체제 | Ubuntu 22.04+ (24.04 권장), Debian 12+. Ubuntu 20.04에서도 동작하지만 Python이 오래되어 일부 보안 수정을 받을 수 없습니다. |
 | 공개 포트 | TCP `80`, `443`과 터널에 쓸 TCP·UDP 포트 범위. 앱 포트 `8080`은 열지 않아도 됩니다. |
 | 서버 주소 | `tunnel.example.com` 같은 이름의 A 레코드. Cloudflare라면 프록시(주황 구름)를 끕니다. |
 
@@ -210,7 +210,7 @@ sudo tunneler-server setup
 | 이름 | 기본값 | 설명 |
 |---|---|---|
 | `PUBLIC_URL` | 접속한 주소 | 설치 명령과 로그인 화면에 쓸 서버 주소. 예: `https://tunnel.example.com` |
-| `TRUSTED_PROXIES` | `loopback,cloudflare` | 방문자 IP를 `X-Forwarded-For`에서 읽어도 되는 프록시. 기본값은 이 서버의 nginx와 Cloudflare입니다. 다른 프록시를 앞에 둘 때 그 주소를 쉼표로 덧붙입니다. |
+| `TRUSTED_PROXIES` | 자동 | 방문자 IP를 `X-Forwarded-For`에서 읽어도 되는 프록시. 정하지 않으면 이 서버의 nginx를 믿고, Cloudflare는 DNS에서 프록시를 켠 주소에서만 믿습니다. 다른 프록시를 앞에 둘 때는 `loopback,cloudflare,10.0.0.5`처럼 모두 적습니다. |
 | `REQUEST_TIMEOUT` | `60` | 로컬 웹 서버가 아무 데이터도 보내지 않을 때 기다리는 시간(초) |
 | `HISTORY_RETENTION_DAYS` | `90` | 접속 기록 보관 기간(일) |
 | `GEO_SOURCE` | | `off`로 두면 국가 데이터를 내려받지 않습니다. 국가 표시와 국가별 제한을 쓸 수 없습니다. |

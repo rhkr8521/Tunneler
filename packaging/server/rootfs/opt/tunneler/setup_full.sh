@@ -656,6 +656,8 @@ ui_step "$(t '계정과 폴더 준비' 'Account and folders')" prepare_system ||
 ui_step "$(t 'Python 환경 준비' 'Python environment')" prepare_venv "$APP" ||
   die "$(t '필요한 Python 패키지를 설치하지 못했습니다. 인터넷 연결을 확인한 뒤 "sudo dpkg --configure -a"로 다시 시도하세요.' \
           'Could not install the Python packages. Check the internet connection and retry with "sudo dpkg --configure -a".')"
+"$APP/.venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
+  WARNINGS+=("$(t '이 배포판은 Python이 오래되어 일부 보안 수정을 받을 수 없습니다. Ubuntu 22.04, Debian 12 이상으로 올리세요.' 'The Python in this release is too old for some security fixes. Move to Ubuntu 22.04, Debian 12 or later.')|")
 if [[ $MODE != upgrade ]]; then
   ui_step "$(t '설정 저장' 'Configuration')" "save_$MODE" || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
 fi

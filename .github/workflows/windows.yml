@@ -59,6 +59,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $json = '{"u":"ws://127.0.0.1:9/_ws","t":"00000000-0000-0000-0000-000000000000","s":"not-a-real-secret-0000000000000000"}'
           $env:TUNNEL_TOKEN = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+          # 다른 사용자가 미리 만들어 둔 폴더와 파일
+          $null = New-Item -ItemType Directory "$env:ProgramData\Tunneler"
+          foreach ($file in 'client.env', 'client.log') {
+            Set-Content "$env:ProgramData\Tunneler\$file" ''
+            $null = icacls "$env:ProgramData\Tunneler\$file" /grant '*S-1-1-0:F'
+          }
           $setup = Start-Process .\TunnelerSetup.exe -ArgumentList '/S' -Wait -PassThru
           if ($setup.ExitCode) { throw "setup: $($setup.ExitCode)" }
           Start-Sleep 5
@@ -68,7 +74,9 @@ jobs:
           icacls "$env:ProgramData\Tunneler"
           if ($service.State -ne 'Running' -or $service.StartName -notmatch 'Local ?Service') { throw 'the service is not running' }
           if (-not (Select-String -Path "$env:ProgramData\Tunneler\client.log" -Pattern 'WARN' -Encoding UTF8)) { throw 'the client did not try to connect' }
-          if (icacls "$env:ProgramData\Tunneler\client.env" | Select-String 'BUILTIN\\Users|Everyone') { throw 'the token is readable by other users' }
+          foreach ($file in 'client.env', 'client.log') {
+            if (icacls "$env:ProgramData\Tunneler\$file" | Select-String 'BUILTIN\\Users|Everyone') { throw "$file is open to other users" }
+          }
           $token = Get-Content "$env:ProgramData\Tunneler\client.env" -Raw
           $env:TUNNEL_TOKEN = ''
           # 프로그램의 업데이트 버튼이 하는 그대로 덮어 설치한다. -Wait는 새로 연 창까지 기다리므로 쓰지 않는다

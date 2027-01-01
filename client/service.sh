@@ -5,6 +5,7 @@ APP=/opt/tunneler-client
 OS="$(uname -s)"
 if [[ $OS == Darwin ]]; then
   ENV_FILE=$APP/client.env
+  ORIGIN_FILE=$APP/origin  # 업데이트를 받을 서버. 토큰 파일은 서비스 사용자도 고칠 수 있어 따로 둔다
   PLIST=/Library/LaunchDaemons/com.tunneler.client.plist
   CLIENT_LOG=$APP/client.log
 else
@@ -53,6 +54,7 @@ ExecStart=$APP/.venv/bin/python $APP/client.py service
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
+LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectKernelTunables=yes
@@ -109,6 +111,15 @@ wait_registered() {  # 등록 결과를 로그에서 확인하고, 실패하면 
   return 1
 }
 
+token_origin() {  # 토큰에 들어 있는 서버 주소
+  python3 - "$1" <<'PY'
+import base64, json, sys
+token = sys.argv[1]
+url = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))["u"]
+print(url.replace("ws", "http", 1).rsplit("/_ws", 1)[0])
+PY
+}
+
 valid_token() { [[ "$1" =~ ^eyJ[A-Za-z0-9_-]{60,}$ ]]; }
 
 # 토큰만 저장한다. 3.0 이전 설정이 있으면 공개하던 포트를 확인할 수 있게 따로 보관한다
@@ -118,5 +129,6 @@ save_token() {
     cp -p "$ENV_FILE" "$ENV_FILE.local-config" && chmod 600 "$ENV_FILE.local-config" || return 1
   fi
   tmp="$(mktemp "$ENV_FILE.XXXXXX")" || return 1
-  env_write "$tmp" TUNNEL_TOKEN "$1" && chmod 600 "$tmp" && mv -f "$tmp" "$ENV_FILE"
+  env_write "$tmp" TUNNEL_TOKEN "$1" && chmod 600 "$tmp" && mv -f "$tmp" "$ENV_FILE" || return 1
+  [[ $OS != Darwin ]] || { rm -f "$ORIGIN_FILE"; token_origin "$1" >"$ORIGIN_FILE"; }
 }

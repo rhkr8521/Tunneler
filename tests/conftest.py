@@ -37,7 +37,8 @@ class Env:
                "USAGE_FILE": str(self.dir / "usage.json"),
                "ADMIN_USERNAME": "admin", "ADMIN_PASSWORD": "test-password", "BASE_DOMAIN": "example.com", "PUBLIC_URL": self.url,
                "TCP_PORT_RANGE": "%d-%d" % self.tcp, "UDP_PORT_RANGE": "%d-%d" % self.udp,
-               "BIND": "127.0.0.1", "PORT": str(self.port), "GEO_SOURCE": "off", "UPDATE_CHECK": "off", **extra}
+               "BIND": "127.0.0.1", "PORT": str(self.port), "GEO_SOURCE": "off", "UPDATE_CHECK": "off",
+               "TRUSTED_PROXIES": "loopback,cloudflare", **extra}
         out = open(self.dir / "server.out", "ab")
         proc = await asyncio.create_subprocess_exec(sys.executable, "-W", "ignore", str(ROOT / "server/server.py"),
                                                     env=env, stdout=out, stderr=out)
