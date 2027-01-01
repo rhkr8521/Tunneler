@@ -73,6 +73,23 @@ def test_disabled_and_missing_coturn_are_reported(run):
     run(body)
 
 
+def test_port_held_by_another_program_is_reported(run):
+    async def body(env):
+        """다른 TURN 서버가 포트를 쓰고 있으면 실행 중이라고 하지 않고 어떤 포트인지 알린다."""
+        port = env.tcp[1] + 60
+        with socket.socket() as other:
+            other.bind((my_ip(), port))
+            other.listen()
+            await env.server(TURN_ENABLED="1", TURN_BINARY="/bin/true", TURN_HOST=my_ip(), TURN_PORT=str(port))
+
+            async def told():
+                return (await env.snapshot())["turn"]["conflict"]
+            await env.until(told, timeout=10)
+            turn = (await env.snapshot())["turn"]
+            assert (turn["running"], turn["error"], turn["conflict"]) == (False, "port_in_use", f"TCP {port}")
+    run(body)
+
+
 @needs_coturn
 def test_issue_relay_and_revoke(run):
     async def body(env):

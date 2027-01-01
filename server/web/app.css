@@ -57,6 +57,7 @@ main { flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; padding: 1.75rem
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; }
 .back { display: inline-block; margin-bottom: .5rem; font-size: .9rem; text-decoration: none; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 1.25rem; }
+.panel > header:has(> .actions:only-child) { justify-content: flex-end; }
 .panel > header { display: flex; align-items: center; justify-content: space-between; gap: .75rem 1rem; flex-wrap: wrap; padding: .9rem 1.15rem; }
 .panel > header p { color: var(--muted); font-size: .9rem; margin-top: .1rem; max-width: 44rem; }
 .panel .body { padding: 0 1.15rem 1.15rem; }
@@ -182,6 +183,7 @@ pre { font-family: var(--mono); font-size: .86rem; background: var(--sunken); bo
 .menu button:hover, .menu button:focus-visible { background: var(--hover); outline: none; }
 .menu button.danger { color: var(--danger); }
 .command { display: grid; gap: .7rem; }
+.command .actions, .download .actions { justify-content: flex-end; }
 .command pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .note { border-radius: 6px; padding: .6rem .8rem; font-size: .92rem; background: var(--sunken); }
 .note.warn { background: var(--warn-bg); color: var(--warn); }
@@ -343,7 +345,7 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .address .dot { color: var(--muted); font-weight: 600; }
 .field .hint strong { color: var(--text, inherit); }
 .steps { margin: 0; padding-left: 1.2rem; display: grid; gap: .45rem; }
-.download { display: grid; gap: .9rem; justify-items: start; }
+.download { display: grid; gap: .9rem; }
 .routes { display: flex; flex-wrap: wrap; gap: .2rem .9rem; }
 td .small.problem, td .small.muted { font-family: system-ui, sans-serif; }
 

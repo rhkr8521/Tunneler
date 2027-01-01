@@ -192,7 +192,7 @@ tunneler-client access socks https://example.com                                
 sudo tunneler-server turn enable
 ```
 
-공유기의 포트 포워딩이나 클라우드 보안 그룹에서 TCP·UDP 3478, TCP 5349, UDP 49160-50159를 서버로 열어야 합니다. 대시보드의 **이 브라우저에서 시험**으로 확인하세요. TLS(5349)는 서버에 HTTPS 인증서가 있을 때만 켜집니다.
+공유기의 포트 포워딩이나 클라우드 보안 그룹에서 TCP·UDP 3478, TCP 5349, UDP 49160-50159를 서버로 열어야 합니다. 3478 포트를 다른 프로그램이 쓰고 있으면 빈 포트를 골라 알려 주며, `turn enable --port 포트`로 직접 정할 수도 있습니다. 대시보드의 **이 브라우저에서 시험**으로 확인하세요. TLS(5349)는 서버에 HTTPS 인증서가 있을 때만 켜집니다.
 
 서버가 공유기나 클라우드 NAT 뒤에 있으면 `--external-ip 공인IP`를 붙입니다. 도메인을 Cloudflare 프록시로 쓰고 있다면 프록시를 끈 이름을 따로 만들어 `--host turn.example.com`으로 지정하세요. 프록시는 TURN을 통과시키지 않습니다.
 

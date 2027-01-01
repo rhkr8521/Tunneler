@@ -552,8 +552,47 @@ install_coturn() {
 
 stop_default_coturn() { ! coturn_untouched || systemctl disable --now coturn || true; }
 
+turn_state() { curl -s -m 2 --unix-socket "$DATA/control.sock" http://localhost/turn; }
+
+port_user() {  # 이 포트를 쓰는 다른 프로그램. Tunneler가 연 포트와 이 서버 안에서만 쓰는 포트는 뺀다
+  local line address name
+  [[ ! "$(turn_state)" =~ \"ports\":\ \[($1,|[0-9]+,\ $1\]) ]] || return 1
+  while read -r line; do
+    address="$(awk '{print $5}' <<<"$line")"
+    [[ "$address" != 127.* && "$address" != '[::1]'* ]] || continue
+    name="$(sed -nE 's/.*users:\(\("([^"]+)".*/\1/p' <<<"$line")"
+    echo "${name:-$(t '다른 프로그램' 'another program')}"
+    return 0
+  done < <(ss -H -lntup "sport = :$1" 2>/dev/null)
+  return 1
+}
+
+pick_port() {  # 이름 기본값 [직접 정한 값]: 비어 있는 포트를 골라 PICKED에 담는다
+  local wanted="${3:-}" start user port
+  start="${wanted:-$(env_get "$ENV_FILE" "$1")}"; start="${start:-$2}"
+  if ! user="$(port_user "$start")"; then PICKED="$start"; return 0; fi
+  [[ -z "$wanted" ]] || die "$(t "$wanted 포트는 이미 쓰고 있습니다: $user" "Port $wanted is in use by $user.")"
+  for ((port = $2; port < $2 + 60; port += 2)); do
+    port_user "$port" >/dev/null && continue
+    PICKED="$port"
+    ui_warn "$(t "$start 포트는 이미 쓰고 있어 $port 포트로 바꿉니다: $user" "Port $start is taken, so $port is used instead: $user")"
+    return 0
+  done
+  die "$(t '비어 있는 포트가 없습니다. --port로 정하세요.' 'No free port was found. Choose one with --port.')"
+}
+
+turn_ready() {  # 중계 프로그램이 실제로 포트를 열었는지 확인한다
+  local state=''
+  for _ in $(seq 1 50); do
+    state="$(turn_state)"
+    [[ "$state" != *'"running": true'* ]] || return 0
+    sleep 0.3
+  done
+  echo "$state"; return 1
+}
+
 save_turn() {
-  env_write "$ENV_FILE" TURN_ENABLED 1 && env_write "$ENV_FILE" TURN_PORT 3478 && env_write "$ENV_FILE" TURN_TLS_PORT 5349 || return 1
+  env_write "$ENV_FILE" TURN_ENABLED 1 && env_write "$ENV_FILE" TURN_PORT "$PORT_MAIN" && env_write "$ENV_FILE" TURN_TLS_PORT "$PORT_TLS" || return 1
   [[ -n "$(env_get "$ENV_FILE" TURN_RELAY_RANGE)" ]] || env_write "$ENV_FILE" TURN_RELAY_RANGE 49160-50159 || return 1
   [[ -z "$TURN_HOST" ]] || env_write "$ENV_FILE" TURN_HOST "$TURN_HOST" || return 1
   [[ -z "$TURN_EXTERNAL_IP" ]] || env_write "$ENV_FILE" TURN_EXTERNAL_IP "$TURN_EXTERNAL_IP" || return 1
@@ -561,19 +600,22 @@ save_turn() {
 }
 
 turn_enable() {
-  TURN_HOST='' TURN_EXTERNAL_IP=''
+  TURN_HOST='' TURN_EXTERNAL_IP='' PORT_MAIN='' PORT_TLS=''
   while (($#)); do
     case "$1" in
       --host) TURN_HOST="${2:-}"; shift 2 || die "--host <name>"; [[ "$TURN_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || die "--host <name>" ;;
       --external-ip) TURN_EXTERNAL_IP="${2:-}"; shift 2 || die "--external-ip <IP>"; python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$TURN_EXTERNAL_IP" 2>/dev/null || die "--external-ip <IPv4>" ;;
+      --port) PORT_MAIN="${2:-}"; shift 2 || die "--port <1024-65535>"; [[ "$PORT_MAIN" =~ ^[0-9]{4,5}$ && "$PORT_MAIN" -ge 1024 && "$PORT_MAIN" -le 65535 ]] || die "--port <1024-65535>" ;;
       *) die "$(t "알 수 없는 옵션입니다: $1" "Unknown option: $1")" ;;
     esac
   done
   [[ -f "$ENV_FILE" ]] || die "$(t '먼저 서버를 설정하세요: sudo dpkg-reconfigure tunneler-server' 'Configure the server first: sudo dpkg-reconfigure tunneler-server')"
   ui_title "Tunneler TURN" "$VERSION"
   ui_step "$(t '중계 프로그램(coturn) 설치' 'Relay program (coturn)')" install_coturn || die "$(t 'coturn을 설치하지 못했습니다.' 'Could not install coturn.')"
-  ui_step "$(t '설정 저장' 'Configuration')" save_turn || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
   stop_default_coturn >>"$SETUP_LOG" 2>&1
+  pick_port TURN_PORT 3478 "$PORT_MAIN"; PORT_MAIN="$PICKED"
+  pick_port TURN_TLS_PORT 5349; PORT_TLS="$PICKED"
+  ui_step "$(t '설정 저장' 'Configuration')" save_turn || die "$(t '설정을 저장하지 못했습니다.' 'Could not save the configuration.')"
   if connect_turn_cert >>"$SETUP_LOG" 2>&1; then
     ui_ok "$(t 'TLS 인증서 연결' 'TLS certificate')"
   else
@@ -581,10 +623,12 @@ turn_enable() {
   fi
   if [[ "$(env_get "$SETUP_CONF" FIREWALL)" != N ]]; then ui_step "$(t '방화벽 포트 허용' 'Firewall ports')" fw_open; fi
   ui_step "$(t '서비스 다시 시작' 'Restart the service')" start_service || die "$(t '서비스가 시작되지 않았습니다.' 'The service did not start.')"
+  ui_step "$(t '중계 프로그램 확인' 'Check the relay')" turn_ready ||
+    die "$(t '중계 프로그램이 포트를 열지 못했습니다. 이유 보기: sudo journalctl -u tunneler-server -n 50' 'The relay could not open its ports. See why: sudo journalctl -u tunneler-server -n 50')"
   ui_rule
   printf '  %s%s%s\n\n' "$C_BOLD" "$(t 'TURN 서버를 켰습니다. 대시보드의 TURN에서 키를 만드세요.' 'The TURN server is on. Create a key under TURN in the dashboard.')" "$C_OFF"
-  ui_field "$(t '열어 둘 포트' 'Ports to allow')" "TCP 3478, 5349 / UDP 3478, $(env_get "$ENV_FILE" TURN_RELAY_RANGE)"
-  ui_note "$(t '클라우드 서버라면 보안 그룹에서도 이 포트를 허용하세요.' 'On a cloud server, allow these in its security group too.')"
+  ui_field "$(t '열어 둘 포트' 'Ports to allow')" "TCP $PORT_MAIN, $PORT_TLS / UDP $PORT_MAIN, $(env_get "$ENV_FILE" TURN_RELAY_RANGE)"
+  ui_note "$(t '서버 업체의 방화벽이 따로 있으면 거기에서도 허용하세요.' 'If your provider has its own firewall, allow them there too.')"
   ui_note "$(t '도메인에 CDN이나 프록시를 쓴다면 프록시를 거치지 않는 이름을 --host로 지정하세요.' 'If the domain is behind a CDN or proxy, give a name that is not proxied with --host.')"
   printf '\n'
 }
@@ -646,7 +690,7 @@ ui_field "$(t '관리자' 'Admin')" "$(env_get "$ENV_FILE" ADMIN_USERNAME)"
 ui_field "$(t '설정 변경' 'Reconfigure')" "sudo dpkg-reconfigure tunneler-server"
 if [[ $MODE == fresh ]]; then
   ui_field "$(t '열어 둘 포트' 'Ports to allow')" "TCP 80, 443, $(env_get "$ENV_FILE" TCP_PORT_RANGE) / UDP $(env_get "$ENV_FILE" UDP_PORT_RANGE)"
-  ui_note "$(t '클라우드 서버라면 보안 그룹에서도 이 포트를 허용하세요.' 'On a cloud server, allow these in its security group too.')"
+  ui_note "$(t '서버 업체의 방화벽이 따로 있으면 거기에서도 허용하세요.' 'If your provider has its own firewall, allow them there too.')"
   printf '\n'
   ui_note "$(t '이제 대시보드에서 터널을 만드세요. 다른 컴퓨터를 연결하는 명령이 나옵니다.' 'Now create a tunnel in the dashboard. It gives you the command that connects another computer.')"
 fi

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import errno
 import hashlib
 import ipaddress
 import logging
@@ -62,6 +63,24 @@ def local_address(family: int) -> str:
     return ""
 
 
+def taken(addresses: List[str], port: int, kinds: Tuple[str, ...] = ("TCP", "UDP")) -> str:
+    """다른 프로그램이 쓰고 있으면 "TCP, UDP 3478"처럼 돌려준다. 비어 있으면 빈 문자열이다."""
+    busy = []
+    for kind in kinds:
+        for address in addresses:
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM if kind == "TCP" else socket.SOCK_DGRAM) as s:
+                if kind == "TCP":  # 막 끊긴 연결이 남아 있는 것은 괜찮다
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s.bind((address, port))
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        busy.append(kind)
+                        break
+    return f"{', '.join(busy)} {port}" if busy else ""
+
+
 class TurnService:
     def __init__(self, data_dir: str, host: str, state: Dict[str, Any], on_usage: Callable[[str, int, int], None],
                  on_change: Callable[[], None]):
@@ -81,6 +100,7 @@ class TurnService:
         self.process: Optional[asyncio.subprocess.Process] = None
         self.task: Optional[asyncio.Task] = None
         self.running, self.error, self.stopping = False, "", False
+        self.conflict = ""  # 다른 프로그램이 쓰고 있는 포트
         self.restart_wanted: Any = None  # 이벤트 루프 안에서 만든다 (start)
         self.sessions: Dict[str, str] = {}  # coturn 세션 번호 -> 사용자 이름
         self.owners: Dict[str, str] = {}    # 사용자 이름 -> 키
@@ -205,6 +225,11 @@ class TurnService:
             self.restart_wanted.clear()
             try:
                 config = await self._config()
+                # coturn은 포트를 열지 못해도 오류만 남기고 계속 돈다. 그러면 방문자는 엉뚱한 프로그램에 연결된다
+                self.conflict = " · ".join(filter(None, (taken(self.addresses, self.port),
+                                                         self.tls and taken(self.addresses, self.tls_port, ("TCP",)))))
+                if self.conflict:
+                    raise OSError("port_in_use")
                 self.process = await asyncio.create_subprocess_exec(
                     self.binary, "-c", config, cwd=self.dir, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, limit=1 << 20,
@@ -226,7 +251,7 @@ class TurnService:
             self.on_change()
             if asked:
                 continue
-            logger.error("TURN stopped: %s", self.error or "unknown reason")
+            logger.error("TURN stopped: %s %s", self.error or "unknown reason", self.conflict)
             delay = 1.0 if time.monotonic() - started > 60 else min(delay * 2, 60)
             await asyncio.sleep(delay)
 
@@ -390,7 +415,8 @@ class TurnService:
         local = self.addresses[0] if self.addresses else ""
         private = bool(local) and ipaddress.ip_address(local).is_private and not self.external_used
         return {
-            "enabled": self.enabled, "running": self.running, "error": self.error, "host": self.host, "port": self.port,
+            "enabled": self.enabled, "running": self.running, "error": self.error,
+            "conflict": self.conflict, "host": self.host, "port": self.port,
             "tls_port": self.tls_port if self.tls else 0, "relay": list(self.relay), "external_ip": self.external_used or local,
             "private_only": private, "sessions": len(self.sessions), "limits": self.limits(),
             "keys": [{"id": k, "name": v["name"], "created_at": v["created_at"], "last_used": v.get("last_used") or 0,

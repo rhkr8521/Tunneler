@@ -4,7 +4,7 @@ Section: net
 Priority: optional
 Architecture: all
 Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
-Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, debconf (>= 0.5) | debconf-2.0
+Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, iproute2, debconf (>= 0.5) | debconf-2.0
 Recommends: python3-certbot-nginx, ufw | iptables-persistent | netfilter-persistent
 Suggests: coturn
 Homepage: https://github.com/rhkr8521/Tunneler

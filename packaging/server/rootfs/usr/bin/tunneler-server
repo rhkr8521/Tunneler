@@ -17,7 +17,7 @@ case "${1:-help}" in
     action="${2:-}"
     case "$action" in
       enable|disable) need_root "turn $action"; exec "$APP/setup_full.sh" "--turn-$action" "${@:3}" ;;
-      *) ui_err "$(t '사용법: tunneler-server turn enable [--host 이름] [--external-ip IP] | disable' 'Usage: tunneler-server turn enable [--host NAME] [--external-ip IP] | disable')"; exit 2 ;;
+      *) ui_err "$(t '사용법: tunneler-server turn enable [--port 포트] [--host 이름] [--external-ip IP] | disable' 'Usage: tunneler-server turn enable [--port PORT] [--host NAME] [--external-ip IP] | disable')"; exit 2 ;;
     esac ;;
   2fa|blocked|unblock)
     need_root "$*"
