@@ -1,0 +1,76 @@
+# Windows 프로그램과 설치 파일을 만들고, 실제 Windows에서 설치와 제거를 확인한다
+name: windows
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  program:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r client/windows/requirements.txt
+      - name: Build programs
+        shell: bash
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) VER="${GITHUB_REF_NAME#v}" ;; *) VER=0.0.1 ;; esac
+          TUNNELER_VERSION="$VER" pyinstaller --noconfirm client/windows/tunneler.spec
+          dist/Tunneler/tunneler-client.exe --version | grep -F "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-program
+          path: dist/Tunneler
+
+  installer:
+    needs: program
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-program
+          path: program
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nsis
+      - name: Build installer
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) VER="${GITHUB_REF_NAME#v}" ;; *) VER=0.0.1 ;; esac
+          makensis -V2 -DVERSION="$VER" -DSOURCE="$PWD/program" -DOUTPUT="$PWD/TunnelerSetup.exe" client/windows/installer.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: TunnelerSetup.exe
+
+  install:
+    needs: installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+      - name: Install, run as a service, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $json = '{"u":"ws://127.0.0.1:9/_ws","t":"00000000-0000-0000-0000-000000000000","s":"not-a-real-secret-0000000000000000"}'
+          $env:TUNNEL_TOKEN = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+          $setup = Start-Process .\TunnelerSetup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode) { throw "setup: $($setup.ExitCode)" }
+          Start-Sleep 5
+          $service = Get-CimInstance Win32_Service -Filter "Name='Tunneler'"
+          $service | Format-List State, StartMode, StartName, PathName
+          Get-Content "$env:ProgramData\Tunneler\client.log" -Encoding UTF8
+          icacls "$env:ProgramData\Tunneler"
+          if ($service.State -ne 'Running' -or $service.StartName -notmatch 'Local ?Service') { throw 'the service is not running' }
+          if (-not (Select-String -Path "$env:ProgramData\Tunneler\client.log" -Pattern 'WARN' -Encoding UTF8)) { throw 'the client did not try to connect' }
+          if (icacls "$env:ProgramData\Tunneler\client.env" | Select-String 'BUILTIN\\Users|Everyone') { throw 'the token is readable by other users' }
+          Stop-Service Tunneler
+          if (Select-String -Path "$env:ProgramData\Tunneler\client.log" -Pattern 'Traceback' -Encoding UTF8) { throw 'the service did not stop cleanly' }
+          Start-Process "$env:ProgramFiles\Tunneler\uninstall.exe" -ArgumentList '/S', "_?=$env:ProgramFiles\Tunneler" -Wait
+          if (Get-Service Tunneler -ErrorAction SilentlyContinue) { throw 'the service is still registered' }
+          if (Test-Path "$env:ProgramData\Tunneler") { throw 'the token was left behind' }

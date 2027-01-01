@@ -284,3 +284,14 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .picks[hidden] { display: none; }
 .picker .check { white-space: nowrap; }
 .picker input { width: 1rem; height: 1rem; margin: 0; flex: none; accent-color: var(--accent); }
+
+/* 공개할 주소: 이름 . 도메인 */
+.address { display: flex; align-items: center; gap: .35rem; }
+.address input { flex: 1 1 8rem; min-width: 0; }
+.address select { flex: 1 1 10rem; min-width: 0; max-width: 60%; }
+.address .dot { color: var(--muted); font-weight: 600; }
+.field .hint strong { color: var(--text, inherit); }
+.steps { margin: 0; padding-left: 1.2rem; display: grid; gap: .45rem; }
+.download { display: grid; gap: .9rem; justify-items: start; }
+.routes { display: flex; flex-wrap: wrap; gap: .2rem .9rem; }
+td .small.problem, td .small.muted { font-family: system-ui, sans-serif; }

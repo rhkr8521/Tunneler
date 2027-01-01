@@ -31,7 +31,6 @@ import sys
 import tarfile
 import time
 import uuid
-import zipfile
 from collections import deque
 from logging.handlers import TimedRotatingFileHandler
 from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
@@ -42,6 +41,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 import access
 from access import AccessControl, AccessError
 from routes import host_matches, RouteError, RouteTable, clean_route
+from cloudflare import Cloudflare, CloudflareError
 from turn import TurnError, TurnService
 
 APP_NAME = "tunneler-server"
@@ -1930,6 +1930,7 @@ def snapshot() -> Dict[str, Any]:
         "registration_alerts": STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:],
         "tunnel_ip_deny": sorted(STATE["tunnel_ip_deny"]),
         "turn": TURN.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
+        "cloudflare": CLOUDFLARE.snapshot(),
         "tunnels": [managed_payload(t) for t in TUNNELS.values()],
     }
 
@@ -2017,23 +2018,28 @@ def load_client_files() -> Dict[str, bytes]:
 CLIENT_FILES = load_client_files()
 
 
-def client_archive(kind: str) -> bytes:
+def client_archive() -> bytes:
     names = [n for n in CLIENT_FILES if not n.startswith(("install.", "run."))]
     out = io.BytesIO()
-    if kind == "zip":
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
-            for name in names:
-                archive.writestr(name, CLIENT_FILES[name])
-    else:
-        with tarfile.open(fileobj=out, mode="w:gz") as archive:
-            for name in names:
-                info = tarfile.TarInfo(name)
-                info.size, info.mode = len(CLIENT_FILES[name]), 0o644
-                archive.addfile(info, io.BytesIO(CLIENT_FILES[name]))
+    with tarfile.open(fileobj=out, mode="w:gz") as archive:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(CLIENT_FILES[name]), 0o644
+            archive.addfile(info, io.BytesIO(CLIENT_FILES[name]))
     return out.getvalue()
 
 
-CLIENT_ARCHIVES = {"client.tar.gz": client_archive("tar"), "client.zip": client_archive("zip")} if CLIENT_FILES else {}
+CLIENT_ARCHIVES = {"client.tar.gz": client_archive()} if CLIENT_FILES else {}
+WINDOWS_SETUP = os.path.join(DATA_DIR, "TunnelerSetup.exe")  # 인터넷이 막힌 곳에서는 여기에 직접 넣어 둔다
+RELEASES = "https://github.com/rhkr8521/Tunneler/releases/"
+
+
+async def windows_setup(request: web.Request) -> web.StreamResponse:
+    """Windows 설치 프로그램. 서버와 같은 버전의 배포 파일로 보낸다."""
+    if os.path.exists(WINDOWS_SETUP):
+        return web.FileResponse(WINDOWS_SETUP, headers={"Content-Type": "application/octet-stream"})
+    release = f"download/v{APP_VERSION}" if re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION) else "latest/download"
+    raise web.HTTPFound(f"{RELEASES}{release}/TunnelerSetup.exe")
 
 
 async def client_download(request: web.Request) -> web.Response:
@@ -2314,19 +2320,31 @@ def rebuild_routes() -> None:
     global ROUTES
     ROUTES = RouteTable((key, rec["routes"]) for key, rec in STATE["managed_tunnels"].items())
     publish_hostnames()
+    CLOUDFLARE.kick()
 
 
 HOSTS_FILE = os.path.join(DATA_DIR, "hostnames")
 HOSTS_STATUS_FILE = os.getenv("HOSTS_STATUS_FILE", "/var/lib/tunneler-acme/status.json")
 _hosts_written: Optional[str] = None
+_https_retry = 0
+_hosts_nudges: Tuple[int, float] = (0, 0.0)  # 남은 횟수, 다음 시각
 _hosts_status: Tuple[float, Dict[str, str]] = (0.0, {})
 
 
+def public_hosts() -> Set[str]:
+    return {r["hostname"] for rec in STATE["managed_tunnels"].values() for r in rec["routes"] if r["type"] == "http"}
+
+
 def publish_hostnames() -> None:
-    """root로 도는 tunneler-domains 작업이 이 목록을 보고 인증서를 받아 nginx에 연결한다."""
-    global _hosts_written
-    names = {r["hostname"] for rec in STATE["managed_tunnels"].values() for r in rec["routes"] if r["type"] == "http"}
-    text = "".join(f"{n}\n" for n in sorted(names) if not n.startswith("*."))
+    """root로 도는 tunneler-domains 작업이 이 목록을 보고 인증서를 받아 nginx에 연결한다.
+
+    한 줄에 호스트명 하나. Cloudflare에 연결된 도메인이면 뒤에 DNS로 인증받을 이름이 붙는다.
+    """
+    global _hosts_written, _hosts_nudges
+    lines = [f"{name} {CLOUDFLARE.group(name)}".rstrip() for name in sorted(public_hosts())]
+    text = "".join(f"{line}\n" for line in lines)
+    if _https_retry:
+        text += f"#retry {_https_retry}\n"
     if text == _hosts_written:
         return
     try:
@@ -2337,6 +2355,7 @@ def publish_hostnames() -> None:
                     return
         atomic_write(HOSTS_FILE, text.encode())
         _hosts_written = text
+        _hosts_nudges = (4, time.monotonic() + 10)
     except OSError as exc:
         logger.warning("호스트명 목록을 쓰지 못했습니다: %s", exc)
 
@@ -2352,6 +2371,64 @@ def https_status() -> Dict[str, str]:
     except (OSError, ValueError):
         return {}
     return _hosts_status[1]
+
+
+# ===== Cloudflare =====
+def cloudflare_changed() -> None:
+    publish_hostnames()
+    broadcast_refresh()
+
+
+CLOUDFLARE = Cloudflare(os.path.join(DATA_DIR, "cloudflare.json"), BASE_DOMAIN, public_hosts, cloudflare_changed,
+                        atomic_write, ring_log)
+
+
+@require_admin
+async def api_cloudflare(request: web.Request) -> web.Response:
+    action, body = request.match_info["action"], await request.json()
+    try:
+        if action == "connect":
+            if not BASE_DOMAIN:
+                return fail("cf_no_base_domain")
+            await CLOUDFLARE.connect(str(body.get("token") or ""))
+            retry_https()  # 이전 토큰으로 실패한 발급을 바로 다시 시도한다
+        elif action == "disconnect":
+            await CLOUDFLARE.disconnect()
+        elif action == "proxied":
+            await CLOUDFLARE.set_proxied(bool(body.get("on")))
+        elif action == "replace":
+            await CLOUDFLARE.replace(str(body.get("hostname") or ""))
+        elif action == "retry":
+            CLOUDFLARE.kick()
+            retry_https()
+        else:
+            raise web.HTTPNotFound()
+    except CloudflareError as exc:
+        return fail(exc.code, 400, detail=exc.detail)
+    ring_log(f"ADMIN cloudflare {action}")
+    cloudflare_changed()
+    return ok()
+
+
+def retry_https() -> None:
+    global _https_retry
+    _https_retry = int(time.time())
+
+
+def nudge_https() -> None:
+    """목록을 쓴 순간이 인증서 작업이 끝나는 순간과 겹치면 systemd가 놓친다. 답이 없으면 다시 알린다."""
+    global _hosts_nudges
+    left, due = _hosts_nudges
+    if left and time.monotonic() >= due:
+        answered = https_status()
+        names = [line.split()[0] for line in (_hosts_written or "").splitlines() if not line.startswith("#") and (" " in line or line[0] != "*")]
+        if all(name in answered for name in names):
+            left = 0
+        else:
+            left -= 1
+            with contextlib.suppress(OSError):
+                atomic_write(HOSTS_FILE, (_hosts_written or "").encode())
+        _hosts_nudges = (left, time.monotonic() + 15)
 
 
 def tunnel_secret(record: Dict[str, Any]) -> bytes:
@@ -2766,6 +2843,7 @@ async def ticker() -> None:
                 await store.maybe_save()
             if count % 5 == 0:
                 spawn(TURN.tick())
+                nudge_https()
             if count % 30 == 0:
                 prune_bot_state()
                 LOGIN_GUARD.prune()
@@ -3287,6 +3365,7 @@ async def on_startup(app: web.Application) -> None:
     close_stale_sessions()
     prune_history()
     await TURN.start()
+    await CLOUDFLARE.start()
     app["ticker"] = asyncio.create_task(ticker())
 
 
@@ -3294,7 +3373,7 @@ async def on_shutdown(app: web.Application) -> None:
     app["ticker"].cancel()
     for tunnel in list(TUNNELS.values()):
         tunnel.shutdown()
-    await asyncio.gather(TURN.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
+    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
 
 
 async def on_cleanup(app: web.Application) -> None:
@@ -3326,8 +3405,9 @@ def make_app() -> web.Application:
     get("/dashboard", dashboard_page)
     get("/admin_ws", admin_ws)
     get("/assets/{name}", asset)
-    for path in ("/install.sh", "/install.ps1", "/run.py", "/client.tar.gz", "/client.zip"):
+    for path in ("/install.sh", "/install.ps1", "/run.py", "/client.tar.gz"):
         get(path, client_download)
+    get("/TunnelerSetup.exe", windows_setup)
     post("/api/login", api_login)
     get("/api/tunnels", api_snapshot)
     for suffix in ("generate-ice-servers", "generate"):
@@ -3339,6 +3419,7 @@ def make_app() -> web.Application:
     post("/api/turn/keys/{key}/credentials/{username}/revoke", api_turn_credential_revoke)
     post("/api/turn/limits", api_turn_limits)
     post("/api/turn/test", api_turn_test)
+    post("/api/cloudflare/{action}", api_cloudflare)
     post("/api/managed", api_managed_create)
     delete("/api/managed/{id}", api_managed_delete)
     get("/api/managed/{id}/token", api_managed_token)

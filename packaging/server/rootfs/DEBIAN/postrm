@@ -3,7 +3,7 @@ set -e
 CONF=/etc/nginx/conf.d/tunneler.conf
 case "$1" in
   remove)
-    rm -f /etc/systemd/system/tunneler-server.service /etc/systemd/system/tunneler-domains.* /etc/nginx/conf.d/tunneler-domains.conf /etc/letsencrypt/renewal-hooks/deploy/tunneler
+    rm -f /etc/systemd/system/tunneler-server.service /etc/systemd/system/tunneler-domains.service /etc/systemd/system/tunneler-domains.path /etc/systemd/system/tunneler-domains.timer /etc/nginx/conf.d/tunneler-domains.conf /etc/letsencrypt/renewal-hooks/deploy/tunneler
     if [ -f "$CONF" ]; then
       mkdir -p /etc/tunneler && chmod 700 /etc/tunneler
       mv -f "$CONF" /etc/tunneler/nginx.removed.conf

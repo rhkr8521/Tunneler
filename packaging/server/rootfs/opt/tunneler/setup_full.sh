@@ -306,10 +306,13 @@ setup_https() {
 }
 
 # ===== 등록한 호스트명의 HTTPS =====
-registered_hosts() {  # 목록은 서비스 계정이 쓴 것이므로 호스트명 모양인 줄만 쓴다
+registered_hosts() {  # '호스트명 기준이름' 또는 '호스트명 -'. 서비스 계정이 쓴 목록이므로 모양이 맞는 줄만 쓴다
   [[ -f "$HOSTS_FILE" && ! -L "$HOSTS_FILE" ]] || return 0
-  head -c 65536 "$HOSTS_FILE" | grep -xE '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?' |
-    awk -v main="$DOMAIN" 'length($0) <= 253 && $0 != main' | sort -u | head -n 200
+  local name='([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?'
+  head -c 131072 "$HOSTS_FILE" | grep -xE "(\*\.)?$name( $name)?" | awk -v main="$DOMAIN" '
+    { parent = $1; sub(/^[^.]*\./, "", parent)
+      group = ($2 != "" && ($2 == parent || $2 == $1)) ? $2 : "-"
+      if (length($1) <= 253 && $1 != main) print $1, group }' | sort -u | head -n 200
 }
 
 addresses() { getent ahosts "$1" 2>/dev/null | awk '{print $1}' | sort -u; }
@@ -330,7 +333,7 @@ render_domains() {  # 호스트명마다 HTTPS_OF에 담긴 상태로 만든다
   nginx_style
   printf '# Tunneler가 관리합니다. 대시보드에서 경로를 바꾸면 다시 만들어집니다.\n'
   for host in "${HOSTS[@]}"; do
-    live="/etc/letsencrypt/live/$host"
+    live="/etc/letsencrypt/live/${LIVE_OF[$host]:-}"
     case "${HTTPS_OF[$host]}" in
       main) http_server "$host" redirect; https_server "$host" "$CERT" "$KEY" ;;
       ok) http_server "$host" redirect; https_server "$host" "$live/fullchain.pem" "$live/privkey.pem" ;;
@@ -362,38 +365,91 @@ write_hosts_status() {
   chmod 644 "$tmp"; mv -f "$tmp" "$HOSTS_STATUS"
 }
 
+sync_until_settled() {  # systemd는 작업이 도는 동안 바뀐 목록을 알려 주지 않는다
+  local before code=0
+  for _ in {1..20}; do
+    before="$(cksum "$HOSTS_FILE" 2>/dev/null)"
+    sync_domains || code=$?
+    [[ "$(cksum "$HOSTS_FILE" 2>/dev/null)" != "$before" ]] || break
+  done
+  return "$code"
+}
+
+has_cert() {  # 곧 만료될 인증서는 없는 것으로 보고 새로 받는다 (이 작업은 매시간 돈다)
+  local live="/etc/letsencrypt/live/$1"
+  [[ -s "$live/privkey.pem" ]] && openssl x509 -in "$live/fullchain.pem" -noout -checkend 7200 >/dev/null 2>&1
+}
+
+issue_by_http() {  # 호스트명 하나
+  certbot certonly --webroot -w "$ACME" -d "$1" --cert-name "$1" --non-interactive --agree-tos \
+    --keep-until-expiring --deploy-hook 'systemctl reload nginx'
+}
+
+issue_by_dns() {  # 기준 이름과 그 아래 이름 전부. 연결된 Cloudflare로 도메인 소유를 증명한다
+  local hook="$APP/.venv/bin/python $APP/cloudflare.py" old=()
+  [[ "$(certbot --help manual 2>/dev/null)" != *--manual-public-ip-logging-ok* ]] || old=(--manual-public-ip-logging-ok)
+  certbot certonly --manual --preferred-challenges dns -d "$1" -d "*.$1" --cert-name "_$1" --non-interactive --agree-tos \
+    --manual-auth-hook "$hook dns-auth $DATA/cloudflare.json" --manual-cleanup-hook "$hook dns-cleanup $DATA/cloudflare.json" \
+    "${old[@]}" --keep-until-expiring --deploy-hook 'systemctl reload nginx'
+}
+
 sync_domains() {
-  local host live record tries next last now
-  declare -gA HTTPS_OF=()
+  local host other group name record tries next last now retry
+  declare -gA HTTPS_OF=() LIVE_OF=() GROUP_OF=()
+  local -A used=()
   exec 9>"$ETC/domains.lock"; flock 9 || return 1
   DOMAIN="$(env_get "$ENV_FILE" BASE_DOMAIN)"
   [[ -n "$DOMAIN" ]] && command -v nginx >/dev/null || return 0
   grep -q '^upstream tunneler_app ' "$NGINX_CONF" 2>/dev/null || { echo "nginx is not managed by Tunneler"; return 0; }
   install -d -m 0700 "$DOMAINS_DIR"
   find_cert || true
-  mapfile -t HOSTS < <(registered_hosts)
+  HOSTS=()
+  while read -r host group; do
+    # Cloudflare에 연결하지 않은 와일드카드는 받아 둔 인증서가 있을 때만 맡는다
+    [[ "$group" != - || "$host" != \** ]] || has_cert "_${host#*.}" || continue
+    HOSTS+=("$host"); [[ "$group" == - ]] || GROUP_OF[$host]="$group"
+  done < <(registered_hosts)
+  # 대시보드에서 다시 시도를 누르면 번호가 바뀐다. 기다리던 시간을 없앤다
+  retry="$(sed -nE 's/^#retry ([0-9]{1,12})$/\1/p' "$HOSTS_FILE" 2>/dev/null | tail -n 1)"
+  if [[ -n "$retry" && "$retry" != "$(cat "$ETC/domains.retry" 2>/dev/null)" ]]; then
+    printf '%s\n' "$retry" >"$ETC/domains.retry"
+    while IFS= read -r record; do : >"$record"; done < <(find "$DOMAINS_DIR" -type f -size +0)
+  fi
   now="$(date +%s)"
   for host in "${HOSTS[@]}"; do
-    live="/etc/letsencrypt/live/$host"
-    if [[ -n "$CERT" ]] && cert_covers "$host"; then HTTPS_OF[$host]=main
-    elif [[ -s "$live/fullchain.pem" && -s "$live/privkey.pem" ]]; then HTTPS_OF[$host]=ok; touch "$DOMAINS_DIR/$host"
+    group="${GROUP_OF[$host]:-}"
+    if [[ -n "$CERT" ]] && cert_covers "${host/#\*/any}"; then HTTPS_OF[$host]=main; continue; fi
+    for name in "_$host" "_${host#*.}" "$host"; do  # 연결을 해제해도 받아 둔 인증서는 만료될 때까지 쓴다
+      has_cert "$name" || continue
+      HTTPS_OF[$host]=ok LIVE_OF[$host]="$name" used[$name]=1
+      touch "$DOMAINS_DIR/$name"
+      break
+    done
+    [[ -z "${HTTPS_OF[$host]:-}" ]] || continue
     # 설치할 때 HTTPS를 고르지 않았다면(약관에 동의한 계정이 없으면) 대신 발급받지 않는다
-    elif ! command -v certbot >/dev/null || ! compgen -G '/etc/letsencrypt/accounts/*/*/*/regr.json' >/dev/null; then HTTPS_OF[$host]=off
+    if ! command -v certbot >/dev/null || ! compgen -G '/etc/letsencrypt/accounts/*/*/*/regr.json' >/dev/null; then HTTPS_OF[$host]=off
     else HTTPS_OF[$host]=pending; fi
   done
   apply_domains || { echo "nginx rejected the hostname config"; return 1; }
   write_hosts_status
   for host in "${HOSTS[@]}"; do
     [[ "${HTTPS_OF[$host]}" == pending ]] || continue
-    record="$DOMAINS_DIR/$host"
+    group="${GROUP_OF[$host]:-}"
+    name="${group:+_}${group:-$host}"
+    record="$DOMAINS_DIR/$name"
+    used[$name]=1
     read -r tries next last < <(cat "$record" 2>/dev/null; echo) || true
     tries="${tries:-0}"
     if ((now < ${next:-0})); then HTTPS_OF[$host]="${last:-failed}"; continue; fi
-    if ! host_points_here "$host"; then
+    if [[ -z "$group" ]] && ! host_points_here "$host"; then
       HTTPS_OF[$host]=dns  # 인증기관에 묻기 전이라 횟수 제한과 상관없다. 매시간 다시 확인한다
-    elif certbot certonly --webroot -w "$ACME" -d "$host" --cert-name "$host" --non-interactive --agree-tos \
-        --keep-until-expiring --deploy-hook 'systemctl reload nginx'; then
-      HTTPS_OF[$host]=ok; : >"$record"
+    elif if [[ -n "$group" ]]; then issue_by_dns "$group"; else issue_by_http "$host"; fi; then
+      : >"$record"
+      for other in "${HOSTS[@]}"; do  # 같은 인증서를 쓰는 이름을 한꺼번에 켠다
+        [[ "${HTTPS_OF[$other]}" == pending ]] || continue
+        [[ "$other" == "$host" || ( -n "$group" && "${GROUP_OF[$other]:-}" == "$group" ) ]] || continue
+        HTTPS_OF[$other]=ok LIVE_OF[$other]="$name"
+      done
       apply_domains || true
     else
       HTTPS_OF[$host]=failed
@@ -402,11 +458,11 @@ sync_domains() {
     write_hosts_status
   done
   write_hosts_status
-  # 한 달 넘게 쓰지 않은 호스트명의 인증서는 갱신하지 않도록 지운다
+  # 한 달 넘게 쓰지 않은 인증서는 갱신하지 않도록 지운다
   while IFS= read -r record; do
-    host="${record##*/}"
-    [[ -n "${HTTPS_OF[$host]:-}" ]] && continue
-    [[ ! -d "/etc/letsencrypt/live/$host" ]] || certbot delete --non-interactive --cert-name "$host" || continue
+    name="${record##*/}"
+    [[ -z "${used[$name]:-}" ]] || continue
+    [[ ! -d "/etc/letsencrypt/live/$name" ]] || certbot delete --non-interactive --cert-name "$name" || continue
     rm -f "$record"
   done < <(find "$DOMAINS_DIR" -type f -mtime +30)
   return 0
@@ -544,7 +600,7 @@ turn_disable() {
 case "${1:-}" in
   --remove-firewall) fw_remove >>"$SETUP_LOG" 2>&1; exit 0 ;;
   --renew-cert) copy_cert; exit 0 ;;
-  --sync-domains) sync_domains 2>&1 | tee -a "$SETUP_LOG"; exit "${PIPESTATUS[0]}" ;;
+  --sync-domains) sync_until_settled 2>&1 | tee -a "$SETUP_LOG"; exit "${PIPESTATUS[0]}" ;;
   --turn-enable) shift; turn_enable "$@"; exit 0 ;;
   --turn-disable) turn_disable; exit 0 ;;
 esac

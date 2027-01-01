@@ -43,3 +43,6 @@ jobs:
             [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
             if ($errors) { $errors; exit 1 }
           }
+
+  windows:
+    uses: ./.github/workflows/windows.yml

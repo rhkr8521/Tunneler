@@ -29,16 +29,24 @@ jobs:
 
           ls -al dist
 
+      - name: Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+          path: dist
+
       - name: Upload dist artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-debs
           path: dist/*.deb
 
-      - name: GitHub Release (attach debs)
+      - name: GitHub Release (attach debs and the Windows installer)
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.deb
+          files: |
+            dist/*.deb
+            dist/TunnelerSetup.exe
 
   # 2. 배포 Job: 빌드된 패키지들을 APT 레포지토리(gh-pages)에 등록
   publish-apt:

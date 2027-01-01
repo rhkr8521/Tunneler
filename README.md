@@ -12,6 +12,7 @@
     -   **비공개 네트워크**: 공개하지 않고, 로그인한 컴퓨터만 내부망에 접속합니다.
 -   **끊기지 않는 연결**: 클라이언트마다 연결 4개를 쓰고, 같은 터널을 최대 25대에서 함께 실행할 수 있습니다.
 -   **로그인 접근 제어**: 경로마다 로그인을 요구하고, 들어올 사용자와 서비스 토큰을 정합니다.
+-   **Cloudflare 도메인 연결**: 이름과 도메인만 고르면 DNS 레코드와 HTTPS 인증서까지 자동으로 준비됩니다.
 -   **자동 HTTPS**: 등록한 도메인마다 인증서를 받아 적용하고 갱신합니다.
 -   **TURN 서버**: 화상 통화 앱용 중계와 임시 인증 발급 API. Cloudflare TURN과 같은 형식입니다.
 -   **접근 정책과 기록**: IP 차단과 허용, 봇 차단, 허용 시간, 일/주/월 대역폭 한도, 실시간 로그, Prometheus 지표
@@ -31,10 +32,11 @@
 ```
 .
 ├─ server/                서버 프로그램과 대시보드(web/)
-│  └─ server.py  routes.py(경로)  access.py(로그인)  turn.py(TURN)
+│  └─ server.py  routes.py(경로)  access.py(로그인)  turn.py(TURN)  cloudflare.py(DNS 연동)
 ├─ client/                클라이언트 프로그램(client.py)
 │  ├─ install.sh install.ps1 run.py   대시보드가 안내하는 설치 명령이 내려받는 파일
-│  └─ tunneler-client service.sh      설치한 뒤 쓰는 관리 명령
+│  ├─ tunneler-client service.sh      설치한 뒤 쓰는 관리 명령
+│  └─ windows/                        Windows 프로그램과 설치 파일
 ├─ packaging/             .deb 패키지 (build_deb.sh로 만듭니다)
 └─ tests/                 자동 테스트
 ```
@@ -49,8 +51,8 @@
     -   Python 3.8+, Nginx (자동 설치)
     -   도메인. DNS에 `example.com`과 `*.example.com`이 서버를 가리키게 합니다.
 -   **클라이언트**
-    -   systemd를 쓰는 Linux, macOS, Windows 10+, Docker
-    -   Python 3.8+ (Linux는 없으면 자동으로 설치)
+    -   systemd를 쓰는 Linux, macOS, Windows 10+ (64비트), Docker
+    -   Python 3.8+ (Linux는 없으면 자동으로 설치, Windows는 필요 없음)
 
 ### 1. 서버 설치 (Ubuntu/Debian)
 
@@ -81,7 +83,7 @@
     -   **상태와 로그**: `sudo tunneler-server status`, `sudo tunneler-server logs`
     -   **헬스 체크**: `curl -fsS https://<도메인>/_health`
 
-**HTTPS**: 설치할 때 HTTPS를 켜면, 대시보드에서 등록하는 호스트명마다 Let's Encrypt 인증서를 자동으로 받습니다. 보통 1분 안에 적용됩니다. 발급하지 못한 이유는 터널의 **경로** 화면에 나오고 매시간 다시 시도합니다. `*.dev.example.com` 같은 와일드카드 주소는 자동 발급 대상이 아닙니다. 와일드카드 인증서를 직접 발급받아 `/etc/letsencrypt/live/<도메인>/`에 두고 `sudo dpkg-reconfigure tunneler-server`를 실행하면 적용됩니다.
+**HTTPS**: 설치할 때 HTTPS를 켜면, 대시보드에서 등록하는 호스트명마다 Let's Encrypt 인증서를 자동으로 받습니다. 보통 1분 안에 적용됩니다. 발급하지 못한 이유는 터널의 **경로** 화면에 나오고 매시간 다시 시도합니다. `*.dev.example.com` 같은 와일드카드 주소는 [Cloudflare에 연결한 도메인](#cloudflare-도메인-연결)에서만 자동으로 발급됩니다. 다른 도메인은 와일드카드 인증서를 직접 발급받아 `/etc/letsencrypt/live/<도메인>/`에 두고 `sudo dpkg-reconfigure tunneler-server`를 실행하면 적용됩니다.
 
 **1.x에서 올리기**: 2.0은 1.x의 설정과 클라이언트를 이어받지 않습니다. 업데이트하면 설정을 처음부터 다시 묻고, 모든 컴퓨터를 대시보드에서 만든 터널로 다시 연결해야 합니다.
 
@@ -98,6 +100,8 @@
 
 3.  화면에 연결되었다고 나오면 **경로 추가**를 누릅니다. 이후에는 클라이언트 컴퓨터를 건드릴 필요가 없습니다.
 
+**Windows**는 명령 대신 프로그램으로 설치할 수 있습니다. 대시보드에서 `TunnelerSetup.exe`를 내려받아 실행하고, 열리는 창에 토큰을 붙여 넣으면 됩니다. 연결은 Windows 서비스가 맡으므로 창을 닫거나 로그아웃해도 유지됩니다. 상태 확인, 토큰 바꾸기, 중지는 시작 메뉴의 **Tunneler**에서 합니다. 설치 파일에 코드 서명이 없어 SmartScreen 경고가 나올 수 있습니다.
+
 Ubuntu/Debian에서 APT로 관리하려면 위의 APT 저장소를 등록한 뒤 `sudo apt install tunneler-client`를 실행하고 토큰을 붙여 넣으세요.
 
 | 명령 | 하는 일 |
@@ -110,9 +114,19 @@ Ubuntu/Debian에서 APT로 관리하려면 위의 APT 저장소를 등록한 뒤
 
 ## ⚙️ 사용법
 
-### 내 도메인 연결
+### Cloudflare 도메인 연결
 
-호스트명에 이름만 쓰면(`app`) 서버 도메인이 붙어 `app.example.com`이 됩니다. 다른 도메인(`shop.mydomain.net`)도 쓸 수 있습니다. 그 도메인의 DNS에 서버 도메인을 가리키는 CNAME을 추가하세요.
+`mydomain.net`이 Cloudflare에 있다면 한 번 연결해 두고 이름만 정하면 됩니다.
+
+1.  대시보드의 **도메인**에서 Cloudflare API 토큰을 붙여 넣습니다. 토큰에는 **영역 · DNS · 편집** 권한이 필요합니다.
+2.  터널에서 **경로 추가**를 누르고 이름에 `rb`, 도메인에 `mydomain.net`, 서비스에 `http://localhost:8888`을 입력합니다.
+3.  `https://rb.mydomain.net`으로 접속합니다. 도메인마다 처음 한 번은 인증서를 받느라 1분쯤 걸리고, 그다음 주소부터는 바로 열립니다.
+
+서버 도메인을 가리키는 CNAME을 만들고, 도메인 전체를 덮는 와일드카드 인증서를 DNS 인증으로 받습니다. 경로를 지우면 Tunneler가 만든 레코드만 지웁니다. 같은 이름의 레코드가 이미 있으면 바꾸지 않고 **경로** 화면에서 먼저 묻습니다. HTTPS는 서버를 설치할 때 켜 두어야 합니다.
+
+### 다른 도메인 연결
+
+Cloudflare에 없는 도메인은 경로를 추가할 때 **직접 입력**을 고르고 전체 주소(`shop.mydomain.net`)를 쓰세요. 그 도메인의 DNS에 서버 도메인을 가리키는 CNAME을 직접 추가해야 합니다.
 
 ### 로그인한 사람만 들어오게 하기
 
@@ -180,7 +194,7 @@ curl https://example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-servers 
 
 -   **Ubuntu/Debian Server**: `sudo apt remove tunneler-server` (설정과 터널 유지) 또는 `sudo apt purge tunneler-server` (모두 삭제)
 -   **클라이언트**: `sudo tunneler-client service uninstall`. APT로 설치했다면 이어서 `sudo apt purge tunneler-client`
--   **Windows 클라이언트**: 관리자 PowerShell에서 `& ([scriptblock]::Create((irm https://example.com/install.ps1))) -Uninstall`을 실행합니다.
+-   **Windows 클라이언트**: **설정 > 앱 > 설치된 앱**에서 Tunneler를 제거합니다. 토큰과 로그도 함께 지워집니다.
 
 ## 💡 트러블슈팅
 
@@ -202,6 +216,8 @@ python3 -m venv .venv && .venv/bin/pip install -r tests/requirements.txt
 .venv/bin/python -m pytest -n 8 tests
 packaging/build_deb.sh server 0.0.1   # dist/에 .deb를 만듭니다
 ```
+
+Windows 설치 파일은 [windows.yml](.github/workflows/windows.yml)이 만듭니다. 인터넷이 막힌 서버라면 `TunnelerSetup.exe`를 `/var/lib/tunneler/`에 넣어 두면 대시보드가 그 파일을 내려줍니다.
 
 ---
 

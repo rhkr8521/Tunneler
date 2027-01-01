@@ -39,6 +39,13 @@ const REASONS = {
   too_many_routes: L('터널 하나에 경로를 200개까지 만들 수 있습니다.', 'A tunnel can have up to 200 routes.'),
   routes_changed: L('다른 곳에서 경로가 바뀌었습니다. 다시 시도하세요.', 'The routes changed elsewhere. Try again.'),
   not_found: L('이미 삭제되었거나 없는 항목입니다.', 'That item no longer exists.'),
+  cf_bad_token: L('Cloudflare가 이 토큰을 거부했습니다. 토큰 전체를 복사했는지 확인하세요.', 'Cloudflare rejected this token. Check that you copied all of it.'),
+  cf_no_zones: L('이 토큰으로 볼 수 있는 도메인이 없습니다. Cloudflare에서 사용 중인 도메인을 토큰 권한에 포함하세요.', 'This token cannot see any domain. Include an active Cloudflare domain in its permissions.'),
+  cf_unreachable: L('Cloudflare에 연결할 수 없습니다. 잠시 뒤 다시 시도하세요.', 'Cannot reach Cloudflare. Try again shortly.'),
+  cf_forbidden: L('Cloudflare가 토큰을 거부했습니다. 만료되었거나 DNS 편집 권한이 없습니다. 도메인 화면에서 토큰을 바꾸세요.', 'Cloudflare refused the token. It has expired or cannot edit DNS. Replace it on the Domains page.'),
+  cf_error: L('Cloudflare가 요청을 처리하지 못했습니다', 'Cloudflare could not process the request'),
+  cf_not_connected: L('Cloudflare에 연결되어 있지 않거나 등록되지 않은 주소입니다.', 'Cloudflare is not connected, or the address is not registered.'),
+  cf_no_base_domain: L('서버 도메인이 없습니다. 서버에서 sudo tunneler-server setup을 먼저 실행하세요.', 'This server has no domain. Run sudo tunneler-server setup on it first.'),
   cross_origin: L('다른 주소에서 온 요청이라 거부되었습니다.', 'Rejected because the request came from another origin.'),
   forbidden_by_ip: L('이 IP에서는 대시보드를 쓸 수 없습니다.', 'The dashboard is not available from this IP address.'),
 };
@@ -143,7 +150,7 @@ async function api(path, data, method) {
   if (response.status === 401) { location.href = '/login' + location.hash; return { ok: false, reason: 'unauthorized' }; }
   try { return await response.json(); } catch { return { ok: false, reason: 'network' }; }
 }
-const explain = r => (REASONS[r.reason] || L('처리하지 못했습니다', 'Something went wrong') + ` (${r.reason})`) + (r.items && r.items.length ? `: ${r.items.join(', ')}` : '');
+const explain = r => (REASONS[r.reason] || L('처리하지 못했습니다', 'Something went wrong') + ` (${r.reason})`) + (r.items && r.items.length ? `: ${r.items.join(', ')}` : '') + (r.reason === 'cf_error' && r.detail ? `: ${r.detail}` : '');
 async function act(path, data, done, method) {
   const result = await api(path, data, method);
   if (result.ok) { if (done) toast(typeof done === 'function' ? done(result) : done); } else toast(explain(result), true);
@@ -196,7 +203,7 @@ function connect() {
       logSinks.forEach(f => f(msg.line));
     } else if (msg.kind === 'registration_alert') {
       const a = msg.alert;
-      toast(L(`연결이 거부됨: ${a.subdomain || a.peer_ip} (${ALERTS[a.reason] || a.reason})`, `Connection refused: ${a.subdomain || a.peer_ip} (${ALERTS[a.reason] || a.reason})`), true);
+      toast(L(`연결이 거부됨: ${a.tunnel || a.peer_ip} (${ALERTS[a.reason] || a.reason})`, `Connection refused: ${a.tunnel || a.peer_ip} (${ALERTS[a.reason] || a.reason})`), true);
     }
   };
   socket.onclose = async () => {
@@ -237,7 +244,7 @@ const dirty = form => { form.dataset.dirty = ''; };
 const clean = form => { delete form.dataset.dirty; };
 
 const NAV = [
-  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['users', L('로그인', 'Sign-in')], ['access', L('접근 정책', 'Access')],
+  ['', L('터널', 'Tunnels')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['access', L('접근 정책', 'Access')],
   ['alerts', L('거부된 연결', 'Refused')], ['logs', L('로그', 'Logs')],
 ];
 let navKey = '';
@@ -257,7 +264,7 @@ function route() {
   const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   parts = []; tickers.clear(); logSinks.clear(); eventSinks.clear();
   if (watching) watch('');
-  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), users: usersPage, access: accessPage, alerts: alertsPage, logs: logsPage }[name] || overview;
+  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), domains: domainsPage, users: usersPage, access: accessPage, alerts: alertsPage, logs: logsPage }[name] || overview;
   $('view').replaceChildren(...[page()].flat());
   renderNav();
 }
@@ -498,7 +505,7 @@ const PLATFORMS = {
   linux: ['Linux', L('Debian, Ubuntu, RHEL, Fedora, Arch 등 systemd를 쓰는 배포판', 'Any distribution with systemd, such as Debian, Ubuntu, RHEL, Fedora or Arch'),
     L('터미널에서 실행하세요.', 'Run this in a terminal.'), (o, t) => `curl -fsSL ${o}/install.sh | sudo bash -s -- ${t}`],
   mac: ['macOS', L('Apple Silicon과 Intel', 'Apple silicon and Intel'), L('터미널에서 실행하세요.', 'Run this in Terminal.'), (o, t) => `curl -fsSL ${o}/install.sh | sudo bash -s -- ${t}`],
-  windows: ['Windows', 'Windows 10, 11, Server 2016+', L('PowerShell을 관리자 권한으로 열고 실행하세요.', 'Open PowerShell as administrator and run this.'), (o, t) => `$env:TUNNEL_TOKEN='${t}'; irm ${o}/install.ps1 | iex`],
+  windows: ['Windows', 'Windows 10, 11, Server 2016+', L('또는 PowerShell을 관리자 권한으로 열고 이 명령 하나로 설치하세요.', 'Or open PowerShell as administrator and install with this one command.'), (o, t) => `$env:TUNNEL_TOKEN='${t}'; irm ${o}/install.ps1 | iex`],
   docker: ['Docker', L('이미지를 따로 받지 않고 공식 Python 이미지로 실행합니다', 'Runs on the official Python image, nothing else to pull'),
     L('Docker가 있는 컴퓨터에서 실행하세요. Docker Desktop이라면 경로의 서비스에 localhost 대신 host.docker.internal을 쓰세요.', 'Run this where Docker is installed. On Docker Desktop, use host.docker.internal instead of localhost in your routes.'),
     (o, t) => `docker run -d --name tunneler --restart unless-stopped --network host -e TUNNEL_TOKEN=${t} python:3.13-slim python -c "import urllib.request as u; exec(u.urlopen('${o}/run.py').read())"`],
@@ -514,9 +521,13 @@ function installSteps(id) {  // 운영체제 선택과 설치 명령
     holder.replaceChildren(
       h('div', { class: 'seg', role: 'group', 'aria-label': L('운영체제', 'Operating system') }, Object.entries(PLATFORMS).map(([key, [label]]) =>
         h('button', { type: 'button', 'aria-pressed': String(key === platform), onclick: () => { platform = key; store.set('platform', key); draw(); } }, label))),
-      h('p', { class: 'muted small' }, note), h('p', {}, where),
+      h('p', { class: 'muted small' }, note),
+      platform === 'windows' && h('div', { class: 'download' }, h('ol', { class: 'steps' },
+        h('li', {}, L('설치 프로그램을 내려받아 실행합니다.', 'Download the installer and run it.')), h('li', {}, L('열리는 창에 토큰을 붙여 넣고 연결을 누릅니다.', 'Paste the token into the window that opens and press Connect.'))),
+        h('div', { class: 'actions' }, h('a', { class: 'btn primary', href: '/TunnelerSetup.exe' }, L('설치 프로그램 내려받기', 'Download the installer')), secret && button(L('토큰 복사', 'Copy token'), () => copy(secret.token)))),
+      h('p', {}, where),
       command ? h('div', { class: 'command' }, h('pre', {}, shown ? command : command.replace(secret.token, 'eyJ' + '•'.repeat(12))),
-        h('div', { class: 'actions' }, button(L('명령 복사', 'Copy command'), () => copy(command), 'primary'), button(shown ? L('토큰 숨기기', 'Hide token') : L('토큰 보기', 'Show token'), () => { shown = !shown; draw(); }, 'plain'))) : h('p', { class: 'muted' }, L('불러오는 중…', 'Loading…')),
+        h('div', { class: 'actions' }, button(L('명령 복사', 'Copy command'), () => copy(command), platform === 'windows' ? '' : 'primary'), button(shown ? L('토큰 숨기기', 'Hide token') : L('토큰 보기', 'Show token'), () => { shown = !shown; draw(); }, 'plain'))) : h('p', { class: 'muted' }, L('불러오는 중…', 'Loading…')),
       h('p', { class: 'muted small' }, L('명령에는 이 터널의 토큰이 들어 있습니다. 토큰을 가진 사람은 이 터널로 연결할 수 있으니 다른 사람에게 보내지 마세요.', 'The command contains this tunnel’s token. Anyone who has it can connect as this tunnel, so keep it private.')),
       secret && !secret.https && h('p', { class: 'note warn' }, L('이 서버는 아직 HTTPS를 쓰지 않아 토큰과 내용이 암호화되지 않습니다. 서버에서 sudo tunneler-server setup을 실행해 HTTPS를 켜세요.', 'This server does not use HTTPS yet, so the token and your traffic are not encrypted. Run sudo tunneler-server setup on the server to turn it on.')));
   }
@@ -625,7 +636,7 @@ function routesTab(id, get) {
       const extras = [r.access && r.type === 'http' && L('로그인 필요', 'Sign-in required'), o.no_tls_verify && L('인증서 검사 안 함', 'No certificate check'), o.host_header && `Host: ${o.host_header}`, o.server_name && `SNI: ${o.server_name}`, o.connect_timeout && L(`연결 제한 ${o.connect_timeout}초`, `Connect within ${o.connect_timeout}s`)].filter(Boolean);
       const problem = r.error || r.last_error;
       return { cells: [at + 1,
-        h('span', { class: 'mono break' }, r.type === 'http' && !r.hostname.startsWith('*') ? h('a', { href: `${state.snap.https[r.hostname] === 'ok' ? 'https:' : location.protocol}//${address}${location.port && ':' + location.port}`, target: '_blank', rel: 'noopener' }, address) : address, r.path && h('span', { class: 'muted' }, ' ' + r.path), r.type === 'http' && httpsNote(r.hostname)),
+        h('span', { class: 'mono break' }, r.type === 'http' && !r.hostname.startsWith('*') ? h('a', { href: `${state.snap.https[r.hostname] === 'ok' ? 'https:' : location.protocol}//${address}${location.port && ':' + location.port}`, target: '_blank', rel: 'noopener' }, address) : address, r.path && h('span', { class: 'muted' }, ' ' + r.path), r.type === 'http' && hostNote(r.hostname)),
         KIND[r.type], h('span', { class: 'break' }, h('span', { class: 'mono' }, routeService(r) || h('span', { class: 'muted' }, '-')), extras.length > 0 && [h('br'), h('span', { class: 'muted small' }, extras.join(' · '))],
           problem && [h('br'), h('span', { class: 'problem small' }, serviceError(typeof problem === 'string' ? problem : problem.reason))]),
         r.description || '',
@@ -634,16 +645,29 @@ function routesTab(id, get) {
     })) : empty(L('검색 결과가 없습니다', 'No matches')));
   }
   const box = h('input', { type: 'search', placeholder: L('주소, 서비스, 설명 검색', 'Search address, service, description'), 'aria-label': L('경로 검색', 'Search routes'), style: 'width:17rem', oninput: () => { search = box.value.trim().toLowerCase(); draw(); } });
-  const part = { last: '', update() { const now = JSON.stringify([get(state.snap)?.routes, state.snap.https]); if (now !== part.last) { part.last = now; draw(); } } };
+  const part = { last: '', update() { const now = JSON.stringify([get(state.snap)?.routes, state.snap.https, state.snap.cloudflare.dns]); if (now !== part.last) { part.last = now; draw(); } } };
   parts.push(part);
   part.update();
   return panel(L('경로', 'Routes'), L('같은 호스트명의 경로는 위에서부터 검사하고, 처음 맞는 것이 요청을 처리합니다.', 'Routes for the same hostname are checked from the top, and the first match handles the request.'), [box, button(L('경로 추가', 'Add route'), () => routeDialog(id), 'primary')], holder);
 }
 
-function httpsNote(host) {  // 정상이면 아무것도 보이지 않는다
-  const note = { pending: L('HTTPS 인증서를 받는 중', 'Getting an HTTPS certificate'), dns: L('이 도메인이 아직 이 서버를 가리키지 않아 HTTPS를 켜지 못했습니다. 매시간 다시 확인합니다.', 'HTTPS is off because this domain does not point to this server yet. It is checked again every hour.'),
-    failed: L('인증서를 받지 못했습니다. 80 포트가 열려 있는지 확인하세요. 잠시 뒤 다시 시도합니다.', 'Could not get a certificate. Check that port 80 is open. It will be tried again later.') }[state.snap.https[host]];
-  return note && [h('br'), h('span', { class: 'small ' + (state.snap.https[host] === 'pending' ? 'muted' : 'problem') }, note)];
+function hostNote(host) {  // DNS와 HTTPS 상태. 정상이면 아무것도 보이지 않는다
+  const dns = state.snap.cloudflare.dns[host], https = state.snap.https[host];
+  const say = (text, kind = 'problem', extra) => [h('br'), h('span', { class: 'small ' + kind }, text, extra && ' ', extra)];
+  if (dns?.state === 'conflict') return say(L(`Cloudflare에 이미 다른 레코드가 있습니다 (${dns.detail}).`, `Cloudflare already has another record (${dns.detail}).`), 'problem', button(L('이 서버로 바꾸기', 'Point it here'), () => replaceRecord(host, dns.detail), 'plain small'));
+  if (dns?.state === 'failed') return say(REASONS[dns.code] + (dns.code === 'cf_error' ? `: ${dns.detail}` : ''));
+  if (dns?.state === 'pending') return say(L('Cloudflare에 DNS를 등록하는 중', 'Adding the DNS record to Cloudflare'), 'muted');
+  return {
+    pending: () => say(L('HTTPS 인증서를 받는 중', 'Getting an HTTPS certificate'), 'muted'),
+    dns: () => say(L('이 도메인이 아직 이 서버를 가리키지 않아 HTTPS를 켜지 못했습니다. 매시간 다시 확인합니다.', 'HTTPS is off because this domain does not point to this server yet. It is checked again every hour.'), 'problem', retryHttps()),
+    failed: () => say(dns ? L('인증서를 받지 못했습니다. 잠시 뒤 다시 시도합니다.', 'Could not get a certificate. It will be tried again later.')
+      : L('인증서를 받지 못했습니다. 80 포트가 열려 있는지 확인하세요. 잠시 뒤 다시 시도합니다.', 'Could not get a certificate. Check that port 80 is open. It will be tried again later.'), 'problem', retryHttps()),
+  }[https]?.();
+}
+const retryHttps = () => busy(L('지금 다시 시도', 'Try now'), () => act('/api/cloudflare/retry', {}, L('다시 시도합니다', 'Trying again')), 'plain small');
+async function replaceRecord(host, detail) {
+  if (await confirmDialog(L(`${host} 레코드를 바꿀까요?`, `Replace the record for ${host}?`), L(`지금 ${detail} 레코드를 지우고 이 서버를 가리키게 합니다. 그 주소에서 돌아가던 사이트는 더 이상 열리지 않습니다.`, `This deletes the current record (${detail}) and points the name to this server. Whatever it served until now stops being reachable.`), L('바꾸기', 'Replace')))
+    act('/api/cloudflare/replace', { hostname: host }, L('이 서버를 가리키도록 바꿨습니다', 'It now points to this server'));
 }
 
 function privateHelp(r) {
@@ -673,7 +697,12 @@ function routeDialog(id, edit) {
     ['udp', L('DNS, 게임, 음성 등 UDP를 쓰는 서비스입니다.', 'For services that use UDP, such as DNS, games or voice.')], ['private', L('공개하지 않고, 접속 권한이 있는 컴퓨터만 들어갑니다.', 'Not public. Only computers you allow can reach it.')]];
   const o = edit?.options || {}, input = (attrs = {}) => h('input', { spellcheck: 'false', autocapitalize: 'none', autocomplete: 'off', ...attrs });
   let type = edit?.type || 'http';
-  const host = input({ value: edit?.hostname || '', placeholder: 'app' }), path = input({ value: edit?.path || '', placeholder: '^/api/' });
+  const OWN = '', zones = state.snap.cloudflare.zones, domains = [...new Set([...zones, publicHost()])];
+  const under = name => domains.filter(d => name === d || name.endsWith('.' + d)).sort((a, b) => b.length - a.length)[0];
+  const home = edit?.hostname ? under(edit.hostname) ?? OWN : domains.includes(store.get('domain')) ? store.get('domain') : domains[0];
+  const host = input({ value: !edit?.hostname ? '' : home === OWN ? edit.hostname : edit.hostname === home ? '' : edit.hostname.slice(0, -home.length - 1) });
+  const domain = h('select', { 'aria-label': L('도메인', 'Domain') }, [...domains, OWN].map(d => h('option', { value: d, selected: d === home }, d || L('직접 입력', 'Enter in full'))));
+  const path = input({ value: edit?.path || '', placeholder: '^/api/' });
   const known = /^(https?|unix|unix\+tls|http_status):(?:\/\/)?(.*)$/.exec(edit?.service || '');
   const scheme = h('select', {}, [['http', 'HTTP'], ['https', 'HTTPS'], ['unix', L('Unix 소켓', 'Unix socket')], ['unix+tls', L('Unix 소켓 (TLS)', 'Unix socket (TLS)')], ['http_status', L('상태 코드로 응답', 'Fixed status code')], ['hello_world', SERVICES.hello_world]]
     .map(([v, t]) => h('option', { value: v, selected: v === (edit?.service === 'hello_world' ? 'hello_world' : known?.[1] || 'http') }, t)));
@@ -688,11 +717,15 @@ function routeDialog(id, edit) {
   const lockBox = h('div'), drawLock = () => lockBox.replaceChildren(...(locked.checked ? [rules(true)] : []));
   const access = () => ({ users: people.value(), tokens: programs.value(), hours: +hours.value || 24, bypass: bypass.value.split(/[\s,]+/).filter(Boolean) });
   const hostHint = h('span', { class: 'hint' }), serviceField = h('div'), fields = h('div', { class: 'stack' });
-  const fullHost = () => { const v = host.value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''); return v && !v.replace(/^\*\./, '').includes('.') ? `${v}.${publicHost()}` : v; };
+  const typed = () => host.value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '');
+  const fullHost = () => { const v = typed(), d = domain.value; return !d || v === d || v.endsWith('.' + d) ? v : v ? `${v}.${d}` : zones.includes(d) ? d : ''; };
   const hint = () => {
-    const full = fullHost();
-    hostHint.textContent = !full ? L(`이름만 쓰면 뒤에 .${publicHost()}이 붙습니다. 가진 도메인을 통째로 써도 됩니다.`, `A single name gets .${publicHost()} added. You can also enter a full domain you own.`)
-      : full.endsWith('.' + publicHost()) ? L(`주소: ${full}`, `Address: ${full}`) : L(`${full}의 DNS에 ${publicHost()}을 가리키는 CNAME을 추가해야 합니다.`, `Add a CNAME for ${full} that points to ${publicHost()} in its DNS.`);
+    const full = fullHost(), zone = zones.some(z => full === z || full.endsWith('.' + z));
+    host.placeholder = domain.value === OWN ? 'app.example.net' : 'app';
+    host.required = type === 'http' && !zones.includes(domain.value);
+    hostHint.replaceChildren(...(!full ? [L('앞에 붙일 이름을 입력하세요. 예: app', 'Enter the name to put in front, for example app.')]
+      : [h('strong', { class: 'break' }, `${zone && !Object.values(state.snap.https).includes('off') ? 'https:' : location.protocol}//${full}`), ' ', zone ? L('DNS와 HTTPS를 자동으로 설정합니다.', 'DNS and HTTPS are set up for you.')
+        : full.endsWith('.' + publicHost()) ? '' : L(`이 도메인의 DNS에 ${publicHost()}을 가리키는 CNAME을 추가해야 합니다.`, `Add a CNAME that points to ${publicHost()} in this domain’s DNS.`)]));
   };
   const drawService = () => {
     const kind = scheme.value;
@@ -702,10 +735,11 @@ function routeDialog(id, edit) {
     service.required = kind !== 'hello_world';
   };
   const draw = () => {
-    host.required = type === 'http'; target.required = type === 'tcp' || type === 'udp'; network.required = type === 'private';
+    hint(); target.required = type === 'tcp' || type === 'udp'; network.required = type === 'private';
     const [r0, r1] = type === 'udp' ? state.snap.udp_range : state.snap.tcp_range;
     fields.replaceChildren(...{
-      http: () => [h('label', { class: 'field' }, h('span', {}, L('호스트명', 'Hostname')), host, hostHint), h('div', { class: 'row tops' }, field(L('서비스 종류', 'Service type'), scheme), serviceField),
+      http: () => [h('div', { class: 'field' }, h('span', { id: 'host-label' }, L('공개할 주소', 'Public address')), h('div', { class: 'address' }, host, h('span', { class: 'dot' }, '.'), domain), hostHint,
+          !zones.length && h('a', { class: 'small', href: '#/domains', onclick: e => e.target.closest('dialog').close() }, L('Cloudflare 도메인 연결하기', 'Connect a Cloudflare domain'))), h('div', { class: 'row tops' }, field(L('서비스 종류', 'Service type'), scheme), serviceField),
         h('label', { class: 'check' }, locked, L('로그인한 사람만 들어올 수 있음', 'Require sign-in')), lockBox,
         h('details', { open: Object.keys(o).length > 0 || !!edit?.path }, h('summary', {}, L('추가 설정', 'More settings')), h('div', { class: 'stack' },
           field(L('경로 (정규식)', 'Path (regular expression)'), path, L('비워 두면 모든 경로에 적용됩니다. 예: ^/api/ 는 /api/로 시작하는 요청만 받습니다.', 'Leave empty to match every path. For example, ^/api/ matches only requests under /api/.')),
@@ -719,10 +753,16 @@ function routeDialog(id, edit) {
     target.placeholder = type === 'udp' ? 'localhost:53' : 'localhost:22';
   };
   const kinds = h('div', { class: 'kinds', role: 'radiogroup', 'aria-label': L('경로 종류', 'Route type') }, TYPES.map(([key, note]) => h('label', {}, h('input', { type: 'radio', name: 'route-type', value: key, checked: key === type, onchange: () => { type = key; draw(); } }), h('span', {}, h('strong', {}, KIND[key]), h('span', { class: 'muted small' }, note)))));
+  host.setAttribute('aria-labelledby', 'host-label');
   scheme.addEventListener('change', drawService);
+  service.addEventListener('input', () => {  // http://localhost:8888처럼 통째로 붙여 넣어도 된다
+    const pasted = /^(https?):\/\/(.*?)\/?$/.exec(service.value.trim());
+    if (pasted) { scheme.value = pasted[1]; drawService(); service.value = pasted[2]; service.focus(); }
+  });
   host.addEventListener('input', hint);
+  domain.addEventListener('change', hint);
   locked.addEventListener('change', drawLock);
-  hint(); drawLock(); drawService(); draw();
+  drawLock(); drawService(); draw();
   const collect = () => {
     const base = { type, description: description.value };
     if (type === 'private') return { ...base, network: network.value, access: access() };
@@ -734,7 +774,10 @@ function routeDialog(id, edit) {
   };
   formDialog(edit ? L('경로 수정', 'Edit route') : L('경로 추가', 'Add route'), [!edit && kinds, fields], L('저장', 'Save'), async () => {
     const r = await api(`/api/managed/${id}/routes${edit ? '/' + edit.id : ''}`, collect());
-    if (r.ok) toast(L('저장했습니다. 지금부터 적용됩니다.', 'Saved and already in effect.'));
+    if (r.ok) {
+      if (type === 'http') store.set('domain', domain.value || null);
+      toast(L('저장했습니다. 지금부터 적용됩니다.', 'Saved and already in effect.'));
+    }
     return r;
   }, true);
   ({ http: host, private: network }[type] || target).focus();
@@ -998,6 +1041,52 @@ function turnKeyPage(id) {
 }
 
 /* ===== 로그인 사용자와 서비스 토큰 ===== */
+const TOKEN_PAGE = 'https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=%2A&zoneId=all&name=Tunneler';
+function domainsPage() {
+  const connectForm = () => {
+    const token = h('input', { type: 'password', required: true, autocomplete: 'off', spellcheck: 'false' });
+    return { token, fields: [h('ol', { class: 'steps' },
+      h('li', {}, h('a', { href: TOKEN_PAGE, target: '_blank', rel: 'noopener' }, L('Cloudflare에서 토큰 만들기', 'Create a token at Cloudflare')), L('를 열고 로그인합니다.', ' and sign in.')),
+      h('li', {}, L('권한이 영역 · DNS · 편집인지 확인합니다. 일부 도메인만 쓰려면 영역 리소스에서 고릅니다.', 'Check that the permission is Zone · DNS · Edit. To allow only some domains, choose them under Zone Resources.')),
+      h('li', {}, L('만든 토큰을 복사해 아래에 붙여 넣습니다.', 'Copy the token and paste it below.'))), field(L('API 토큰', 'API token'), token, L('이 서버에만 저장하고 다시 보여 주지 않습니다.', 'Stored only on this server and never shown again.'))] };
+  };
+  const send = token => api('/api/cloudflare/connect', { token: token.value });
+  const connected = L('Cloudflare를 연결했습니다', 'Cloudflare is connected');
+  const replaceToken = () => {
+    const form = connectForm();
+    formDialog(L('토큰 바꾸기', 'Replace the token'), form.fields, L('바꾸기', 'Replace'), async () => { const r = await send(form.token); if (r.ok) toast(connected); return r; }, true);
+    form.token.focus();
+  };
+  const disconnect = async () => {
+    if (await confirmDialog(L('Cloudflare 연결을 해제할까요?', 'Disconnect Cloudflare?'), L('저장한 토큰을 지웁니다. 이미 만든 DNS 레코드는 남아 있어 지금 주소는 계속 열립니다. 인증서는 만료되면 주소마다 따로 받고, *.로 시작하는 주소는 그때부터 HTTPS를 쓸 수 없습니다.', 'This deletes the stored token. Existing DNS records stay, so your addresses keep working. When the certificates expire, each address gets its own, and addresses starting with *. lose HTTPS.'), L('연결 해제', 'Disconnect')))
+      act('/api/cloudflare/disconnect', {}, L('연결을 해제했습니다', 'Disconnected'));
+  };
+  const hosts = d => d.tunnels.flatMap(t => t.routes.filter(r => r.type === 'http').map(r => [r.hostname, t.id, t.name]));
+  const inZone = (host, zone) => host === zone || host.endsWith('.' + zone);
+  return [h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('도메인', 'Domains')), h('p', {}, L('Cloudflare에 있는 도메인을 연결하면 주소를 만들 때 DNS와 HTTPS가 자동으로 설정됩니다.', 'Connect domains you keep at Cloudflare, and DNS and HTTPS are set up whenever you add an address.')))),
+    live(d => [d.cloudflare.connected, d.cloudflare.zones, d.cloudflare.proxied, d.cloudflare.error, hosts(d), Object.values(d.https).includes('off')], ([on, zones, proxied, error, list, off]) => {
+      if (!on) {
+        const form = connectForm(), problem = h('p', { class: 'form-error', role: 'alert', hidden: true }), submit = h('button', { class: 'btn primary', type: 'submit' }, L('연결', 'Connect'));
+        return panel(L('Cloudflare 연결', 'Connect Cloudflare'), null, null, body(h('form', { class: 'stack narrow', onsubmit: async e => {
+          e.preventDefault(); submit.disabled = true;
+          const r = await send(form.token);
+          submit.disabled = false; problem.hidden = r.ok;
+          if (r.ok) { document.activeElement.blur(); toast(connected); } else problem.textContent = explain(r);
+        } }, form.fields, problem, h('div', {}, submit))));
+      }
+      const proxy = h('input', { type: 'checkbox', checked: proxied, onchange: async () => { if (!(await act('/api/cloudflare/proxied', { on: proxy.checked }, L('저장했습니다', 'Saved'))).ok) proxy.checked = proxied; } });
+      return [error && h('p', { class: 'note warn' }, REASONS[error] || error),
+        off && h('p', { class: 'note warn' }, L('이 서버는 HTTPS를 켜지 않고 설치되어 인증서를 받지 못합니다. 서버에서 sudo tunneler-server setup을 실행해 HTTPS를 켜세요.', 'This server was installed without HTTPS, so it cannot get certificates. Run sudo tunneler-server setup on it to turn HTTPS on.')),
+        panel(L('연결된 도메인', 'Connected domains'), null, [button(L('토큰 바꾸기', 'Replace token'), replaceToken), button(L('연결 해제', 'Disconnect'), disconnect, 'danger')],
+          table([{ label: L('도메인', 'Domain') }, { label: L('사용 중인 주소', 'Addresses in use') }], zones.map(z => {
+            const used = list.filter(([host]) => inZone(host, z) && !zones.some(other => other.length > z.length && inZone(host, other)));
+            return { cells: [h('strong', { class: 'break' }, z), used.length ? h('span', { class: 'routes' }, used.map(([host, id]) => h('a', { class: 'mono', href: tunnelUrl(id, 'routes') }, host))) : h('span', { class: 'muted' }, L('없음', 'None'))] };
+          }))),
+        panel(L('Cloudflare 프록시', 'Cloudflare proxy'), L('방문자가 Cloudflare를 거쳐 들어와 이 서버의 IP가 가려집니다. 파일은 한 번에 100MB까지만 올릴 수 있습니다(무료 요금제).', 'Visitors come through Cloudflare, which hides this server’s IP address. Uploads are limited to 100 MB each on the free plan.'), null,
+          body(h('div', { class: 'stack' }, h('label', { class: 'check' }, proxy, L('웹 주소에 프록시 사용', 'Use the proxy for web addresses')), h('p', { class: 'muted small' }, L('켠다면 Cloudflare의 SSL/TLS 설정을 전체(엄격)로 정하세요. a.b.example.com처럼 두 단계 아래 이름에는 적용되지 않습니다.', 'If you turn this on, set SSL/TLS to Full (strict) at Cloudflare. It does not apply to names two levels down, such as a.b.example.com.')))))];
+    })];
+}
+
 function usersPage() {
   const secret = () => h('input', { type: 'password', required: true, minlength: 8, maxlength: 200, autocomplete: 'new-password' });
   const addUser = () => {
@@ -1034,7 +1123,6 @@ function usersPage() {
       tokens.map(t => ({ cells: [h('strong', {}, t.name), h('span', { class: 'mono break' }, t.id), last(t.last_used), button(L('삭제', 'Delete'), () => removeToken(t), 'plain danger')] }))) : empty(L('아직 토큰이 없습니다', 'No tokens yet'))))];
 }
 
-/* ===== 토큰 ===== */
 /* ===== 접근 정책 ===== */
 const lines = text => text.split(/[\s,]+/).filter(Boolean);
 function ruleList({ title, note, read, placeholder, save }) {

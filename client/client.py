@@ -690,9 +690,9 @@ async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp
         backoff = min(backoff * 2, MAX_BACKOFF)
 
 
-async def run_client(config: Config) -> None:
-    """종료 신호를 받을 때까지 연결을 유지한다."""
-    stop = asyncio.Event()
+async def run_client(config: Config, stop: Optional[asyncio.Event] = None) -> None:
+    """종료 신호를 받거나 stop이 켜질 때까지 연결을 유지한다."""
+    stop = stop or asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
