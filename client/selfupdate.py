@@ -13,10 +13,11 @@ import urllib.request
 from typing import Callable, Optional, Tuple
 
 RELEASES = "https://github.com/rhkr8521/Tunneler/releases/"
-SETUP, LIMIT = "TunnelerSetup.exe", 200 * 1024 * 1024
+MAC = sys.platform == "darwin"
+SETUP, LIMIT = "Tunneler.pkg" if MAC else "TunnelerSetup.exe", 200 * 1024 * 1024
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 # 관리자만 쓸 수 있는 설치 폴더에 받는다. 확인한 파일을 다른 프로그램이 바꿔치기할 수 없다
-FOLDER = os.path.join(os.path.dirname(sys.executable), "update")
+FOLDER = "/Library/Application Support/Tunneler/update" if MAC else os.path.join(os.path.dirname(sys.executable), "update")
 
 
 class UpdateError(Exception):
@@ -54,7 +55,7 @@ def latest() -> str:
 def download(version: str, progress: Callable[[int], None], folder: str = "") -> str:
     """설치 파일을 받아 위치를 돌려준다. progress에는 받은 비율(%)을 알린다."""
     folder, base = folder or FOLDER, f"{RELEASES}download/v{version}/"
-    path = os.path.join(folder, f"TunnelerSetup-{version}.exe")
+    path = os.path.join(folder, f"-{version}".join(os.path.splitext(SETUP)))
     clean(folder)
     try:
         with urllib.request.urlopen(base + "SHA256SUMS", timeout=20) as r:
@@ -87,7 +88,7 @@ def clean(folder: str = "") -> None:
 
 
 def launch(path: str) -> subprocess.Popen:
-    """조용히 설치한다. 설치 프로그램이 이 창을 닫고, 끝나면 새 창을 연다."""
+    """Windows에서 조용히 설치한다. 설치 프로그램이 이 창을 닫고, 끝나면 새 창을 연다."""
     import ctypes
     ctypes.windll.kernel32.SetDllDirectoryW(None)  # 이 프로그램의 DLL 폴더를 물려주지 않는다
     env = {k: v for k, v in os.environ.items() if k != "TUNNEL_TOKEN"}

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from conftest import AUTH, ROOT
 
-spec = importlib.util.spec_from_file_location("winupdate", ROOT / "client/windows/update.py")
+spec = importlib.util.spec_from_file_location("winupdate", ROOT / "client/selfupdate.py")
 win = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(win)
 SETUP = b"MZ" + bytes(range(256)) * 2000

@@ -233,7 +233,7 @@ details .stack { padding-top: .9rem; }
 dialog.wide { max-height: calc(100vh - 2rem); overflow: auto; }
 .events { border-top: 1px solid var(--line); height: min(62vh, 40rem); overflow: auto; font-size: .9rem; }
 .events > p { padding: 1.9rem 1.15rem; text-align: center; }
-.event { display: grid; grid-template-columns: 5rem 3.4rem 1fr auto; gap: .8rem; padding: .35rem 1.15rem; border-bottom: 1px solid var(--line); align-items: baseline; }
+.event { display: grid; grid-template-columns: 7.6rem 3.4rem 1fr auto; gap: .8rem; padding: .35rem 1.15rem; border-bottom: 1px solid var(--line); align-items: baseline; }
 .event .what { font-weight: 600; font-variant-numeric: tabular-nums; }
 .event.bad .what { color: var(--danger); }
 

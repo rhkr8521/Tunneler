@@ -65,12 +65,18 @@
           <p class="muted"><span lang="ko">코드 서명이 없어 Windows가 경고를 보일 수 있습니다.</span><span lang="en">It is not code-signed, so Windows may show a warning.</span></p>
         </section>
         <section>
+          <h3>macOS</h3>
+          <p><span lang="ko">설치한 뒤 열리는 창에 토큰을 붙여 넣으세요. macOS 13 이상, Apple 칩과 Intel.</span><span lang="en">Paste the token into the window that opens after setup. macOS 13 or later, Apple silicon and Intel.</span></p>
+          <a class="btn primary" href="https://github.com/rhkr8521/Tunneler/releases/download/v{{VERSION}}/Tunneler.pkg"><span lang="ko">설치 파일 내려받기</span><span lang="en">Download the installer</span></a>
+          <p class="muted"><span lang="ko">코드 서명이 없어 처음에는 막힙니다. <strong>시스템 설정 &gt; 개인정보 보호 및 보안 &gt; 그래도 열기</strong>를 누르세요.</span><span lang="en">It is not code-signed, so macOS blocks it at first. Choose <strong>System Settings &gt; Privacy &amp; Security &gt; Open Anyway</strong>.</span></p>
+        </section>
+        <section>
           <h3>Ubuntu, Debian</h3>
           <p><span lang="ko">설치 중에 토큰을 묻습니다. apt로 업데이트됩니다.</span><span lang="en">Setup asks for the token. Updates come through apt.</span></p>
           <div class="command"><pre id="c-client">sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- client</pre><button type="button" class="btn" data-copy="c-client"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
         </section>
         <section>
-          <h3><span lang="ko">macOS, Docker, 다른 Linux</span><span lang="en">macOS, Docker, other Linux</span></h3>
+          <h3><span lang="ko">Docker, 다른 Linux</span><span lang="en">Docker, other Linux</span></h3>
           <p><span lang="ko">터널을 만들면 대시보드에 바로 쓸 수 있는 명령이 나옵니다.</span><span lang="en">The dashboard shows a ready-made command once you create a tunnel.</span></p>
         </section>
       </div>
@@ -129,10 +135,10 @@
       <h3><span lang="ko">서버</span><span lang="en">Server</span></h3>
       <div class="command"><pre id="c-update">sudo apt update &amp;&amp; sudo apt install tunneler-server</pre><button type="button" class="btn" data-copy="c-update"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
       <p class="muted"><span lang="ko">서버가 여러 대라면 한 대씩 업데이트하세요.</span><span lang="en">With several servers, update them one at a time.</span></p>
-      <h3>Linux, macOS</h3>
+      <h3>Linux</h3>
       <div class="command"><pre id="c-update-client">sudo tunneler-client update</pre><button type="button" class="btn" data-copy="c-update-client"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
-      <h3>Windows</h3>
-      <p><span lang="ko">시작 메뉴의 <strong>Tunneler</strong>를 열고 <strong>업데이트</strong>를 누르세요.</span><span lang="en">Open <strong>Tunneler</strong> from the Start menu and choose <strong>Update</strong>.</span></p>
+      <h3>Windows, macOS</h3>
+      <p><span lang="ko"><strong>Tunneler</strong>를 열고 <strong>업데이트</strong>를 누르세요.</span><span lang="en">Open <strong>Tunneler</strong> and choose <strong>Update</strong>.</span></p>
     </div>
     <div>
       <h2><span lang="ko">저장소 직접 등록</span><span lang="en">Add the repository yourself</span></h2>

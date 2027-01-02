@@ -48,7 +48,7 @@ pre { font: .9rem/1.6 var(--mono); background: var(--code); border-radius: 7px; 
 code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
 .steps pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .command { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; align-items: start; }
-.ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1.6rem 2.4rem; }
+.ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1.6rem 2.4rem; }
 .ways section { display: grid; gap: .6rem; align-content: start; justify-items: start; border-top: 2px solid var(--line); padding-top: 1rem; }
 .ways .command { grid-template-columns: minmax(0, 1fr); justify-items: end; width: 100%; }
 .ways pre { width: 100%; }

@@ -16,7 +16,12 @@ main() {
     stop "이 시스템은 systemd를 쓰지 않습니다. 대시보드의 Docker 명령을 사용하세요." "This system does not run systemd. Use the Docker command from the dashboard."
   fi
 
-  # APT 패키지로 설치한 클라이언트는 토큰만 바꾼다
+  # 설치 파일이나 APT 패키지로 설치한 클라이언트는 토큰만 바꾼다
+  local mac="/Library/Application Support/Tunneler/client/tunneler-client"
+  if [[ -x "$mac" ]]; then
+    [[ "$token" != --no-service ]] || { say "이미 설치되어 있습니다." "Already installed."; exit 0; }
+    TUNNEL_TOKEN="$token" exec "$mac" service install
+  fi
   if command -v dpkg-query >/dev/null && [[ "$(dpkg-query -W -f '${Status}' tunneler-client 2>/dev/null || true)" == *' installed' ]]; then
     [[ -f $app/service.sh ]] || stop "설치된 클라이언트가 오래되었습니다. 먼저 실행하세요: sudo apt update && sudo apt install tunneler-client" "The installed client is too old. Run first: sudo apt update && sudo apt install tunneler-client"
     [[ "$token" != --no-service ]] || { say "이미 설치되어 있습니다." "Already installed."; exit 0; }

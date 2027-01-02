@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
-import re
 import sys
 import threading
 
@@ -21,38 +19,9 @@ import win32serviceutil
 
 import client
 import manage
+from desktop import Status
 
 LOG_LIMIT = 5 * 1024 * 1024
-
-
-class Status:
-    """로그에 남는 연결 상태를 창 프로그램이 읽을 수 있게 파일로도 남긴다."""
-
-    def __init__(self) -> None:
-        self.links, self.name, self.error = set(), "", ""
-
-    def log(self, message: str) -> None:
-        print(message, flush=True)
-        before = (len(self.links), self.name, self.error)
-        opened = re.match(r"\[OK\] 터널 '(.*)'에 연결했습니다 \(연결 (\d+)/", message)
-        closed = re.match(r"\[WARN\] (.*) \(연결 (\d+)\) - ", message)
-        if opened:
-            self.links.add(opened.group(2))
-            self.name, self.error = opened.group(1), ""
-        elif closed:
-            self.links.discard(closed.group(2))
-            if not self.links and not self.error.startswith("[ERR]"):
-                self.error = closed.group(1)
-        elif message.startswith("[ERR]"):
-            self.error = message
-        if before != (len(self.links), self.name, self.error):
-            self.save()
-
-    def save(self) -> None:
-        with contextlib.suppress(OSError):  # 창이 읽는 중이면 다음 변화 때 쓴다
-            with open(manage.STATUS_FILE + ".tmp", "w", encoding="utf-8") as f:
-                json.dump({"links": len(self.links), "name": self.name, "error": self.error}, f, ensure_ascii=False)
-            os.replace(manage.STATUS_FILE + ".tmp", manage.STATUS_FILE)
 
 
 class Service(win32serviceutil.ServiceFramework):
@@ -74,11 +43,11 @@ class Service(win32serviceutil.ServiceFramework):
         with contextlib.suppress(OSError):
             if os.path.getsize(manage.LOG_FILE) > LOG_LIMIT:
                 os.replace(manage.LOG_FILE, manage.LOG_FILE + ".1")
-        client.log = Status().log
+        client.notify = Status(manage.STATUS_FILE).update
         config = client.parse_service(["--env-file", manage.ENV_FILE, "--log-file", manage.LOG_FILE])
         sys.__stdout__, sys.__stderr__ = sys.stdout, sys.stderr  # 서비스에는 콘솔이 없어 종료할 때 None을 비우려다 오류가 난다
         asyncio.run(self.main(config))
-        client.log("[EXIT] 종료했습니다")
+        client.log(client.T("[EXIT] 종료했습니다", "[EXIT] Stopped"))
 
     async def main(self, config: client.Config) -> None:
         stop, loop = asyncio.Event(), asyncio.get_running_loop()
@@ -99,12 +68,13 @@ def install(argv) -> int:
     try:
         manage.connect(token)
     except manage.BadToken:
-        print("[ERR] 토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.", file=sys.stderr)
+        print(client.T("[ERR] 토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.", "[ERR] That token is not valid. Copy all of it from the dashboard again."), file=sys.stderr)
         return 2
     return 0
 
 
 def main() -> None:
+    os.environ.setdefault("TUNNELER_LANG", "ko" if manage.korean() else "en")
     command, rest = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
     if command == "windows-service":
         servicemanager.Initialize()

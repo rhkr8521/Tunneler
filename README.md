@@ -91,7 +91,7 @@ sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- s
 ### 3. 컴퓨터 연결하기
 
 1. 대시보드에서 **터널 만들기**를 누르고 이름을 정합니다.
-2. 운영체제를 고르고, 나온 명령을 공개할 컴퓨터에서 실행합니다. **Windows**는 `TunnelerSetup.exe`를 설치하고 토큰을 붙여 넣습니다.
+2. 운영체제를 고르고, 나온 명령을 공개할 컴퓨터에서 실행합니다. **Windows**는 `TunnelerSetup.exe`, **Mac**은 `Tunneler.pkg`를 설치하고 토큰을 붙여 넣습니다.
 3. 연결되면 **경로 추가**를 눌러 주소와 서비스를 등록합니다. 예: `photo.example.com` → `http://localhost:8888`
 
 이후에는 클라이언트 컴퓨터를 건드릴 필요가 없습니다.
@@ -138,8 +138,8 @@ sudo bash -c "$(curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh)" -- s
 | 대상 | 방법 |
 |---|---|
 | 서버 | `sudo apt update && sudo apt install tunneler-server`<br>여러 대라면 한 대씩, **정상**으로 돌아온 뒤 다음 서버를 업데이트합니다. |
-| Linux, macOS 클라이언트 | `sudo tunneler-client update` |
-| Windows 클라이언트 | 시작 메뉴의 **Tunneler**를 열고 **업데이트**를 누릅니다. |
+| Linux 클라이언트 | `sudo tunneler-client update` |
+| Windows, macOS 클라이언트 | **Tunneler**를 열고 **업데이트**를 누릅니다. |
 
 ## 더 알아보기
 

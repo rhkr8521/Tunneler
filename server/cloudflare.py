@@ -98,7 +98,7 @@ class Cloudflare:
                 with open(path, encoding="utf-8") as f:
                     self.data = json.load(f)
             except ValueError:
-                log("CLOUDFLARE 설정 파일이 손상되었습니다. 대시보드에서 다시 연결하세요.")
+                log("CLOUDFLARE the settings file is damaged; connect again in the dashboard")
 
     @property
     def zones(self) -> List[Dict[str, str]]:

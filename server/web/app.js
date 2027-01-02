@@ -593,10 +593,16 @@ function createPage() {
 
 const PLATFORMS = {
   linux: ['Linux', null, (o, t) => `curl -fsSL ${o}/install.sh | sudo bash -s -- ${t}`],
-  mac: ['macOS', null, (o, t) => `curl -fsSL ${o}/install.sh | sudo bash -s -- ${t}`],
+  mac: ['macOS', L('또는 터미널에서 실행하세요.', 'Or run this in Terminal.'), (o, t) => `curl -fsSL ${o}/install.sh | sudo bash -s -- ${t}`],
   windows: ['Windows', L('또는 PowerShell(관리자)에서 실행하세요.', 'Or run this in PowerShell as administrator.'), (o, t) => `$env:TUNNEL_TOKEN='${t}'; irm ${o}/install.ps1 | iex`],
   docker: ['Docker', L('Docker Desktop에서는 경로의 서비스에 localhost 대신 host.docker.internal을 쓰세요.', 'On Docker Desktop, use host.docker.internal instead of localhost in your routes.'),
     (o, t) => `docker run -d --name tunneler --restart unless-stopped --network host -e TUNNEL_TOKEN=${t} python:3.13-slim python -c "import urllib.request as u; exec(u.urlopen('${o}/run.py').read())"`],
+};
+const SETUPS = {
+  windows: ['/TunnelerSetup.exe', L('설치 프로그램을 내려받아 실행합니다.', 'Download the installer and run it.'), L('열리는 창에 토큰을 붙여 넣고 연결을 누릅니다.', 'Paste the token into the window that opens and press Connect.')],
+  mac: ['/Tunneler.pkg', L('설치 파일을 내려받아 엽니다. macOS 13 이상에서 됩니다.', 'Download the installer and open it. It needs macOS 13 or later.'),
+    L('열리지 않으면 시스템 설정 > 개인정보 보호 및 보안에서 그래도 열기를 누릅니다.', 'If it is blocked, press Open Anyway in System Settings > Privacy & Security.'),
+    L('설치가 끝나고 열리는 창에 토큰을 붙여 넣고 연결을 누릅니다.', 'Paste the token into the window that opens after setup and press Connect.')],
 };
 const guessPlatform = () => /win/i.test(navigator.userAgent) ? 'windows' : /mac/i.test(navigator.userAgent) ? 'mac' : 'linux';
 
@@ -609,12 +615,11 @@ function installSteps(id) {  // 운영체제 선택과 설치 명령
     holder.replaceChildren(...[
       h('div', { class: 'seg', role: 'group', 'aria-label': L('운영체제', 'Operating system') }, Object.entries(PLATFORMS).map(([key, [label]]) =>
         h('button', { type: 'button', 'aria-pressed': String(key === platform), onclick: () => { platform = key; store.set('platform', key); draw(); } }, label))),
-      platform === 'windows' && h('div', { class: 'download' }, h('ol', { class: 'steps' },
-        h('li', {}, L('설치 프로그램을 내려받아 실행합니다.', 'Download the installer and run it.')), h('li', {}, L('열리는 창에 토큰을 붙여 넣고 연결을 누릅니다.', 'Paste the token into the window that opens and press Connect.'))),
-        h('div', { class: 'actions' }, secret && button(L('토큰 복사', 'Copy token'), () => copy(secret.token)), h('a', { class: 'btn primary', href: '/TunnelerSetup.exe' }, L('설치 프로그램 내려받기', 'Download the installer')))),
+      SETUPS[platform] && h('div', { class: 'download' }, h('ol', { class: 'steps' }, SETUPS[platform].slice(1).map(step => h('li', {}, step))),
+        h('div', { class: 'actions' }, secret && button(L('토큰 복사', 'Copy token'), () => copy(secret.token)), h('a', { class: 'btn primary', href: SETUPS[platform][0] }, L('설치 프로그램 내려받기', 'Download the installer')))),
       where && h('p', {}, where),
       command ? h('div', { class: 'command' }, h('pre', {}, shown ? command : command.replace(secret.token, 'eyJ' + '•'.repeat(12))),
-        h('div', { class: 'actions' }, button(shown ? L('토큰 숨기기', 'Hide token') : L('토큰 보기', 'Show token'), () => { shown = !shown; draw(); }, 'plain'), button(L('명령 복사', 'Copy command'), () => copy(command), platform === 'windows' ? '' : 'primary'))) : h('p', { class: 'muted' }, L('불러오는 중…', 'Loading…')),
+        h('div', { class: 'actions' }, button(shown ? L('토큰 숨기기', 'Hide token') : L('토큰 보기', 'Show token'), () => { shown = !shown; draw(); }, 'plain'), button(L('명령 복사', 'Copy command'), () => copy(command), SETUPS[platform] ? '' : 'primary'))) : h('p', { class: 'muted' }, L('불러오는 중…', 'Loading…')),
       h('p', { class: 'muted small' }, L('명령에 토큰이 들어 있으니 다른 사람에게 보내지 마세요.', 'The command contains the token. Keep it private.')),
       secret && !secret.https && h('p', { class: 'note warn' }, L('이 서버는 아직 HTTPS를 쓰지 않아 토큰과 내용이 암호화되지 않습니다. 서버에서 sudo tunneler-server setup을 실행해 HTTPS를 켜세요.', 'This server does not use HTTPS yet, so the token and your traffic are not encrypted. Run sudo tunneler-server setup on the server to turn it on.'))].filter(Boolean));
   }
@@ -1076,6 +1081,7 @@ const EVENTS = {
   disconnected_by_admin: e => L(`대시보드에서 ${e.replica || '모든 복제본'} 연결을 끊음`, `${e.replica || 'All replicas'} disconnected from the dashboard`),
   token_rotated: () => L('토큰을 교체함', 'Token replaced'), routes_changed: e => L(`경로를 변경함 (${e.count ?? ''}개)`, `Routes changed (${e.count ?? ''})`), warning: e => e.message || '',
 };
+const stamp = at => `${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${at.toLocaleTimeString('en-GB')}`;
 function eventsTab(id) {
   let items = [], paused = false, filter = '';
   const box = h('div', { class: 'events', tabindex: 0, 'aria-label': L('실시간 로그', 'Live log') });
@@ -1083,7 +1089,7 @@ function eventsTab(id) {
   const match = e => !filter || [text(e), e.ip, e.error, placeName(e.country), e.country].some(x => (x || '').toLowerCase().includes(filter));
   const line = e => {
     const bad = e.error || e.status >= 500, note = e.error ? serviceError(e.error) : '';
-    return h('div', { class: 'event' + (bad ? ' bad' : '') }, h('time', { class: 'muted num' }, new Date(e.at).toLocaleTimeString('en-GB')),
+    return h('div', { class: 'event' + (bad ? ' bad' : '') }, h('time', { class: 'muted num' }, stamp(new Date(e.at))),
       h('span', { class: 'what' }, e.kind === 'http' ? String(e.status || '-') : ['tcp', 'udp'].includes(e.kind) ? e.kind.toUpperCase() : L('터널', 'Tunnel')),
       h('span', { class: 'break' }, e.kind === 'http' ? [h('b', {}, e.method), ` ${e.host}${e.path}`] : text(e), note && h('span', { class: 'problem' }, ` ${note}`)),
       h('span', { class: 'muted num' }, e.ms != null && e.kind === 'http' && `${Math.round(e.ms)}ms  `, e.ip && h('span', { class: 'cc', title: placeName(e.country) }, e.country && h('b', {}, e.country), e.ip)));

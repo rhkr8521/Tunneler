@@ -29,6 +29,7 @@ import signal
 import socket
 import ssl
 import sys
+import time
 import uuid
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
@@ -46,6 +47,11 @@ WS_MAX_MSG = 96 * 1024 * 1024
 CONNECT_TIMEOUT = 10
 MAX_BACKOFF = 30.0
 DRAIN_SECONDS = float(os.environ.get("GRACE_PERIOD") or 5)  # 종료할 때 진행 중인 통신을 기다리는 시간(초)
+REFUSED = {  # 영어 로그에 쓴다. 한국어 설명은 서버가 보내 준다
+    "bad_request": "the request was not valid",
+    "bad_tunnel_token": "the tunnel token is not valid, copy it again from the dashboard",
+    "too_many_replicas": "this tunnel already has as many clients as it allows",
+}
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
               "host"}
 
@@ -66,8 +72,21 @@ def app_version(default: str = "dev") -> str:
 APP_VERSION = app_version()
 
 
+def T(ko: str, en: str) -> str:
+    """화면과 로그의 언어. 서비스에는 로캘이 없을 수 있어 설치할 때 정한 TUNNELER_LANG을 먼저 본다."""
+    env = os.environ
+    chosen = env.get("TUNNELER_LANG") or env.get("LC_ALL") or env.get("LC_MESSAGES") or env.get("LANG") or ""
+    return ko if chosen.lower().startswith("ko") else en
+
+
 def log(message: str) -> None:
-    print(message, flush=True)
+    # journald는 시각을 스스로 남긴다
+    stamp = "" if os.environ.get("JOURNAL_STREAM") else time.strftime("%Y-%m-%d %H:%M:%S ")
+    print(stamp + message, flush=True)
+
+
+def notify(event: str, link: int, text: str) -> None:
+    """연결 상태가 바뀔 때마다 부른다. on(터널 이름), off(이유), refused(이유 코드). Windows와 macOS 프로그램이 바꿔 쓴다."""
 
 
 def raise_file_limit() -> int:
@@ -213,7 +232,8 @@ class TcpStream:
                 if any(t.exception() for t in done):
                     break
         except (OSError, asyncio.TimeoutError) as exc:
-            log(f"[WARN] {self.target.name}: 로컬 서비스 {self.target} 연결 실패 ({exc or 'timeout'})")
+            log(T(f"[WARN] {self.target.name}: 로컬 서비스 {self.target} 연결 실패 ({exc or 'timeout'})",
+                  f"[WARN] {self.target.name}: could not reach the local service {self.target} ({exc or 'timeout'})"))
         except (asyncio.CancelledError, StreamClosed, RuntimeError):
             pass
         finally:
@@ -274,7 +294,7 @@ class UdpFlow(asyncio.DatagramProtocol):
             await asyncio.get_running_loop().create_datagram_endpoint(
                 lambda: self, remote_addr=(target.host, target.port))
         except OSError as exc:
-            log(f"[WARN] {target.name}: UDP {target} 연결 실패 ({exc})")
+            log(T(f"[WARN] {target.name}: UDP {target} 연결 실패 ({exc})", f"[WARN] {target.name}: could not reach UDP {target} ({exc})"))
             self.session.flows.pop(self.id, None)
             self.session.post_json({"type": "udp_close", "flow_id": str(uuid.UUID(bytes=self.id)), "who": "client"})
 
@@ -364,7 +384,7 @@ class HttpExchange:
                     await self._send_body(resp.content.read)
         except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError) as exc:
             reason = describe_error(exc)
-            log(f"[WARN] HTTP {self.request.get('method')} {self.request.get('service') or ''} 실패: {reason}")
+            log(f"[WARN] HTTP {self.request.get('method')} {self.request.get('service') or ''} {T('실패', 'failed')}: {reason}")
             session.post_json({"type": "http_error", "id": rid, "reason": reason})
         except (asyncio.CancelledError, RuntimeError):
             pass
@@ -398,7 +418,7 @@ class Config:
             if URL(self.ws_url).scheme not in ("ws", "wss"):
                 raise ValueError
         except (ValueError, KeyError, TypeError):
-            usage("토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.")
+            usage(T("토큰이 올바르지 않습니다. 대시보드에서 토큰 전체를 다시 복사하세요.", "That token is not valid. Copy all of it from the dashboard again."))
         self.connections = connections
         self.sessions: Set["Session"] = set()
         self.servers: Dict[str, str] = {}  # 서버가 여러 대일 때 모두의 주소. 한 대뿐이면 비어 있다
@@ -426,7 +446,7 @@ class Config:
         if found != self.servers:
             self.servers = found
             if found:
-                log(f"[INFO] 서버 {len(found)}대에 모두 연결합니다")
+                log(T(f"[INFO] 서버 {len(found)}대에 모두 연결합니다", f"[INFO] Connecting to all {len(found)} servers"))
         self.news.set()
 
     def hello(self, index: int) -> Dict[str, Any]:
@@ -629,14 +649,17 @@ class Session:
     def on_registered(self, data: Dict[str, Any]) -> None:
         if not data.get("ok"):
             reason = str(data.get("reason") or "register_failed")
-            log(f"[ERR] 연결 거부: {data.get('message') or reason} ({reason})")
+            log(T(f"[ERR] 연결 거부: {data.get('message') or reason} ({reason})", f"[ERR] Refused: {REFUSED.get(reason, reason)} ({reason})"))
+            notify("refused", self.index, reason)
             self.rejected = True
             return
         self.registered = True
         self.peer_window = int(data.get("window") or RECV_WINDOW)
         self.server = str(data.get("server") or "")
-        log(f"[OK] 터널 '{data.get('name')}'에 연결했습니다 (연결 {self.index % HOME + 1}/{self.config.connections}, "
-            f"등록된 경로 {data.get('routes')}개)")
+        number = f"{self.index % HOME + 1}/{self.config.connections}"
+        log(T(f"[OK] 터널 '{data.get('name')}'에 연결했습니다 (연결 {number}, 등록된 경로 {data.get('routes')}개)",
+              f"[OK] Connected to tunnel '{data.get('name')}' (link {number}, routes: {data.get('routes')})"))
+        notify("on", self.index, str(data.get("name") or ""))
         self.config.learn(data)
         self.config.news.set()
 
@@ -750,8 +773,10 @@ async def maintain(config: Config, index: int, origins: Origins, remote: aiohttp
         elif session and session.rejected:
             backoff = MAX_BACKOFF  # 토큰이 틀렸다. 자주 시도해도 달라지지 않는다
         delay = backoff * random.uniform(0.8, 1.2)
-        log(f"[WARN] {'연결 실패: ' + str(error or type(error).__name__) if error else '연결이 끊어졌습니다'}"
-            f" ({group.name}연결 {index % HOME + 1}) - {delay:.0f}초 후 재시도합니다.")
+        why = f"{T('연결 실패', 'Could not connect')}: {error or type(error).__name__}" if error else T("연결이 끊어졌습니다", "Disconnected")
+        log(f"[WARN] {why} " + T(f"({group.name}연결 {index % HOME + 1}) - {delay:.0f}초 후 재시도합니다.",
+                                 f"({group.name}link {index % HOME + 1}) - retrying in {delay:.0f}s"))
+        notify("off", index, why)
         await pause(delay)
         backoff = min(backoff * 2, MAX_BACKOFF)
     stopping.cancel()
@@ -841,15 +866,15 @@ def parse_run(argv: List[str]) -> Config:
     while argv:
         option, _, value = argv.pop(0).partition("=")
         if option not in values or not (value or argv):
-            usage(f"알 수 없거나 값이 빠진 옵션입니다: {option}")
+            usage(f"{T('알 수 없거나 값이 빠진 옵션입니다', 'Unknown option or missing value')}: {option}")
         values[option] = value or argv.pop(0)
     token = values["--token"].strip()
     if token == "-":
         token = os.environ.get("TUNNEL_TOKEN", "").strip()
     if not token:
-        usage("토큰이 없습니다. --token 또는 환경 변수 TUNNEL_TOKEN으로 지정하세요.")
+        usage(T("토큰이 없습니다. --token 또는 환경 변수 TUNNEL_TOKEN으로 지정하세요.", "No token. Set it with --token or the TUNNEL_TOKEN environment variable."))
     if not values["--connections"].isdigit() or not 1 <= int(values["--connections"]) <= 8:
-        usage("--connections는 1에서 8 사이여야 합니다.")
+        usage(T("--connections는 1에서 8 사이여야 합니다.", "--connections must be between 1 and 8."))
     return Config(token, int(values["--connections"]))
 
 
@@ -859,7 +884,7 @@ def parse_service(argv: List[str]) -> Config:
         values[argv[0]] = argv[1]
         argv = argv[2:]
     if argv:
-        usage(f"알 수 없거나 값이 빠진 옵션입니다: {argv[0]}")
+        usage(f"{T('알 수 없거나 값이 빠진 옵션입니다', 'Unknown option or missing value')}: {argv[0]}")
     if values["--log-file"]:
         sys.stdout = sys.stderr = open(values["--log-file"], "a", encoding="utf-8", buffering=1)
     if values["--env-file"]:
@@ -876,18 +901,22 @@ def parse_service(argv: List[str]) -> Config:
 # ===== 비공개 네트워크 접속 =====
 ACCESS_FILE = os.path.join(os.path.expanduser("~"), ".config", "tunneler", "access.json")
 ACCESS_ERRORS = {
-    "login_required": "로그인이 필요합니다. 먼저 실행하세요: tunneler-client access login 서버주소",
-    "not_allowed": "등록되지 않았거나 권한이 없는 주소입니다.",
-    "too_many_attempts": "인증에 여러 번 실패했습니다. 잠시 뒤 다시 시도하세요.",
-    "invalid_credentials": "아이디 또는 비밀번호가 맞지 않습니다.",
-    "tunnel_offline": "그 네트워크의 클라이언트가 지금 연결되어 있지 않습니다.",
-    "quota_exceeded": "대역폭 한도를 넘었습니다.",
-    "bad_target": "주소는 호스트:포트 형식이어야 합니다.",
+    "login_required": ("로그인이 필요합니다. 먼저 실행하세요: tunneler-client access login 서버주소", "Sign in first: tunneler-client access login SERVER"),
+    "not_allowed": ("등록되지 않았거나 권한이 없는 주소입니다.", "That address is not registered, or you may not use it."),
+    "too_many_attempts": ("인증에 여러 번 실패했습니다. 잠시 뒤 다시 시도하세요.", "Too many failed sign-ins. Try again later."),
+    "invalid_credentials": ("아이디 또는 비밀번호가 맞지 않습니다.", "Wrong user name or password."),
+    "tunnel_offline": ("그 네트워크의 클라이언트가 지금 연결되어 있지 않습니다.", "The client on that network is not connected right now."),
+    "quota_exceeded": ("대역폭 한도를 넘었습니다.", "The bandwidth limit was exceeded."),
+    "bad_target": ("주소는 호스트:포트 형식이어야 합니다.", "The address must look like host:port."),
 }
 
 
 class AccessRefused(Exception):
     pass
+
+
+def access_error(reason: str, status: int) -> str:
+    return T(*ACCESS_ERRORS.get(reason, (f"서버가 {status}로 응답했습니다", f"The server answered {status}")))
 
 
 class PrivateAccess:
@@ -896,7 +925,7 @@ class PrivateAccess:
     def __init__(self, server: str):
         url = URL(server if "://" in server else "https://" + server)
         if url.scheme not in ("http", "https") or not url.host:
-            usage(f"서버 주소가 잘못되었습니다: {server!r}")
+            usage(f"{T('서버 주소가 잘못되었습니다', 'That server address is not valid')}: {server!r}")
         self.origin = url.origin()
         self.http: Any = None
 
@@ -917,8 +946,8 @@ class PrivateAccess:
         return {"Authorization": "Bearer " + session}
 
     async def login(self) -> None:
-        name = input("아이디: ").strip()
-        password = getpass.getpass("비밀번호: ")
+        name = input(T("아이디: ", "User name: ")).strip()
+        password = getpass.getpass(T("비밀번호: ", "Password: "))
         async with self.http.post(self.origin / "access/cli-login", json={"username": name, "password": password}) as r:
             data = await r.json()
         if not data.get("ok"):
@@ -929,7 +958,7 @@ class PrivateAccess:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(saved, f)
         os.replace(ACCESS_FILE + ".tmp", ACCESS_FILE)
-        log("[OK] 로그인했습니다")
+        log(T("[OK] 로그인했습니다", "[OK] Signed in"))
 
     async def check(self, target: str) -> None:
         """포트를 열기 전에 권한을 확인해 바로 알려 준다."""
@@ -942,7 +971,7 @@ class PrivateAccess:
             reason = ""
             with contextlib.suppress(Exception):
                 reason = (await response.json()).get("reason")
-            raise AccessRefused(ACCESS_ERRORS.get(reason, f"서버가 {response.status}로 응답했습니다"))
+            raise AccessRefused(access_error(reason, response.status))
 
     async def dial(self, target: str) -> aiohttp.ClientWebSocketResponse:
         try:
@@ -950,7 +979,7 @@ class PrivateAccess:
                                               headers=self.headers(), heartbeat=20, max_msg_size=WS_MAX_MSG)
         except aiohttp.WSServerHandshakeError as exc:
             reason = {401: "login_required", 403: "not_allowed", 429: "too_many_attempts", 503: "tunnel_offline"}.get(exc.status)
-            raise AccessRefused(ACCESS_ERRORS.get(reason or "", f"서버가 {exc.status}로 응답했습니다")) from None
+            raise AccessRefused(access_error(reason or "", exc.status)) from None
 
     @staticmethod
     async def relay(ws: aiohttp.ClientWebSocketResponse, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -988,7 +1017,7 @@ class PrivateAccess:
             if socks:
                 writer.write(b"\x05\x02\x00\x01" + bytes(6))
         except (OSError, aiohttp.ClientError, asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError) as exc:
-            log(f"[WARN] {target or '연결'}: {exc or type(exc).__name__}")
+            log(f"[WARN] {target or T('연결', 'Connection')}: {exc or type(exc).__name__}")
         finally:
             with contextlib.suppress(OSError):
                 await writer.drain()
@@ -1001,12 +1030,12 @@ class PrivateAccess:
             return await asyncio.wait_for(reader.readexactly(size), 15)
         version, methods = await read(2)
         if version != 5 or 0 not in await read(methods):
-            raise ValueError("SOCKS5(인증 없음)만 지원합니다")
+            raise ValueError(T("SOCKS5(인증 없음)만 지원합니다", "Only SOCKS5 without authentication is supported"))
         writer.write(b"\x05\x00")
         _, command, _, kind = await read(4)
         if command != 1:
             writer.write(b"\x05\x07\x00\x01" + bytes(6))
-            raise ValueError("TCP 연결만 지원합니다")
+            raise ValueError(T("TCP 연결만 지원합니다", "Only TCP connections are supported"))
         if kind == 1:
             host = socket.inet_ntop(socket.AF_INET, await read(4))
         elif kind == 4:
@@ -1032,7 +1061,7 @@ async def run_access(action: str, server: str, target: str, listen: Tuple[str, i
             log(f"[ERR] {exc}")
             return 1
         where = "%s:%d" % opened.sockets[0].getsockname()[:2]
-        log(f"[OK] {where} -> {target}" if target else f"[OK] SOCKS5 프록시: {where}")
+        log(f"[OK] {where} -> {target}" if target else f"[OK] SOCKS5 {T('프록시', 'proxy')}: {where}")
         async with opened:
             await opened.serve_forever()
     return 0
@@ -1042,7 +1071,8 @@ def main_access(argv: List[str]) -> int:
     help_text = ("Usage: client.py access login SERVER\n"
                  "       client.py access tcp SERVER HOST:PORT [--listen 127.0.0.1:PORT]\n"
                  "       client.py access socks SERVER [--listen 127.0.0.1:1080]\n"
-                 "환경 변수 TUNNELER_ACCESS_ID, TUNNELER_ACCESS_SECRET이 있으면 로그인 대신 서비스 토큰을 씁니다.")
+                 + T("환경 변수 TUNNELER_ACCESS_ID, TUNNELER_ACCESS_SECRET이 있으면 로그인 대신 서비스 토큰을 씁니다.",
+                     "With TUNNELER_ACCESS_ID and TUNNELER_ACCESS_SECRET set, the service token is used instead of signing in."))
     words, listen = [], ""
     while argv:
         word = argv.pop(0)
@@ -1074,7 +1104,7 @@ def parse_args(argv: List[str]) -> Config:
         return parse_run(rest)
     if command == "service":
         return parse_service(rest)
-    usage(f"알 수 없는 명령입니다: {command}" if command else "")
+    usage(f"{T('알 수 없는 명령입니다', 'Unknown command')}: {command}" if command else "")
 
 
 def main() -> None:
@@ -1086,7 +1116,7 @@ def main() -> None:
         uvloop.install()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run_client(config))
-    log("[EXIT] 종료했습니다")
+    log(T("[EXIT] 종료했습니다", "[EXIT] Stopped"))
 
 
 if __name__ == "__main__":

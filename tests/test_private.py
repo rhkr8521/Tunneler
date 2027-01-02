@@ -25,7 +25,8 @@ async def access(env, service, *args, wait="[OK]"):
     with open(path, "wb") as out:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-u", str(ROOT / "client/client.py"), "access", *args, stdout=out, stderr=out,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(env.dir), "TUNNELER_ACCESS_ID": service["id"],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(env.dir), "TUNNELER_LANG": "ko",
+                 "TUNNELER_ACCESS_ID": service["id"],
                  "TUNNELER_ACCESS_SECRET": service["secret"]})
     env.procs.append(proc)
     await env.until(lambda: wait in path.read_text(), path.read_text)
