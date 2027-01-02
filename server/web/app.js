@@ -269,7 +269,7 @@ function connect() {
       state.bw.push(msg);
       if (state.bw.length > WINDOW) state.bw.shift();
       if (!document.hidden) tickers.forEach(f => f());
-    } else if (msg.kind === 'events') { if (msg.tunnel === watching) eventSinks.forEach(f => f(msg.items, true)); }
+    } else if (msg.kind === 'events') { if (msg.tunnel === watching) eventSinks.forEach(f => f(msg.items, !msg.more, msg.more)); }
     else if (msg.kind === 'event') { if (msg.tunnel === watching) eventSinks.forEach(f => f([msg.event], false)); }
     else if (msg.kind === 'logs') { state.logs = msg.lines; logSinks.forEach(f => f(null)); }
     else if (msg.kind === 'log') {
@@ -1130,12 +1130,15 @@ function eventsTab(id) {
     const rows = items.filter(match);
     box.replaceChildren(...(rows.length ? rows.map(line).reverse() : [h('p', { class: 'muted' }, filter ? L('일치하는 기록이 없습니다.', 'No matching entries.') : L('아직 기록이 없습니다', 'Nothing yet'))]));
   };
-  eventSinks.add((list, reset) => {
-    items = reset ? list.slice() : items.concat(list).slice(-300);
+  eventSinks.add((list, reset, more) => {  // more: 다른 서버에 남아 있던 최근 접속
+    if (more) {
+      const key = e => `${e.server || ''} ${e.t}`, have = new Set(items.map(key));
+      items = items.concat(list.filter(e => !have.has(key(e)))).sort((a, b) => a.t - b.t).slice(-400);
+    } else items = reset ? list.slice() : items.concat(list).slice(-400);
     if (paused) return;
-    if (reset || box.firstChild?.nodeName === 'P') return draw();
+    if (reset || more || box.firstChild?.nodeName === 'P') return draw();
     for (const e of list) if (match(e)) box.prepend(line(e));
-    while (box.childElementCount > 300) box.lastChild.remove();
+    while (box.childElementCount > 400) box.lastChild.remove();
   });
   const search = h('input', { type: 'search', placeholder: L('주소, IP, 상태 검색', 'Filter by address, IP or status'), 'aria-label': L('검색', 'Filter'), style: 'width:15rem', oninput: () => { filter = search.value.trim().toLowerCase(); draw(); } });
   const hold = button(L('일시 정지', 'Pause'), () => { paused = !paused; hold.textContent = paused ? L('계속 보기', 'Resume') : L('일시 정지', 'Pause'); if (!paused) draw(); });
