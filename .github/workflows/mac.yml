@@ -1,0 +1,101 @@
+# macOS 프로그램과 설치 파일을 만들고, 실제 Mac(Apple 칩, Intel)에서 설치·연결·업데이트·제거를 확인한다
+name: mac
+
+on:
+  workflow_call:
+  push:
+    branches: [feat/mac-app]
+
+permissions:
+  contents: read
+
+jobs:
+  program:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-latest, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install -q -r client/mac/requirements.txt
+      - name: Build the service program
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) VER="${GITHUB_REF_NAME#v}" ;; *) VER=0.0.1 ;; esac
+          TUNNELER_VERSION="$VER" pyinstaller --noconfirm client/mac/tunneler.spec
+          dist/client/tunneler-client --version | grep -F "$VER"
+          tar -C dist -czf "client-${{ matrix.arch }}.tar.gz" client
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-client-${{ matrix.arch }}
+          path: client-${{ matrix.arch }}.tar.gz
+
+  installer:
+    needs: program
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: mac-client-*
+          merge-multiple: true
+      - name: Build the window program and the installer
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) VER="${GITHUB_REF_NAME#v}" ;; *) VER=0.0.1 ;; esac
+          for arch in arm64 x64; do mkdir "$arch"; tar -C "$arch" -xzf "client-$arch.tar.gz"; done
+          client/mac/build_app.sh "$VER" Tunneler.app
+          client/mac/build_app.sh "$VER" test/Tunneler.app -D TEST client/mac/Drive.swift
+          client/mac/build_pkg.sh "$VER" Tunneler.app arm64/client x64/client Tunneler.pkg
+          ls -la Tunneler.pkg
+          tar -czf test-app.tar.gz -C test Tunneler.app
+      - name: Screens
+        run: |
+          for language in ko en; do
+            mkdir -p "screens/$language"
+            TEST_SHOTS="$PWD/screens/$language" test/Tunneler.app/Contents/MacOS/Tunneler -AppleLanguages "($language)"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-setup
+          path: Tunneler.pkg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-test-app
+          path: |
+            test-app.tar.gz
+            screens
+
+  install:
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: mac-{setup,test-app}
+          merge-multiple: true
+      - run: pip install -q -r server/requirements.txt pytest
+      - name: Install, connect, update, uninstall
+        run: |
+          tar -xzf test-app.tar.gz
+          # 암호 창 대신 쓸 시험용 관리자. 이 가상 머신에만 있고 시험이 끝나면 함께 사라진다
+          export TEST_ADMIN=tunnelertest TEST_ADMIN_PASSWORD
+          TEST_ADMIN_PASSWORD="$(uuidgen)"
+          sudo sysadminctl -addUser "$TEST_ADMIN" -password "$TEST_ADMIN_PASSWORD" -admin
+          TUNNELER_PKG="$PWD/Tunneler.pkg" TUNNELER_TEST_APP="$PWD/Tunneler.app" python -m pytest -q -s -p no:cacheprovider -W ignore tests/test_mac.py
+      - if: failure()
+        run: |
+          tail -n 80 /var/log/install.log
+          sudo cat "/Library/Application Support/Tunneler/state/client.log" "/Library/Application Support/Tunneler/install.log" || true

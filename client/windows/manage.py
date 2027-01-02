@@ -2,49 +2,26 @@
 """Windows 서비스 등록과 설정 파일. 명령줄 프로그램과 창 프로그램이 함께 쓴다."""
 from __future__ import annotations
 
-import base64
 import contextlib
 import ctypes
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
 import time
 from typing import Any, Dict, Optional
-from urllib.parse import urlsplit
 
 import pywintypes
 import win32service
 import winerror
 
+from desktop import TOKEN, BadToken, read_token, server_of  # noqa: F401  창과 명령줄 프로그램이 manage로 부른다
+
 NAME, TITLE = "Tunneler", "Tunneler Client"
 ACCOUNT = r"NT AUTHORITY\LocalService"  # 권한이 낮은 계정으로 실행한다
 DATA = os.path.join(os.environ.get("ProgramData") or r"C:\ProgramData", "Tunneler")
 ENV_FILE, LOG_FILE, STATUS_FILE = (os.path.join(DATA, name) for name in ("client.env", "client.log", "status.json"))
-TOKEN = re.compile(r"eyJ[A-Za-z0-9_-]{60,2000}")
-
-
-class BadToken(ValueError):
-    pass
-
-
-def read_token(text: str) -> str:
-    """토큰만 붙여 넣어도, 설치 명령을 통째로 붙여 넣어도 된다."""
-    found = TOKEN.search(text)
-    if not found or not server_of(found.group()):
-        raise BadToken()
-    return found.group()
-
-
-def server_of(token: str) -> str:
-    """토큰에 들어 있는 서버의 대시보드 주소"""
-    try:
-        url = urlsplit(json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))["u"])
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return ""
-    return f"{'https' if url.scheme == 'wss' else 'http'}://{url.netloc}" if url.scheme in ("ws", "wss") and url.netloc else ""
 
 
 def saved_token() -> str:
@@ -168,7 +145,7 @@ def connect(token: str) -> None:
     with contextlib.suppress(FileNotFoundError):  # 다른 사용자가 이미 열어 둔 파일에 이어 쓰지 않는다
         os.unlink(ENV_FILE)
     with open(ENV_FILE, "x", encoding="utf-8") as f:
-        f.write(f'TUNNEL_TOKEN="{token}"\n')
+        f.write(f'TUNNEL_TOKEN="{token}"\nTUNNELER_LANG="{"ko" if korean() else "en"}"\n')  # 서비스 계정의 언어는 다를 수 있다
     register()
     start()
 
@@ -181,7 +158,7 @@ def remove() -> None:
 
 
 def status() -> Dict[str, Any]:
-    """{'links': 연결 수, 'name': 터널 이름, 'error': 마지막 문제}"""
+    """desktop.Status가 남긴 내용"""
     with contextlib.suppress(OSError, ValueError):
         with open(STATUS_FILE, encoding="utf-8") as f:
             return json.load(f)

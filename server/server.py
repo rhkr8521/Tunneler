@@ -182,9 +182,9 @@ CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 def ring_log(line: str) -> None:
     line = CONTROL_CHARS.sub(lambda m: f"\\x{ord(m[0]):02x}", line)  # 방문자가 보낸 값으로 가짜 줄을 만들지 못하게 한다
-    line = f"{datetime.datetime.now():%H:%M:%S} {line}"
+    logger.info(line)
+    line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {line}"
     LOG_RING.append(line)
-    logger.info(line[9:])
     broadcast({"kind": "log", "line": line})
 
 

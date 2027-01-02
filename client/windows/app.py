@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
-import re
 import sys
 import threading
 import tkinter as tk
@@ -15,7 +14,7 @@ from tkinter import messagebox, ttk
 import win32service
 
 import manage
-import update
+import selfupdate as update
 
 KO = manage.korean()
 CHECK_SECONDS = 24 * 3600
@@ -27,6 +26,7 @@ def L(ko: str, en: str) -> str:
 
 
 REFUSED = L("서버가 이 토큰을 거부했습니다. 대시보드에서 토큰을 다시 복사하세요.", "The server refused this token. Copy it again from the dashboard.")
+FULL = L("이 터널에 연결할 수 있는 컴퓨터 수를 넘었습니다.", "This tunnel already has as many computers as it allows.")
 
 
 class App:
@@ -271,8 +271,8 @@ class App:
             view = ("off", name, "")
         elif now.get("links"):
             view = ("on", name, "")
-        elif error.startswith("[ERR]"):
-            view = ("bad", "", REFUSED if "(unauthorized)" in error else re.sub(r"^\[ERR\] ", "", error))
+        elif now.get("refused"):
+            view = ("bad", "", FULL if now["refused"] == "too_many_replicas" else REFUSED)
         else:
             view = ("wait", name, error)
         self.draw(("status", *view, self.busy))

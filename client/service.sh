@@ -13,7 +13,16 @@ else
   UNIT=/etc/systemd/system/tunneler-client.service
 fi
 
+# 서비스에는 로캘이 없으므로 로그의 언어를 적어 둔다. 자동 업데이트처럼 로캘 없이 실행되면 쓰던 언어를 그대로 둔다
+service_lang() {
+  local old=''
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ''|C|C.*|POSIX) old="$(grep -shoE 'TUNNELER_LANG(=|</key><string>)(ko|en)' "${UNIT:-}" "${PLIST:-}" | grep -oE '(ko|en)$' | head -n 1)" ;; esac
+  printf '%s' "${old:-$UI_LANG}"
+}
+
 write_service() {
+  local lang
+  lang="$(service_lang)"
   if [[ $OS == Darwin ]]; then
     local user="${SUDO_USER:-root}"
     : >>"$CLIENT_LOG"
@@ -28,6 +37,7 @@ write_service() {
     <string>$APP/.venv/bin/python</string><string>-u</string><string>-B</string>
     <string>$APP/client.py</string><string>service</string><string>--env-file</string><string>$ENV_FILE</string>
   </array>
+  <key>EnvironmentVariables</key><dict><key>TUNNELER_LANG</key><string>$lang</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$CLIENT_LOG</string>
@@ -49,7 +59,7 @@ StartLimitIntervalSec=0
 DynamicUser=yes
 # 토큰은 프로세스 목록에 보이지 않도록 이 파일의 환경 변수로만 넘긴다
 EnvironmentFile=$ENV_FILE
-Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TUNNELER_LANG=$lang
 ExecStart=$APP/.venv/bin/python $APP/client.py service
 Restart=always
 RestartSec=5
@@ -110,16 +120,16 @@ service_output() {
 }
 
 wait_registered() {  # 등록 결과를 로그에서 확인하고, 실패하면 사유를 REASON에 담는다
-  local out=''
+  local out='' at='^([0-9: -]+ )?'  # 파일에 남는 로그에는 시각이 붙는다
   for _ in $(seq 1 24); do
     out="$(service_output)"
-    if grep -q '^\[OK\]' <<<"$out"; then return 0; fi
-    if grep -q '^\[ERR\]' <<<"$out"; then break; fi
+    if grep -qE "$at\[OK\]" <<<"$out"; then return 0; fi
+    if grep -qE "$at\[ERR\]" <<<"$out"; then break; fi
     sleep 0.5
   done
   # shellcheck disable=SC2034
-  REASON="$(grep '^\[ERR\]' <<<"$out" | tail -n 1)"
-  [[ -n "$REASON" ]] || REASON="$(grep '^\[WARN\]' <<<"$out" | tail -n 1)"
+  REASON="$(grep -E "$at\[ERR\]" <<<"$out" | tail -n 1)"
+  [[ -n "$REASON" ]] || REASON="$(grep -E "$at\[WARN\]" <<<"$out" | tail -n 1)"
   return 1
 }
 

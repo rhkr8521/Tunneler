@@ -1,0 +1,24 @@
+#!/bin/bash
+# 이 Mac에 맞는 프로그램을 제자리에 두고, 쓰던 설정이 있으면 이어서 연결한다
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+cd "/Library/Application Support/Tunneler"
+arch=x64 running=() window=()
+[[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]] || arch=arm64
+
+# 설치 프로그램에는 로캘이 없어 화면을 쓰는 사람의 언어를 본다
+user="$(stat -f %Su /dev/console)"
+language="$(sudo -u "$user" defaults read -g AppleLanguages 2>/dev/null | sed -n '2s/[^a-z]*\([a-z]*\).*/\1/p' || true)"
+[[ "$language" == ko ]] || language=en
+[[ -n "${COMMAND_LINE_INSTALL:-}" ]] || window=(window)  # 파일을 열어 설치했으면 끝난 뒤 창을 연다
+
+if launchctl print system/com.tunneler.client >/dev/null 2>&1; then
+  running=(running)
+  launchctl bootout system/com.tunneler.client 2>/dev/null || true
+  for _ in {1..60}; do launchctl print system/com.tunneler.client >/dev/null 2>&1 || break; sleep 0.5; done
+fi
+rm -rf client
+mv "new-$arch" client
+rm -rf new-arm64 new-x64
+TUNNELER_LANG="$language" client/tunneler-client setup ${running[@]+"${running[@]}"} ${window[@]+"${window[@]}"}
