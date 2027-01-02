@@ -47,17 +47,26 @@ sudo apt install tunneler-server
 
 대시보드에서 터널을 만들면 운영체제별 설치 명령이 나옵니다. 명령에는 토큰이 들어 있으니 다른 사람에게 보내지 마세요. 컴퓨터를 다시 켜도 자동으로 연결됩니다.
 
-**Linux, macOS**
+**Linux**
 
 ```bash
 curl -fsSL https://tunnel.example.com/install.sh | sudo bash -s -- <토큰>
 ```
 
-Linux는 systemd를 쓰는 배포판이어야 합니다. Python 3.8 이상이 필요하고, Linux에서는 없으면 자동으로 설치합니다.
+systemd를 쓰는 배포판이어야 합니다. Python 3.8 이상이 필요하고, 없으면 자동으로 설치합니다.
 
 **Windows 10 이상(64비트)**
 
 대시보드나 [설치 페이지](https://rhkr8521.github.io/Tunneler/)에서 `TunnelerSetup.exe`를 내려받아 실행하고, 열리는 창에 토큰을 붙여 넣습니다. 연결은 Windows 서비스가 맡으므로 창을 닫거나 로그아웃해도 유지됩니다. 상태 확인, 토큰 바꾸기, 중지, 업데이트는 시작 메뉴의 **Tunneler**에서 합니다. 창을 열면 새 버전이 있는지 GitHub에서 확인하고, **업데이트**를 눌렀을 때만 설치합니다. 설치 파일에 코드 서명이 없어 SmartScreen 경고가 나올 수 있습니다.
+
+**macOS 13 이상(Apple 칩, Intel)**
+
+대시보드나 [설치 페이지](https://rhkr8521.github.io/Tunneler/)에서 `Tunneler.pkg`를 내려받아 설치하고, 열리는 창에 토큰을 붙여 넣습니다. 연결은 macOS 서비스가 맡으므로 창을 닫거나 로그아웃해도 유지되고, Mac을 켜면 로그인하기 전에 연결됩니다. 메뉴 막대의 아이콘에서 상태를 보고 중지할 수 있습니다.
+
+- 코드 서명이 없어 처음에는 열리지 않습니다. **시스템 설정 > 개인정보 보호 및 보안 > 그래도 열기**를 누르세요.
+- 연결, 중지, 업데이트처럼 시스템을 바꿀 때는 Mac의 관리자 암호를 묻습니다.
+- 화면 없이 쓰는 Mac에서는 Linux와 같은 명령으로 설치할 수 있습니다. 이때는 Python 3.8 이상이 필요합니다(`xcode-select --install`). 나중에 `Tunneler.pkg`를 설치하면 토큰을 이어받습니다.
+- 터미널에서는 `tunneler-client status`, `sudo tunneler-client logs`처럼 Linux와 같은 명령을 씁니다.
 
 **Docker**
 
@@ -232,8 +241,9 @@ curl https://tunnel.example.com/v1/turn/keys/<키 ID>/credentials/generate-ice-s
 | 대상 | 방법 |
 |---|---|
 | 서버 | `sudo apt update && sudo apt install tunneler-server` |
-| Linux, macOS 클라이언트 | `sudo tunneler-client update` |
+| Linux 클라이언트 | `sudo tunneler-client update` |
 | Windows 클라이언트 | 시작 메뉴의 **Tunneler**를 열고 **업데이트**를 누릅니다. 3.5.0 이하는 `TunnelerSetup.exe`를 다시 받아 설치합니다. |
+| macOS 클라이언트 | **Tunneler**를 열고 **업데이트**를 누르거나 `sudo tunneler-client update`를 실행합니다. 4.1.0 이하는 `Tunneler.pkg`를 받아 설치합니다. |
 
 ## 서버 설정 바꾸기
 
@@ -279,6 +289,7 @@ sudo tunneler-server setup
 | 대상 | 방법 |
 |---|---|
 | 서버 | `sudo apt remove tunneler-server` (설정과 터널 유지)<br>`sudo apt purge tunneler-server` (모두 삭제) |
-| Linux, macOS 클라이언트 | `sudo tunneler-client service uninstall`<br>APT로 설치했다면 이어서 `sudo apt purge tunneler-client` |
+| Linux 클라이언트 | `sudo tunneler-client service uninstall`<br>APT로 설치했다면 이어서 `sudo apt purge tunneler-client` |
 | Windows 클라이언트 | **설정 > 앱 > 설치된 앱**에서 Tunneler를 제거합니다. 토큰과 로그도 함께 지워집니다. |
+| macOS 클라이언트 | Tunneler 창을 연 채 화면 위쪽 메뉴의 **Tunneler > Tunneler 제거…**를 누르거나 `sudo tunneler-client service uninstall`을 실행합니다. 토큰과 로그도 함께 지워집니다. |
 | Docker 클라이언트 | `docker rm -f tunneler` |

@@ -3,8 +3,6 @@ name: mac
 
 on:
   workflow_call:
-  push:
-    branches: [feat/mac-app]
 
 permissions:
   contents: read

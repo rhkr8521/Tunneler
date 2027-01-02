@@ -2483,15 +2483,17 @@ def client_archive() -> bytes:
 
 
 CLIENT_ARCHIVES = {"client.tar.gz": client_archive()} if CLIENT_FILES else {}
-WINDOWS_SETUP = os.path.join(DATA_DIR, "TunnelerSetup.exe")  # 인터넷이 막힌 곳에서는 여기에 직접 넣어 둔다
+INSTALLERS = ("TunnelerSetup.exe", "Tunneler.pkg")
 
 
-async def windows_setup(request: web.Request) -> web.StreamResponse:
-    """Windows 설치 프로그램. 서버와 같은 버전의 배포 파일로 보낸다."""
-    if os.path.exists(WINDOWS_SETUP):
-        return web.FileResponse(WINDOWS_SETUP, headers={"Content-Type": "application/octet-stream"})
+async def installer(request: web.Request) -> web.StreamResponse:
+    """Windows와 macOS 설치 파일. 서버와 같은 버전의 배포 파일로 보낸다."""
+    name = request.path[1:]
+    local = os.path.join(DATA_DIR, name)  # 인터넷이 막힌 곳에서는 여기에 직접 넣어 둔다
+    if os.path.exists(local):
+        return web.FileResponse(local, headers={"Content-Type": "application/octet-stream"})
     release = f"download/v{APP_VERSION}" if re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION) else "latest/download"
-    raise web.HTTPFound(f"{RELEASES}{release}/TunnelerSetup.exe")
+    raise web.HTTPFound(f"{RELEASES}{release}/{name}")
 
 
 async def client_download(request: web.Request) -> web.Response:
@@ -4699,7 +4701,8 @@ def make_app() -> web.Application:
     get("/assets/{name}", asset)
     for path in ("/install.sh", "/install.ps1", "/run.py", "/client.tar.gz"):
         get(path, client_download)
-    get("/TunnelerSetup.exe", windows_setup)
+    for name in INSTALLERS:
+        get("/" + name, installer)
     post("/api/login", api_login)
     post("/api/logout", api_logout)
     get("/api/session", api_session)

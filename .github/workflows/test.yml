@@ -60,3 +60,6 @@ jobs:
 
   windows:
     uses: ./.github/workflows/windows.yml
+
+  mac:
+    uses: ./.github/workflows/mac.yml

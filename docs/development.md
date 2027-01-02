@@ -17,7 +17,9 @@
 ├─ client/                클라이언트 프로그램(client.py)
 │  ├─ install.sh install.ps1 run.py   대시보드가 안내하는 설치 명령이 내려받는 파일
 │  ├─ tunneler-client service.sh      설치한 뒤 쓰는 관리 명령
-│  └─ windows/                        Windows 프로그램과 설치 파일
+│  ├─ desktop.py selfupdate.py        Windows와 macOS 프로그램이 함께 쓰는 코드
+│  ├─ windows/                        Windows 프로그램과 설치 파일
+│  └─ mac/                            macOS 프로그램(Tunneler.swift)과 설치 파일
 ├─ packaging/             .deb 패키지 (build_deb.sh로 만듭니다)
 ├─ site/                  설치 안내 페이지 (rhkr8521.github.io/Tunneler)
 ├─ tests/                 자동 테스트
@@ -36,11 +38,11 @@ packaging/build_deb.sh server 0.0.1   # dist/에 .deb를 만듭니다
 
 ## 배포
 
-1. [CHANGELOG.md](../CHANGELOG.md)에 `## 4.1.0`처럼 새 버전의 내용을 적고 `main`에 합칩니다.
-2. 태그를 올립니다: `git tag v4.1.0 && git push origin v4.1.0`
+1. [CHANGELOG.md](../CHANGELOG.md)에 `## 4.2.0`처럼 새 버전의 내용을 적고 `main`에 합칩니다.
+2. 태그를 올립니다: `git tag v4.2.0 && git push origin v4.2.0`
 
 나머지는 자동입니다. 테스트를 통과하면 APT 저장소와 [설치 페이지](https://rhkr8521.github.io/Tunneler/), GitHub Release를 차례로 배포하고, 마지막에 공개된 주소에서 실제로 설치해 확인합니다. 도중에 실패하면 Actions에서 실패한 작업만 다시 실행하면 됩니다. 이미 배포한 버전보다 낮거나 같은 태그는 시작할 때 거부합니다.
 
 설치 페이지만 고쳤다면 `main`에 합친 뒤 `gh workflow run pages.yml`로 바로 반영합니다. 새 버전은 나오지 않습니다.
 
-Windows 설치 파일은 [windows.yml](../.github/workflows/windows.yml)이 만듭니다. 인터넷이 막힌 서버라면 `TunnelerSetup.exe`를 `/var/lib/tunneler/`에 넣어 두면 대시보드가 그 파일을 내려줍니다.
+Windows 설치 파일은 [windows.yml](../.github/workflows/windows.yml)이, macOS 설치 파일은 [mac.yml](../.github/workflows/mac.yml)이 만들고 실제로 설치해 시험합니다. 인터넷이 막힌 서버라면 `TunnelerSetup.exe`와 `Tunneler.pkg`를 `/var/lib/tunneler/`에 넣어 두면 대시보드가 그 파일을 내려줍니다.

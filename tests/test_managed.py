@@ -386,11 +386,13 @@ def test_installer_files_match_this_server(run):
         async with env.http.get(env.url + "/client.tar.gz") as r:
             names = tarfile.open(fileobj=io.BytesIO(await r.read())).getnames()
         assert {"client.py", "requirements.txt", "service.sh", "ui.sh", "VERSION", "tunneler-client"} == set(names)
-        async with env.http.get(env.url + "/TunnelerSetup.exe", allow_redirects=False) as r:
-            assert r.status == 302 and r.headers["Location"].startswith("https://github.com/rhkr8521/Tunneler/releases/")
-        (env.dir / "TunnelerSetup.exe").write_bytes(b"MZ local")
-        async with env.http.get(env.url + "/TunnelerSetup.exe") as r:
-            assert await r.read() == b"MZ local"
+        for name in ("TunnelerSetup.exe", "Tunneler.pkg"):
+            async with env.http.get(f"{env.url}/{name}", allow_redirects=False) as r:
+                assert r.status == 302 and r.headers["Location"].startswith("https://github.com/rhkr8521/Tunneler/releases/")
+                assert r.headers["Location"].endswith("/" + name)
+            (env.dir / name).write_bytes(b"local " + name.encode())
+            async with env.http.get(f"{env.url}/{name}") as r:
+                assert await r.read() == b"local " + name.encode()
         # 대시보드 주소가 아닌 터널 주소에서는 내려주지 않는다
         async with env.visit("GET", "/install.sh", host="app.example.com") as r:
             assert r.status == 404

@@ -51,8 +51,13 @@ jobs:
         with:
           name: windows-setup
           path: dist
+      - name: macOS installer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-setup
+          path: dist
       - name: Checksums
-        run: cd dist && sha256sum ./*.deb TunnelerSetup.exe | sed 's#\./##' | tee SHA256SUMS
+        run: cd dist && sha256sum ./*.deb TunnelerSetup.exe Tunneler.pkg | sed 's#\./##' | tee SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
@@ -149,5 +154,8 @@ jobs:
               curl -fsSL https://rhkr8521.github.io/Tunneler/install.sh | bash -s -- "$kind"
               [[ "$(dpkg-query -W -f "\${Version}" "tunneler-$kind")" == "$VERSION" ]]
             done'
-      - name: Windows download
-        run: curl -fsSLI -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/TunnelerSetup.exe"
+      - name: Windows and macOS downloads
+        run: |
+          for file in TunnelerSetup.exe Tunneler.pkg; do
+            curl -fsSLI -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$file"
+          done

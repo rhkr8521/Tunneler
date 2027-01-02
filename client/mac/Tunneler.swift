@@ -193,6 +193,26 @@ struct Press: ButtonStyle {
     }
 }
 
+/// 기본 스위치와 막대는 창이 뒤로 가면 회색이 되어 꺼진 것처럼 보인다
+struct Switch: ToggleStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some SwiftUI.View {
+        Button { configuration.isOn.toggle() } label: {
+            Capsule().fill(configuration.isOn ? Ink.accent : Ink.edge).frame(width: 38, height: 22)
+                .overlay(Circle().fill(.white).shadow(color: .black.opacity(0.2), radius: 1, y: 1).padding(2), alignment: configuration.isOn ? .trailing : .leading)
+                .opacity(enabled ? 1 : 0.5).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityValue(configuration.isOn ? L("켬", "On") : L("끔", "Off"))
+    }
+}
+
+struct Bar: ProgressViewStyle {
+    func makeBody(configuration: Configuration) -> some SwiftUI.View {
+        GeometryReader { space in
+            Capsule().fill(Ink.edge).overlay(Capsule().fill(Ink.accent).frame(width: space.size.width * (configuration.fractionCompleted ?? 0)), alignment: .leading)
+        }.frame(height: 6)
+    }
+}
+
 struct Card<Content: SwiftUI.View>: SwiftUI.View {
     @ViewBuilder var content: Content
     var body: some SwiftUI.View {
@@ -234,7 +254,7 @@ struct Main: SwiftUI.View {
 
     private var head: some SwiftUI.View {
         HStack(spacing: 14) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64).padding(-6)  // 아이콘 둘레의 여백만큼 키운다
             VStack(alignment: .leading, spacing: 2) {
                 if form { Text(L("이 Mac 연결하기", "Connect this Mac")).font(.system(size: 20, weight: .bold)) } else {
                     HStack(spacing: 9) {
@@ -275,7 +295,7 @@ struct Main: SwiftUI.View {
             Divider().overlay(Ink.line)
             Row(title: L("Mac을 켜면 자동 연결", "Connect when this Mac starts")) {
                 Toggle("", isOn: Binding(get: { model.view.automatic }, set: { on in Task { await model.setAutomatic(on) } }))
-                    .toggleStyle(.switch).tint(Ink.accent).labelsHidden().accessibilityLabel(L("Mac을 켜면 자동 연결", "Connect when this Mac starts"))
+                    .toggleStyle(Switch()).labelsHidden().accessibilityLabel(L("Mac을 켜면 자동 연결", "Connect when this Mac starts"))
             }.disabled(model.busy || model.updating)
         }
     }
@@ -302,7 +322,7 @@ struct Main: SwiftUI.View {
         HStack(spacing: 9) {
             if model.updating {
                 Text(model.percent < 100 ? L("\(model.newest) 내려받는 중", "Downloading \(model.newest)") : L("\(model.newest) 설치하는 중", "Installing \(model.newest)"))
-                ProgressView(value: Double(model.percent), total: 100).tint(Ink.accent)
+                ProgressView(value: Double(model.percent), total: 100).progressViewStyle(Bar())
                 Text("\(model.percent)%").monospacedDigit().frame(width: 36, alignment: .trailing)
             } else {
                 Text(L("버전 \(model.version)", "Version \(model.version)"))
