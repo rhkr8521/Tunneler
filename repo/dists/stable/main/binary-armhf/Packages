@@ -528,6 +528,26 @@ Description: Tunneler client for TCP, UDP and HTTP tunnels
  Runs as a systemd service. Hostnames and ports are managed in the server's
  dashboard.
 
+Package: tunneler-client
+Version: 4.4.2
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, curl, python3 (>= 3.8), python3-venv, ca-certificates, systemd, debconf (>= 0.5) | debconf-2.0
+Filename: pool/main/t/tunneler-client/tunneler-client_4.4.2_all.deb
+Size: 22744
+MD5sum: 6ab46ea7b88b375c29622bafb08c4a66
+SHA1: 6fa2fc9ca8d8638787e9cc4ab3028d3facebf260
+SHA256: cd4653315f3d6c79628195fd6ad4176a7d101a287d743394df5aeecfc0c8c9c3
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Tunneler client for TCP, UDP and HTTP tunnels
+ Connects this computer to a Tunneler server and publishes local services, such
+ as SSH or a web app, without opening any port on the local network.
+ .
+ Runs as a systemd service. Hostnames and ports are managed in the server's
+ dashboard.
+
 Package: tunneler-server
 Version: 1.2.1
 Architecture: all
@@ -1119,6 +1139,29 @@ Size: 198488
 MD5sum: 6f8c3d5dbac456e02959132f73be5bb6
 SHA1: 1b196d4a195d7382c4efeeff142e9cfed037b60f
 SHA256: f1c531a0ca07bc773c448ebf0a41a773a202d3862248ee78cd2531b2b5773eb3
+Section: net
+Priority: optional
+Homepage: https://github.com/rhkr8521/Tunneler
+Description: Self-hosted TCP/UDP/HTTP tunnel server with a web dashboard
+ Publishes services that sit behind NAT or a firewall. Clients connect out to
+ this server over a WebSocket, and the server opens public ports and subdomains
+ for them.
+ .
+ The package sets up the systemd service, nginx and, optionally, HTTPS through
+ Let's Encrypt.
+
+Package: tunneler-server
+Version: 4.4.2
+Architecture: all
+Maintainer: rhkr8521 <rhkr8521@rhkr8521.com>
+Depends: bash, nginx, certbot, curl, openssl, python3 (>= 3.8), python3-venv, ca-certificates, passwd, systemd, iproute2, debconf (>= 0.5) | debconf-2.0
+Recommends: python3-certbot-nginx, ufw | iptables-persistent | netfilter-persistent
+Suggests: coturn
+Filename: pool/main/t/tunneler-server/tunneler-server_4.4.2_all.deb
+Size: 198816
+MD5sum: 8b97a0703824c9590d13964e410d2ca8
+SHA1: 7ec6d5e82e26031d3c1155d32a4c2df711675ff5
+SHA256: 014d9837e624184c6cbb4bf18219a828c6fff65841c76ccd0b1e94a083b337bb
 Section: net
 Priority: optional
 Homepage: https://github.com/rhkr8521/Tunneler
