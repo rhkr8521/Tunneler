@@ -267,27 +267,55 @@ def test_https_unix_socket_and_host_header_origins(run):
     run(body)
 
 
-def test_live_events_are_sent_only_to_watchers(run):
+def test_live_log_starts_with_recent_visits(run):
     async def body(env):
         await env.server()
-        base = await env.app()
+
+        async def app(request):
+            if request.path != "/ws":
+                return web.Response(text="ok")
+            chat = web.WebSocketResponse()
+            await chat.prepare(request)
+            async for _ in chat:
+                pass
+            return chat
+        base = await env.app(web.get("/{t:.*}", app))
         tid, token = await env.create()
         await env.route(tid, **http_route("app.example.com", base))
         await env.connect(token)
+        other = (await env.create("other"))[0]
+
+        async def visit(path):
+            async with env.visit("GET", path, host="app.example.com"):
+                pass
+        for n in range(205):
+            await visit(f"/before/{n}?token=abc")
         ws = await env.http.ws_connect(env.url + "/admin_ws", auth=AUTH)
-        await ws.send_json({"watch": tid})
 
         async def wait_for(kind):
             while True:
                 msg = json.loads((await ws.receive(timeout=5)).data)
                 if msg["kind"] == kind:
                     return msg
-        history = await wait_for("events")
-        assert [e["kind"] for e in history["items"]].count("connected") == 1
-        async with env.visit("GET", "/secret?token=abc", host="app.example.com"):
-            pass
+        # 보기 전의 접속도 최근 200개까지 나온다. 주소의 물음표 뒤는 남기지 않는다
+        await ws.send_json({"watch": tid})
+        items = (await wait_for("events"))["items"]
+        assert [e["kind"] for e in items].count("connected") == 1
+        assert [e["path"] for e in items if e["kind"] == "http"] == [f"/before/{n}" for n in range(5, 205)]
+        assert [e["t"] for e in items] == sorted(e["t"] for e in items)
+        await visit("/secret?token=abc")
         event = (await wait_for("event"))["event"]
         assert (event["path"], event["status"], event["kind"]) == ("/secret", 200, "http")
+        # 웹소켓은 끝날 때가 아니라 연결될 때 한 번 나온다
+        chat = await env.http.ws_connect(env.url + "/ws", headers={"Host": "app.example.com"})
+        event = (await wait_for("event"))["event"]
+        assert (event["path"], event["status"]) == ("/ws", 101)
+        await chat.close()
+        await visit("/after")
+        assert (await wait_for("event"))["event"]["path"] == "/after"
+        # 다른 터널의 접속은 섞이지 않는다
+        await ws.send_json({"watch": other})
+        assert not [e for e in (await wait_for("events"))["items"] if e["kind"] == "http"]
         await ws.close()
     run(body)
 

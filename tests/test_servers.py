@@ -114,6 +114,45 @@ def pair(run):
     return runner
 
 
+def test_live_log_includes_recent_visits_of_other_servers(pair):
+    async def body(p):
+        a, b = p.a, p.b
+        t = await a.tunnel(http=await a.app(), host="rb.example.com")
+
+        async def linked():
+            replicas = (await a.managed(t.id))["replicas"]
+            return len(replicas) == 1 and replicas[0]["links"] == 8
+        await a.until(linked, timeout=12)
+
+        async def visit(node, path):
+            async with node.visit("GET", path, host="rb.example.com", ip="203.0.113.9") as r:
+                assert r.status == 200
+        await visit(b, "/b1")
+        await visit(a, "/a1")
+        seen = []
+
+        async def watch():
+            ws = await a.http.ws_connect(a.url + "/admin_ws", auth=AUTH)
+            await ws.send_json({"watch": t.id})
+            while True:
+                msg = json.loads((await ws.receive(timeout=5)).data)
+                if msg["kind"] == "events":
+                    seen.append((bool(msg.get("more")), [(e["path"], e.get("server")) for e in msg["items"] if e["kind"] == "http"]))
+                    if msg.get("more"):
+                        return ws
+        ws = await watch()
+        assert seen == [(False, [("/a1", None)]), (True, [("/b1", b.id)])]
+        # 이어서 생긴 접속은 기다리지 않고 바로 온다
+        await visit(b, "/b2")
+        while True:
+            msg = json.loads((await ws.receive(timeout=5)).data)
+            if msg["kind"] == "event":
+                assert (msg["event"]["path"], msg["event"]["server"]) == ("/b2", b.id)
+                break
+        await ws.close()
+    pair(body)
+
+
 def test_joined_server_copies_everything_and_takes_visitors(pair):
     async def body(p):
         a, b = p.a, p.b

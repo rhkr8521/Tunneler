@@ -491,9 +491,11 @@ class Cluster:
         for peer in self.peers.values():
             peer.outbox.add_rows(rows)
 
-    def tell(self, *event: Any) -> None:
-        """모든 서버가 바로 알아야 하는 일"""
-        for peer in self.peers.values():
+    def tell(self, *event: Any, to: str = "") -> None:
+        """모든 서버(to를 주면 그 서버)가 바로 알아야 하는 일"""
+        for server, peer in self.peers.items():
+            if to and server != to:
+                continue
             if len(peer.outbox.events) < 5000:
                 peer.outbox.events.append(list(event))
             peer.wake.set()

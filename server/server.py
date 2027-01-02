@@ -1152,6 +1152,7 @@ class Tunnel:
         self.trouble: Dict[str, List[Any]] = {}  # 경로 -> [처음 실패, 마지막 실패, 이유]. 한 번이라도 응답하면 지운다
         self.answered: Dict[str, float] = {}
         self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
+        self.recent: Deque[Dict[str, Any]] = deque(maxlen=200)  # 최근 접속. 메모리에만 둔다
         self.tx = self.rx = 0
         self.closed = False
         self.full_at = float("-inf")
@@ -1206,18 +1207,15 @@ class Tunnel:
         return min(ready, key=lambda k: k.load) if ready else None
 
     def event(self, kind: str, link: Optional[Link] = None, **data: Any) -> None:
-        """실시간 로그. 접속·요청 기록은 화면을 보고 있을 때만 만든다."""
+        """실시간 로그. 접속은 최근 것만 남기고, 화면을 보고 있으면 바로 보낸다."""
         traffic = kind in ("tcp", "udp", "http")
-        if traffic and self.sub not in WATCHED and self.sub not in WATCHED_ELSEWHERE:
-            return
-        entry = {"at": now_iso(), "kind": kind, **data}
+        entry = {"at": now_iso(), "t": time.time(), "kind": kind, **data}
         if "ip" in data:
             entry["country"] = country_of(data["ip"])
         if link:
             entry["replica"] = link.info.get("hostname") or link.peer
-        if not traffic:
-            self.events.append(entry)
-        elif self.sub in WATCHED_ELSEWHERE and not CLUSTER.is_main:
+        (self.recent if traffic else self.events).append(entry)
+        if traffic and self.sub in WATCHED_ELSEWHERE and not CLUSTER.is_main:
             CLUSTER.tell("event", self.sub, entry)
         self.publish(entry)
 
@@ -1910,8 +1908,9 @@ async def answer_visitor(request: web.Request, tunnel: Tunnel, route: Optional[D
         tunnel.route_errors[route["id"]] = {"at": now_iso(), "reason": why[:200]}
     elif route:
         tunnel.route_errors.pop(route["id"], None)
-    tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
-                 status=response.status, ms=int((time.monotonic() - started) * 1000), **({"error": why} if why else {}))
+    if response.status != 101 or why:  # 웹소켓은 연결될 때 남겼다
+        tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
+                     status=response.status, ms=int((time.monotonic() - started) * 1000), **({"error": why} if why else {}))
     tunnel.requests[response.status // 100] = tunnel.requests.get(response.status // 100, 0) + 1
     failed = why and not request.get("answered") and not lost and request.transport is not None  # 방문자가 먼저 떠난 것은 뺀다
     if route and (failed or request.get("answered")):
@@ -2020,6 +2019,8 @@ async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, 
         if switched:
             feed = RawFeed(request.protocol)
             request.protocol.set_parser(feed)
+            tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
+                         status=101, ms=int((time.monotonic() - started) * 1000), link=link)
             upload = start_upload(feed.read)
             # 어느 쪽이든 끝나면 연결 전체를 닫는다
             upload.add_done_callback(lambda _: exchange.inbox.finish())
@@ -2442,8 +2443,10 @@ def watch_tunnel(feed: AdminFeed, tunnel_id: str) -> None:
     WATCHED.clear()
     WATCHED.update(f.watch for f in ADMIN_FEEDS if f.watch)
     if feed.watch:
-        feed.put(json.dumps({"kind": "events", "tunnel": feed.watch, "items": list(TUNNELS[feed.watch].events)},
-                            ensure_ascii=False))
+        tunnel = TUNNELS[feed.watch]
+        feed.put(json.dumps({"kind": "events", "tunnel": feed.watch,
+                             "items": sorted([*tunnel.events, *tunnel.recent], key=lambda e: e["t"])}, ensure_ascii=False))
+        CLUSTER.tell("recent", feed.watch)
 
 
 @require_admin
@@ -4377,6 +4380,15 @@ def hear(server: str, kind: str, *args: Any) -> None:
     """다른 서버에서 방금 일어난 일"""
     if kind == "event" and args[0] in TUNNELS:
         TUNNELS[args[0]].publish({**args[1], "server": server})
+    elif kind == "recent" and args[0] in TUNNELS:
+        WATCHED_ELSEWHERE.add(args[0])  # 지금부터 생기는 접속도 빠뜨리지 않고 보낸다
+        CLUSTER.tell("history", args[0], list(TUNNELS[args[0]].recent), to=server)
+    elif kind == "history":
+        payload = json.dumps({"kind": "events", "tunnel": str(args[0]), "more": True,
+                              "items": [{**e, "server": server} for e in args[1]]}, ensure_ascii=False)
+        for feed in ADMIN_FEEDS:
+            if feed.watch == args[0]:
+                feed.put(payload)
     elif kind == "bot":
         BOT_IP_FLAGS[str(args[0])] = {"reason": str(args[1]["reason"]), "expires_at": float(args[1]["expires_at"])}
     elif kind == "unbot":
