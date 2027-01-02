@@ -356,7 +356,7 @@ def test_removed_server_forgets_and_cannot_return(pair):
         assert p.dns() == [IPS[0]] and p.dns("tunnel-2.example.com") == []
         await a.until(lambda: not (b.dir / "cluster.json").exists())
         await a.until(lambda: "secret tunnel" not in (b.dir / "admin_state.json").read_text())
-        assert not kept.exists() and not (b.dir / "cloudflare.json").exists() and not (b.dir / "admin_state.json.bak").exists()
+        await a.until(lambda: not any(f.exists() for f in (kept, b.dir / "cloudflare.json", b.dir / "admin_state.json.bak")))
         assert json.loads(saved)["key"] != json.loads((a.dir / "cluster.json").read_text())["key"]
         # 예전 설정을 되살려도 다시 들어올 수 없고, 가지고 있던 것을 지운다
         b.main.kill()
