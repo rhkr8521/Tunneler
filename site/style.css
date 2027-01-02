@@ -48,9 +48,11 @@ pre { font: .9rem/1.6 var(--mono); background: var(--code); border-radius: 7px; 
 code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
 .steps pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .command { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; align-items: start; }
-.systems > div { display: grid; grid-template-columns: 11rem minmax(0, 1fr) auto; gap: .6rem 1.2rem; align-items: center; padding-block: 1rem; border-top: 1px solid var(--line); }
+.systems > div { display: grid; grid-template-columns: 14rem minmax(0, 1fr) auto; gap: .6rem 1.2rem; align-items: center; padding-block: 1rem; border-top: 1px solid var(--line); }
 .systems > div:last-child { border-bottom: 1px solid var(--line); }
-.systems .wide { grid-template-columns: 11rem minmax(0, 1fr); }
+.systems .wide { grid-template-columns: 14rem minmax(0, 1fr); }
+.systems h3 { display: flex; align-items: center; gap: .8rem; }
+.systems h3 svg { flex: none; width: 40px; height: 40px; padding: 8px; background: #fff; border: 1px solid var(--line); border-radius: 9px; }
 .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 2.4rem clamp(24px, 4vw, 56px); }
 .cols > div { display: grid; gap: .9rem; align-content: start; }
 details .tall { grid-template-columns: minmax(0, 1fr); justify-items: end; }
