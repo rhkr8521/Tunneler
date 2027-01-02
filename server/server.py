@@ -27,8 +27,10 @@ import os
 import re
 import resource
 import secrets
+import shutil
 import signal
 import socket
+import sqlite3
 import sys
 import tarfile
 import time
@@ -52,6 +54,7 @@ from cluster import Cluster, ClusterError, Hooks, SIGN_HEADERS, UNSIGNED_BODY, i
 from geo import CODES as COUNTRY_CODES, GeoDB, GeoError
 from turn import TEST_KEY as TURN_TEST_KEY, TurnError, TurnService, relay_urls
 from turnshare import TurnShare
+from alerts import MAX_CHANNELS, MIN_BYTES, MIN_REQUESTS, MIN_VISITS, AlertError, AliveFile, Alerts, Note, Sender, certificate_days, describe, device, read_channel, unusual, usual_of
 from twofactor import TwoFactor
 from update import UpdateCheck
 
@@ -281,7 +284,7 @@ STATE_DEFAULTS: Dict[str, Any] = {
     "admin_ip_allow": [], "access_schedules": [], "per_tunnel_schedules": {}, "per_tunnel_ip_deny": {},
     "registration_alerts": [], "tunnel_ip_deny": [], "per_tunnel_limits": {}, "managed_tunnels": {},
     "turn": {}, "access": {}, "country_rule": {}, "per_tunnel_countries": {},
-    "deny_notes": {}, "login_blocks": {}, "two_factor": {},
+    "deny_notes": {}, "login_blocks": {}, "two_factor": {}, "notify": {},
 }
 
 
@@ -933,7 +936,7 @@ class TcpStream:
         place = (self.ip, "private" if self.mapping.allowed else "tcp",
                  self.mapping.target if self.mapping.allowed else str(self.mapping.port))
         seen = tunnel.enter(*place)
-        HISTORY.seen(tunnel.sub, self.ip)
+        tunnel.seen(self.ip)
         ring_log(f"TCP OPEN {tunnel.label}/{self.mapping.name} from {self.ip}")
         tunnel.event("tcp", ip=self.ip, name=self.mapping.name, port=self.mapping.port, link=link)
         jobs: Set[asyncio.Task] = set()
@@ -983,9 +986,12 @@ class TcpStream:
             await link.send_frame(F_TCP_DATA, self.id, chunk)
 
     async def _to_visitor(self) -> None:
-        link, credit = self.link, 0
+        link, credit, told = self.link, 0, False
         while True:
             item = await self.inbox.get()
+            if not told and not self.mapping.allowed:  # 접속하자마자 닫았으면 서비스에 연결하지 못한 것이다
+                told = True
+                self.tunnel.service(self.mapping.key, "refused" if item is CLOSE else None)
             if item is CLOSE:
                 await self.writer.drain()
                 raise StreamClosed("closed by client")
@@ -1142,6 +1148,9 @@ class Tunnel:
         self.lost_at, self.waiting = float("-inf"), 0
         self.port_errors: Dict[str, str] = {}
         self.route_errors: Dict[str, Dict[str, str]] = {}
+        self.counted = [0, 0, 0]  # 접속, 서비스에 보낸 요청, 그중 오류. 이상 감지가 본다
+        self.trouble: Dict[str, List[Any]] = {}  # 경로 -> [처음 실패, 마지막 실패, 이유]. 한 번이라도 응답하면 지운다
+        self.answered: Dict[str, float] = {}
         self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
         self.tx = self.rx = 0
         self.closed = False
@@ -1225,6 +1234,18 @@ class Tunnel:
         self.total_tx += tx
         self.total_rx += rx
 
+    def seen(self, ip: str) -> None:
+        self.counted[0] += HISTORY.seen(self.sub, ip)
+
+    def service(self, route_id: str, why: Optional[str]) -> None:
+        """서비스가 응답했거나(None) 응답하지 않았다."""
+        now = time.time()
+        if why is None:
+            self.trouble.pop(route_id, None)
+            self.answered[route_id] = now
+        else:
+            self.trouble.setdefault(route_id, [now, now, ""])[1:] = [now, why[:200]]
+
     def enter(self, ip: str, kind: str, place: str) -> Presence:
         key = (ip, kind, place)
         seen = self.present.get(key)
@@ -1301,6 +1322,9 @@ class Tunnel:
                 if route is None or route["port"] != mapping.port:
                     self.detach(proto, key)
         self.port_errors = {k: v for k, v in self.port_errors.items() if any(key == k for _, key in wanted)}
+        for table in (self.trouble, self.answered):
+            for key in [k for k in table if k not in {r["id"] for r in self.record["routes"]}]:
+                del table[key]
         self.route_errors = {k: v for k, v in self.route_errors.items()
                              if any(r["id"] == k for r in self.record["routes"])}
         for (proto, key), route in wanted.items():
@@ -1376,7 +1400,7 @@ class Tunnel:
             link.load += 1
             mapping.flows[addr] = self.flows[flow.id] = flow
             flow.seen = self.enter(ip, "udp", str(mapping.port))
-            HISTORY.seen(self.sub, ip)
+            self.seen(ip)
             link.post_json({"type": "udp_open", "name": mapping.name, "flow_id": str(uuid.UUID(bytes=flow.id)),
                             "target": mapping.target})
             self.event("udp", ip=ip, name=mapping.name, port=mapping.port, link=link)
@@ -1523,6 +1547,8 @@ REASONS = {
 
 def record_registration_alert(peer: str, name: str, reason: str) -> None:
     now = time.monotonic()
+    if reason == "bad_tunnel_token":
+        WATCH.refused.append((time.time(), peer))
     signature = f"{peer}|{name}|{reason}"
     for key in [k for k, ts in REGISTRATION_ALERT_THROTTLE.items() if now - ts > REGISTRATION_ALERT_DEDUPE_SECONDS]:
         del REGISTRATION_ALERT_THROTTLE[key]
@@ -1857,7 +1883,7 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
     if OPEN_REQUESTS.get(ip, 0) >= MAX_REQUESTS_PER_IP and not ipaddress.ip_address(ip).is_loopback:
         return error_response(request, "busy")
     OPEN_REQUESTS[ip] = OPEN_REQUESTS.get(ip, 0) + 1
-    HISTORY.seen(tunnel.sub, ip)
+    tunnel.seen(ip)
     place = (ip, "http", request_hostname(request)[:253])
     seen = tunnel.enter(*place)
     try:
@@ -1872,13 +1898,13 @@ async def public_http_handler(request: web.Request, tunnel: Optional[Tunnel],
 async def answer_visitor(request: web.Request, tunnel: Tunnel, route: Optional[Dict[str, Any]], ip: str,
                          started: float, seen: Presence) -> web.StreamResponse:
     request["presence"] = seen
-    response, why = None, ""
+    response, why, lost = None, "", False
     try:
         response = await serve_route(request, tunnel, route, ip)
     except asyncio.TimeoutError:
         response, why = error_response(request, "timeout"), "timeout"
     except (StreamClosed, ConnectionError, RuntimeError) as exc:
-        response, why = error_response(request, "bad_gateway"), str(exc)
+        response, why, lost = error_response(request, "bad_gateway"), str(exc), isinstance(exc, ConnectionLost)
         logger.debug("proxy %s failed: %s", tunnel.label, exc)
     if route and why:
         tunnel.route_errors[route["id"]] = {"at": now_iso(), "reason": why[:200]}
@@ -1887,6 +1913,11 @@ async def answer_visitor(request: web.Request, tunnel: Tunnel, route: Optional[D
     tunnel.event("http", ip=ip, method=request.method, host=request.host, path=request.path[:200],
                  status=response.status, ms=int((time.monotonic() - started) * 1000), **({"error": why} if why else {}))
     tunnel.requests[response.status // 100] = tunnel.requests.get(response.status // 100, 0) + 1
+    failed = why and not request.get("answered") and not lost and request.transport is not None  # 방문자가 먼저 떠난 것은 뺀다
+    if route and (failed or request.get("answered")):
+        tunnel.service(route["id"], why if failed else None)
+        tunnel.counted[1] += 1
+        tunnel.counted[2] += bool(failed or response.status >= 500)
     if response.status == 404:
         note_suspicious(ip, f"404:{request.path}", SCAN_THRESHOLD)
     return response
@@ -1972,6 +2003,7 @@ async def proxy_http(request: web.Request, tunnel: Tunnel, link: Link, ip: str, 
                 raise asyncio.TimeoutError
             await asyncio.wait({exchange.head}, timeout=REQUEST_TIMEOUT - idle)
         head = exchange.head.result()
+        request["answered"] = True
 
         response = web.StreamResponse(status=int(head.get("status") or 502), reason=head.get("reason") or None)
         for key, value in visitor_headers(head.get("headers")):
@@ -2120,7 +2152,10 @@ LAST_LOGIN = {"at": HISTORY.last_login(), "rev": 0}
 
 
 def add_login(at: str, ip: str, agent: str, result: str, session: str) -> None:
-    HISTORY.login(at, ip, agent, result, session)
+    loop = asyncio.get_running_loop()
+    HISTORY.login(at, ip, agent, result, session, lambda: loop.call_soon_threadsafe(WATCH.signed_in, "login_new", at, ip, agent))
+    if result == "blocked":
+        WATCH.signed_in("login_blocked", at, ip, agent)
     LAST_LOGIN["rev"] += 1
     if result == "ok":
         LAST_LOGIN["at"] = max(LAST_LOGIN["at"], at)
@@ -2392,7 +2427,7 @@ def snapshot() -> Dict[str, Any]:
         "blocked": len(STATE["tunnel_ip_deny"]), "blocks_rev": _blocks_rev, "login_blocks": login_block_items(), "two_factor": TWO_FACTOR.enabled, "logins": LAST_LOGIN,
         "country_rule": STATE["country_rule"], "geo": GEO.snapshot(),
         "turn": TURN_SHARE.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
-        "cloudflare": CLOUDFLARE.snapshot(),
+        "cloudflare": CLOUDFLARE.snapshot(), "notify": ALERTS.snapshot(),
         "tunnels": [managed_payload(t, [(s, live["tunnels"].get(t.sub)) for s, live in elsewhere if live["tunnels"].get(t.sub)])
                     for t in TUNNELS.values()],
     }
@@ -3418,6 +3453,8 @@ async def api_managed_disconnect(request: web.Request, tunnel: Tunnel) -> web.Re
     replica = str((await request.json()).get("replica") or "")
     links = [k for k in tunnel.links if not replica or k.info["connector"] == replica]
     closed = close_links(tunnel, links, b"disconnected by admin")
+    if not replica or not tunnel.links:
+        WATCH.expect_down(tunnel.sub)
     CLUSTER.tell("disconnect", tunnel.sub, replica)
     if closed:
         tunnel.record["last_seen"] = now_iso()
@@ -3640,8 +3677,9 @@ async def ticker() -> None:
             close_signed_out()
             if _state_dirty and count % 5 == 0:
                 write_state()
-            for store in (*STORES, TODAY):
+            for store in (*STORES, TODAY, NOTIFY_STATUS):
                 await store.maybe_save()
+            WATCH.tick(count)
             spawn(HISTORY.tick())
             if count % 5 == 0:
                 spawn(TURN.tick())
@@ -4207,7 +4245,9 @@ class ServerHooks(Hooks):
                     "replicas": replica_items(t), "visitors": t.visitors() if listed else [],
                     "ips": sorted({ip for ip, _, _ in t.present})[:MAX_PRESENT] if listed else [],
                     "connections": len(t.streams) + len(t.flows) + len(t.http), "errors": t.port_errors,
-                    "last_errors": t.route_errors, "tx": t.total_tx, "rx": t.total_rx} for sub, t in TUNNELS.items()},
+                    "last_errors": t.route_errors, "tx": t.total_tx, "rx": t.total_rx, "counted": t.counted,
+                    "trouble": t.trouble, "answered": t.answered} for sub, t in TUNNELS.items()},
+                "disk": WATCH.disk, "certs": WATCH.certs, "refused": WATCH.refusals(),
                 "now": len({ip for t in TUNNELS.values() for ip, _, _ in t.present}), "turn": TURN.running, "relay": TURN.relay_info(),
                 "today": TODAY.data.get("total", 0) if TODAY.data.get("day") == day else 0,
                 "watched": bool(ADMIN_FEEDS), "watching": sorted(WATCHED)}
@@ -4349,6 +4389,8 @@ def hear(server: str, kind: str, *args: Any) -> None:
         guard = {g.what: g for g in (ACCESS_GUARD, TURN_GUARD, JOIN_GUARD)}.get(args[0])
         if guard and normalize_ip(args[1]):
             guard.fail(args[1], tell=False)
+    elif kind == "problem":
+        ALERTS.hear(args[0])
     elif kind == "login" and normalize_ip(args[1]):
         add_login(*(str(a)[:300] for a in args[:5]))
     elif kind == "claimed":
@@ -4696,6 +4738,315 @@ CLOUDFLARE.active = lambda: CLUSTER.is_main
 HISTORY.share = CLUSTER.note_rows
 
 
+# ===== 이상 감지 (alerts.py) =====
+NOTIFY_STATUS = JsonStore(os.path.join(DATA_DIR, "alerts.json"), 10.0)  # 받을 곳마다 마지막으로 보낸 때
+ALERT_MINUTE = float(os.getenv("ALERT_MINUTE", "60"))  # 시험할 때 시간을 줄인다
+CERT_WARN_DAYS = 14  # 인증서는 30일 남았을 때부터 갱신한다. 이때까지 그대로면 갱신이 안 되고 있는 것이다
+
+
+def notify_changed() -> None:
+    NOTIFY_STATUS.dirty = True
+    broadcast_refresh()
+
+
+def dashboard_base() -> str:
+    base = PUBLIC_URL or (f"https://{BASE_DOMAIN}" if BASE_DOMAIN else "")
+    return base and base + "/dashboard"
+
+
+ALERTS = Alerts(STATE["notify"], Sender(lambda: ALERTS.channels(), NOTIFY_STATUS.data, dashboard_base, BASE_DOMAIN, notify_changed, ring_log,
+                                        min(3.0, ALERT_MINUTE / 20)),
+                HISTORY.problem, lambda: not CLUSTER.on or CLUSTER.leader() == CLUSTER.me,
+                lambda problem: CLUSTER.tell("problem", problem), broadcast_refresh, ALERT_MINUTE)
+ALERTS.load(HISTORY.all_problems())
+
+
+class Watch:
+    """이상 감지에 쓸 값을 모은다."""
+
+    def __init__(self) -> None:
+        self.alive = AliveFile(os.path.join(DATA_DIR, "alive.json"))
+        self.up: Set[str] = set(self.alive.up)  # 연결된 것을 본 터널. 오래전에 쓰다 만 터널은 알리지 않는다
+        self.calm: Dict[str, float] = {}
+        self.refused: Deque[Tuple[float, str]] = deque(maxlen=10000)
+        self.disk: Dict[str, int] = {}
+        self.certs: Dict[str, Optional[int]] = {}
+        self.days: Dict[str, int] = {}
+        self.usual: Dict[str, Tuple[List[int], List[int]]] = {}
+        self.traffic: Dict[Tuple[str, str, int], int] = {}
+        self.totals: Dict[Tuple[str, str], int] = {}
+        self.started = time.time()
+        self.restart_told = False
+
+    def expect_down(self, sub: str) -> None:
+        """관리자가 일부러 끊었다."""
+        self.up.discard(sub)
+        self.calm[sub] = time.time() + 30
+
+    def refusals(self) -> List[Any]:
+        """최근 10분 동안 잘못된 토큰을 거부한 수와 마지막 IP"""
+        limit = time.time() - 10 * ALERT_MINUTE
+        while self.refused and self.refused[0][0] < limit:
+            self.refused.popleft()
+        return [len(self.refused), self.refused[-1][1] if self.refused else ""]
+
+    def signed_in(self, kind: str, at: str, ip: str, agent: str) -> None:
+        ALERTS.event(kind, f"{ip} {at}", {"ip": ip, "country": country_of(ip), "device": device(agent)})
+
+    def tick(self, count: int) -> None:
+        every = max(1, int(ALERT_MINUTE / 12))
+        if count % every:
+            return
+        if count % (every * 6) == 0:
+            self.alive.touch(self.up)
+            self.look_around()
+        if count % (every * 120) == every:
+            spawn(self.learn())
+        if count % (every * 4320) == every * 2:
+            spawn(self.check_certificates())
+        try:
+            self.look()
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:  # 버전이 다른 서버가 보낸 값 때문에 멈추지 않게 한다
+            logger.exception("이상 감지 오류: %s", exc)
+
+    def look_around(self) -> None:
+        with contextlib.suppress(OSError):
+            use = shutil.disk_usage(DATA_DIR)
+            self.disk = {"percent": use.used * 100 // max(1, use.used + use.free), "free": use.free}
+        failed = {host: None for host, state in https_status().items() if state == "failed"}
+        self.certs = {**{h: n for h, n in self.days.items() if n < CERT_WARN_DAYS}, **failed}
+
+    async def learn(self) -> None:
+        traffic, self.traffic = self.traffic, {}
+        try:
+            self.usual = await HISTORY.usual(traffic)
+        except sqlite3.Error as exc:
+            ring_log(f"ALERT cannot read the usual level: {exc}")
+
+    async def check_certificates(self) -> None:
+        """갱신이 조용히 실패하는 일이 있어, 실제로 내주는 인증서의 만료일을 본다."""
+        host, _, port = os.getenv("ALERT_TLS", "127.0.0.1:443").rpartition(":")
+        names = [h for h, state in https_status().items() if state == "ok"][:200]
+        if PUBLIC_URL.startswith("https://"):
+            names += [h for h in OWN_HOSTS if not is_ip_literal(h)]
+        found = {}
+        for name in names:
+            days = await asyncio.get_running_loop().run_in_executor(None, certificate_days, name.replace("*", "any", 1), (host, int(port)))
+            if days is not None:
+                found[name] = days
+        self.days = found
+
+    def look(self) -> None:
+        now, found = time.time(), {}  # type: float, Dict[Tuple[str, str], Dict[str, Any]]
+        elsewhere = CLUSTER.others()
+        totals, last, bytes_now = {}, {}, {}  # type: Dict[Tuple[str, str], Tuple[int, ...]], Dict[str, float], Dict[Tuple[str, str], int]
+        down = set()
+        for sub, t in TUNNELS.items():
+            others = [(s, live["tunnels"][sub]) for s, live in elsewhere if sub in live["tunnels"]]
+            links = bool(t.links) or any(live["replicas"] for _, live in others)
+            if links and now > self.calm.get(sub, 0):
+                self.calm.pop(sub, None)
+                self.up.add(sub)
+            if not links:
+                down.add(sub)
+                if sub in self.up or ("tunnel_down", sub) in ALERTS.open:
+                    found["tunnel_down", sub] = {"name": t.label, "tunnel": sub, "routes": len(t.record["routes"]),
+                                                 "computer": str(t.record.get("last_computer") or "")}
+            else:
+                names = [k.info["hostname"] for k in t.links] + [r["hostname"] for _, live in others for r in live["replicas"]]
+                if names and names[0] and t.record.get("last_computer") != names[0] and t.record.get("last_computer") not in names:
+                    t.record["last_computer"] = names[0]
+                    save_state(now=False)
+            values = [(CLUSTER.me, (*t.counted, t.total_tx + t.total_rx))]
+            values += [(s, (*live["counted"], live["tx"] + live["rx"])) for s, live in others if "counted" in live]
+            for server, v in values:
+                totals[server, sub] = v
+                bytes_now[server, sub] = v[3]
+            trouble: Dict[str, List[Any]] = {}
+            for table, answered in [(t.trouble, t.answered), *((live.get("trouble") or {}, live.get("answered") or {}) for _, live in others)]:
+                for key, item in table.items():
+                    have = trouble.get(key)
+                    trouble[key] = [min(have[0], item[0]), *max(have[1:], list(item[1:]))] if have else list(item)
+                for key, at in answered.items():
+                    last[key] = max(last.get(key, 0), at)
+            hold = ALERTS.rule("service_down")[1] * ALERT_MINUTE
+            for route in t.record["routes"]:
+                item = trouble.get(route["id"])
+                if links and item and item[1] - max(item[0], last.get(route["id"], 0)) >= hold:
+                    place = route["hostname"] + (route.get("path") or "") if route["type"] == "http" else f"{route['type'].upper()} {route['port']}"
+                    found["service_down", route["id"]] = {"name": place, "label": t.label, "tunnel": sub, "service": str(route["service"]),
+                                                          "reason": str(item[2]), "since": item[0]}
+        for key, value in bytes_now.items():
+            grown = value - self.totals.get(key, value)
+            if grown > 0:
+                spot = (_date_keys()[0], key[1], datetime.datetime.now().hour)
+                self.traffic[spot] = self.traffic.get(spot, 0) + grown
+        self.totals = bytes_now
+        ALERTS.measure(totals, now)
+        for sub, (visits, requests, errors, amount) in ALERTS.recent(now).items():
+            if sub not in TUNNELS:
+                continue
+            base = {"name": TUNNELS[sub].label, "tunnel": sub}
+            usual = [usual_of(days) for days in self.usual.get(sub, ([], []))]
+            for kind, amount_now, normal, least in (("visits_up", visits, usual[0], MIN_VISITS), ("traffic_up", amount, usual[1], MIN_BYTES)):
+                if unusual(amount_now, normal, ALERTS.rule(kind)[1], least):
+                    found[kind, sub] = {**base, "count": amount_now, "usual": round(normal)}
+            if requests >= MIN_REQUESTS and errors * 100 > requests * ALERTS.rule("errors")[1]:
+                found["errors", sub] = {**base, "count": errors, "total": requests}
+        lives = [(CLUSTER.me, {"disk": self.disk, "certs": self.certs, "refused": self.refusals()}), *elsewhere]
+        names = {s: CLUSTER.name(s) if CLUSTER.on else "" for s, _ in lives}
+        for server, live in lives:
+            disk = live.get("disk") or {}
+            if disk and disk["percent"] > ALERTS.rule("disk")[1]:
+                found["disk", server] = {"name": names[server], **disk}
+            for host, days in (live.get("certs") or {}).items():
+                found["cert", f"{server}|{host}"] = {"name": host, "days": days}
+        refused = [live.get("refused") or [0, ""] for _, live in lives]
+        if sum(r[0] for r in refused) > ALERTS.rule("bad_token")[1]:
+            ALERTS.event("bad_token", "", {"count": sum(r[0] for r in refused), "ip": max(refused, key=lambda r: r[0])[1]}, 60 * ALERT_MINUTE)
+        for server in CLUSTER.servers if CLUSTER.on else ():
+            if server != CLUSTER.me and CLUSTER.servers[server].get("joined", server == CLUSTER.main) and not CLUSTER.reachable(server):
+                found["server_down", server] = {"name": CLUSTER.name(server), "host": CLUSTER.servers[server]["host"]}
+        self.events(now)
+        seen = {s for s, _ in lives}
+
+        def gone(kind: str, subject: str) -> bool:
+            if kind in ("tunnel_down", "visits_up", "traffic_up", "errors"):
+                return subject not in TUNNELS
+            if kind == "service_down":
+                return not any(r["id"] == subject for t in TUNNELS.values() for r in t.record["routes"])
+            if kind == "cert":
+                server, _, host = subject.partition("|")
+                return server not in (CLUSTER.me, *CLUSTER.servers) or host not in {*public_hosts(), *DASHBOARD_HOSTS}
+            return kind in ("server_down", "disk") and subject not in (CLUSTER.me, *CLUSTER.servers) or kind == "server_down" and not CLUSTER.on
+
+        def unknown(kind: str, subject: str) -> bool:
+            if kind == "service_down":  # 아무도 접속하지 않으면 고쳐졌는지 알 수 없다
+                return last.get(subject, 0) <= ALERTS.open[kind, subject]["at"]
+            return kind in ("disk", "cert") and (subject.partition("|")[0] not in seen or now - self.started < ALERT_MINUTE)
+        ALERTS.look(found, gone, unknown, now)
+
+    def events(self, now: float) -> None:
+        for sub, limits in STATE["per_tunnel_limits"].items():
+            if sub not in TUNNELS:
+                continue
+            used = current_usage(sub)
+            for period, key in zip(("daily", "weekly", "monthly"), _date_keys()):
+                limit = int(limits.get(period) or 0)
+                percent = used[period] * 100 // limit if limit else 0
+                if limit and percent >= ALERTS.rule("limit")[1]:
+                    ALERTS.event("limit", f"{sub} {key} {limit} {percent >= 100}", {
+                        "name": TUNNELS[sub].label, "tunnel": sub, "period": period, "used": used[period], "limit": limit,
+                        "percent": min(percent, 100)}, 40 * 86400)
+        if not self.restart_told and now - self.started > ALERT_MINUTE / 4:
+            self.restart_told = True
+            away = self.started - self.alive.last
+            if self.alive.last and away > ALERT_MINUTE:
+                ALERTS.event("restarted", str(int(self.alive.last)), {"name": CLUSTER.name(CLUSTER.me) if CLUSTER.on else "",
+                                                                     "since": self.alive.last, "seconds": away})
+        update = UPDATE.snapshot()
+        if update["newer"]:
+            ALERTS.event("update", update["latest"], {"name": update["latest"], "current": APP_VERSION}, 400 * 86400)
+
+
+WATCH = Watch()
+
+
+def notify_handler(handler):
+    @require_admin
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.Response:
+        try:
+            return await handler(request)
+        except AlertError as exc:
+            return fail(exc.code, detail=exc.detail)
+    return wrapper
+
+
+@require_admin
+async def api_problems(request: web.Request) -> web.Response:
+    items, pages, page = await HISTORY.problems(query_int(request, "page", 1, 1, 100000), 20)
+    return ok(items=[ALERTS.shown(p) for p in items], pages=pages, page=page)
+
+
+@notify_handler
+async def api_notify_rules(request: web.Request) -> web.Response:
+    ALERTS.set_rules(await request.json())
+    save_state()
+    ring_log("ADMIN changed the alert rules")
+    broadcast_refresh()
+    return ok()
+
+
+def channel_from(body: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    key = str(body.get("id") or "")
+    old = ALERTS.channels().get(key)
+    if key and not old:
+        raise AlertError("not_found")
+    return key, read_channel(body, old)
+
+
+@notify_handler
+async def api_notify_channel(request: web.Request) -> web.Response:
+    key, channel = channel_from(await request.json())
+    channels = ALERTS.channels()
+    if not key and len(channels) >= MAX_CHANNELS:
+        raise AlertError("too_many_channels")
+    if key:
+        ALERTS.sender.drop(key)
+    key = key or uuid.uuid4().hex[:12]
+    channels[key] = channel
+    save_state()
+    ring_log(f"ADMIN saved the alert destination {channel['name']} ({channel['kind']})")
+    broadcast_refresh()
+    return ok(id=key)
+
+
+@notify_handler
+async def api_notify_delete(request: web.Request) -> web.Response:
+    channel = ALERTS.channels().pop(request.match_info["id"], None)
+    if channel is None:
+        return fail("not_found", 404)
+    ALERTS.sender.drop(request.match_info["id"])
+    NOTIFY_STATUS.dirty = True
+    save_state()
+    ring_log(f"ADMIN deleted the alert destination {channel['name']}")
+    broadcast_refresh()
+    return ok()
+
+
+_tests: Deque[float] = deque(maxlen=10)
+
+
+@notify_handler
+async def api_notify_test(request: web.Request) -> web.Response:
+    """입력한 그대로, 또는 저장해 둔 곳으로 시험 알림을 보낸다."""
+    body = await request.json()
+    key = str(body.get("id") or "")
+    if set(body) == {"id"}:
+        channel = ALERTS.channels().get(key)
+        if channel is None:
+            return fail("not_found", 404)
+    else:
+        key, channel = "", channel_from(body)[1]
+    now = time.monotonic()
+    if len(_tests) == 10 and now - _tests[0] < 60:
+        raise AlertError("too_many_tests")
+    _tests.append(now)
+    ring_log(f"ADMIN sent a test alert to {channel['name']} ({channel['kind']})")
+    try:
+        await ALERTS.sender.send(channel, [Note("info", lambda lang: describe("test", {}, lang))])
+    except AlertError as exc:
+        if key:
+            ALERTS.sender.status[key] = {**ALERTS.sender.status.get(key, {}), "error": exc.code, "detail": exc.detail}
+            notify_changed()
+        raise
+    if key:
+        ALERTS.sender.status[key] = {"at": time.time()}
+        notify_changed()
+    return ok()
+
+
 # ===== 앱 구성 =====
 async def on_startup(app: web.Application) -> None:
     refresh_admin_record()
@@ -4719,15 +5070,16 @@ async def on_shutdown(app: web.Application) -> None:
         await app["control"].cleanup()
     for tunnel in list(TUNNELS.values()):
         tunnel.shutdown()
+    WATCH.alive.touch(WATCH.up)
     HISTORY.flush()
     await CLUSTER.stop()
-    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), UPDATE.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
+    await asyncio.gather(TURN.stop(), CLOUDFLARE.stop(), GEO.stop(), UPDATE.stop(), ALERTS.sender.stop(), *(close_ws(ws, b"server_shutdown") for ws in list(OPEN_SOCKETS)))
 
 
 async def on_cleanup(app: web.Application) -> None:
     if _state_dirty:
         write_state()
-    for store in (*STORES, TODAY):
+    for store in (*STORES, TODAY, NOTIFY_STATUS):
         store.save_now()
     HISTORY.close()
 
@@ -4806,6 +5158,11 @@ def make_app() -> web.Application:
     get("/api/admin/clients/{sub}/sessions", api_ip_sessions)
     get("/api/admin/history", api_history)
     get("/api/admin/stats", api_stats)
+    get("/api/admin/problems", api_problems)
+    post("/api/notify/rules", api_notify_rules)
+    post("/api/notify/channels", api_notify_channel)
+    post("/api/notify/test", api_notify_test)
+    delete("/api/notify/channels/{id}", api_notify_delete)
     get("/api/admin/stats/turn", api_stats_turn)
     get("/api/logs/list", api_logs_list)
     get("/api/logs/get", api_logs_get)

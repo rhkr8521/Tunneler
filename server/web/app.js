@@ -12,6 +12,26 @@ if (store.get('theme')) document.documentElement.dataset.theme = store.get('them
 
 const REASONS = {
   network: L('서버에 연결할 수 없습니다.', 'Cannot reach the server.'),
+  bad_channel_name: L('이름을 입력하세요.', 'Enter a name.'),
+  bad_webhook_slack: L('슬랙 웹훅 주소가 아닙니다. https://hooks.slack.com/으로 시작하는 주소를 넣으세요.', 'Not a Slack webhook URL. It starts with https://hooks.slack.com/.'),
+  bad_webhook_discord: L('디스코드 웹훅 주소가 아닙니다. https://discord.com/api/webhooks/로 시작하는 주소를 넣으세요.', 'Not a Discord webhook URL. It starts with https://discord.com/api/webhooks/.'),
+  bad_recipients: L('받는 주소를 확인하세요. 10개까지 넣을 수 있습니다.', 'Check the recipient addresses. Up to 10 are allowed.'),
+  bad_smtp_host: L('SMTP 서버 주소와 포트를 확인하세요.', 'Check the SMTP server and port.'),
+  bad_smtp_login: L('계정과 비밀번호를 모두 입력하세요.', 'Enter both the account and the password.'),
+  bad_sender: L('보내는 주소에 메일 주소를 넣으세요.', 'Enter an email address to send from.'),
+  password_again: L('메일 서버나 계정을 바꾸면 비밀번호를 다시 입력해야 합니다.', 'Enter the password again when you change the mail server or account.'),
+  bad_rule_value: L('기준 값을 확인하세요.', 'Check the limits.'),
+  too_many_channels: L('받을 곳은 20개까지 추가할 수 있습니다.', 'You can add up to 20 destinations.'),
+  too_many_tests: L('잠시 후 다시 보내세요.', 'Try again in a moment.'),
+  webhook_refused: L('웹훅 주소가 맞지 않거나 삭제됐습니다.', 'The webhook is wrong or was deleted.'),
+  service_error: L('상대 서비스에 문제가 있습니다.', 'The service is having problems.'),
+  too_busy: L('상대 서비스가 잠시 막았습니다. 곧 다시 보냅니다.', 'The service asked to slow down. It is retried soon.'),
+  cannot_reach: L('상대 서버에 연결하지 못했습니다.', 'Could not connect to the other server.'),
+  smtp_no_tls: L('메일 서버가 암호화를 지원하지 않아 비밀번호를 보내지 않았습니다. 메일 서버에서 TLS를 켜세요.', 'The mail server does not support encryption, so the password was not sent. Turn on TLS there.'),
+  smtp_cert: L('메일 서버의 인증서를 믿을 수 없습니다. 인증서에 있는 주소를 쓰고, 정식 인증서를 넣으세요.', 'The mail server’s certificate is not trusted. Use the name in the certificate and a certificate from a public authority.'),
+  smtp_login: L('메일 서버가 계정이나 비밀번호를 거절했습니다.', 'The mail server rejected the account or password.'),
+  smtp_recipient: L('메일 서버가 받는 주소를 거절했습니다.', 'The mail server rejected the recipient.'),
+  smtp_refused: L('메일 서버가 메일을 거절했습니다.', 'The mail server refused the message.'),
   tunnel_offline: L('클라이언트가 연결되어 있지 않습니다.', 'The client is not connected.'),
   port_unavailable: L('이미 사용 중이거나 열 수 없는 포트입니다.', 'That port is in use or cannot be opened.'),
   bad_rule: L('IP 주소 또는 CIDR 형식이 아닙니다', 'Not a valid IP address or CIDR range'),
@@ -315,7 +335,7 @@ const clean = form => { delete form.dataset.dirty; };
 
 const NAV = [
   ['', L('터널', 'Tunnels')], ['servers', L('서버', 'Servers')], ['turn', 'TURN'], ['domains', L('도메인', 'Domains')], ['users', L('로그인', 'Sign-in')], ['stats', L('통계', 'Statistics')], ['history', L('접속 기록', 'History')], ['access', L('접근 정책', 'Access')],
-  ['alerts', L('거부된 연결', 'Refused')], ['logs', L('로그', 'Logs')],
+  ['notice', L('알림', 'Alerts')], ['logs', L('로그', 'Logs')],
 ];
 let navKey = '';
 /* ===== 버전 ===== */
@@ -346,14 +366,13 @@ function updateDialog() {
 }
 function renderNav() {
   const current = location.hash.replace(/^#\/?/, '').split('/')[0];
-  const seen = store.get('alertSeen') || '';
-  const fresh = state.snap ? state.snap.registration_alerts.filter(a => a.at > seen).length : 0;
+  const fresh = state.snap ? state.snap.notify.open.length : 0;
   const key = current + '|' + fresh;
   if (key === navKey) return;
   navKey = key;
   $('nav').replaceChildren(...NAV.map(([path, label]) => h('a', {
     href: '#/' + path, 'aria-current': (current === path || (path === '' && ['t', 'new'].includes(current))) && 'page',
-  }, label, path === 'alerts' && fresh > 0 && h('span', { class: 'count' }, fresh > 99 ? '99+' : fresh))));
+  }, label, path === 'notice' && fresh > 0 && h('span', { class: 'count' }, fresh > 99 ? '99+' : fresh))));
   const nav = $('nav'), on = nav.querySelector('[aria-current]');  // 좁은 화면에서는 메뉴가 옆으로 넘어간다
   if (on) nav.scrollLeft = on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
 }
@@ -362,7 +381,7 @@ function route() {
   const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   parts = []; tickers.clear(); logSinks.clear(); eventSinks.clear();
   if (watching) watch('');
-  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), servers: serversPage, domains: domainsPage, users: usersPage, stats: () => statsPage(rest[0]), history: historyPage, access: () => accessPage(rest[0]), alerts: alertsPage, logs: logsPage }[name] || overview;
+  page = { '': overview, new: createPage, t: () => tunnelPage(...rest), turn: () => (rest[0] ? turnKeyPage(rest[0]) : turnPage()), servers: serversPage, domains: domainsPage, users: usersPage, stats: () => statsPage(rest[0]), history: historyPage, access: () => accessPage(rest[0]), notice: () => noticePage(rest[0]), alerts: () => noticePage('refused'), logs: logsPage }[name] || overview;
   $('view').replaceChildren(...[page()].flat());
   renderNav();
 }
@@ -530,7 +549,7 @@ function menu(items) {  // ⋯ 버튼. 표의 스크롤 영역에 잘리지 않�
   return trigger;
 }
 
-function formDialog(title, fields, label, save, wide) {  // save()가 { ok: false }를 돌려주면 이유를 보여 주고 열어 둔다
+function formDialog(title, fields, label, save, wide, extra = []) {  // save()가 { ok: false }를 돌려주면 이유를 보여 주고 열어 둔다
   const error = h('p', { class: 'form-error', role: 'alert', hidden: true }), id = 'form-' + Math.random().toString(36).slice(2);
   let close;
   const submit = h('button', { class: 'btn primary', type: 'submit', form: id }, label);
@@ -540,8 +559,8 @@ function formDialog(title, fields, label, save, wide) {  // save()가 { ok: fals
     const result = await save();
     submit.disabled = false;
     if (result.ok) return close();
-    error.textContent = explain(result); error.hidden = false;
-  } }, fields, error), c => { close = c; return [button(L('취소', 'Cancel'), c), submit]; }, wide);
+    error.textContent = result.text || explain(result); error.hidden = false;
+  } }, fields, error), c => { close = c; return [button(L('취소', 'Cancel'), c), ...extra, submit]; }, wide);
 }
 
 function renameTunnel(t) {
@@ -1807,18 +1826,119 @@ function accessPage(section = '') {
   ];
 }
 
-/* ===== 거부된 연결 ===== */
-function alertsPage() {
+/* ===== 알림 ===== */
+const LEVELS = { bad: [L('심각', 'Critical'), 'bad'], warn: [L('주의', 'Warning'), 'warn'], info: [L('정보', 'Info'), ''] };
+const LEVEL_CHOICES = { info: L('모두', 'Everything'), warn: L('주의와 심각', 'Warnings and critical'), bad: L('심각한 것만', 'Critical only') };
+const CHANNELS = { slack: L('슬랙', 'Slack'), discord: L('디스코드', 'Discord'), email: L('이메일', 'Email') };
+const levelTag = k => h('span', { class: 'tag ' + LEVELS[k][1] }, LEVELS[k][0]);
+const inWords = x => x[KO ? 'ko' : 'en'];
+const problemTable = rows => table([{ label: L('정도', 'Level') }, { label: L('내용', 'What happened') }, { label: L('시각', 'Time') }, { label: L('상태', 'Status'), end: true }],
+  rows.map(p => ({ cells: [levelTag(p.level), h('span', { class: 'alert-text' }, h('a', { href: p.page }, inWords(p).title), inWords(p).body && h('span', { class: 'muted small break' }, inWords(p).body)),
+    h('span', { title: new Date(p.at * 1000).toLocaleString(locale) }, when(p.at * 1000)),
+    p.took ? h('span', { class: 'tag ok' }, L(`${inWords(p.took)} 만에 해결`, `Resolved in ${inWords(p.took)}`)) : p.ongoing && h('span', { class: 'tag bad' }, Date.now() / 1000 - p.at < 60 ? L('방금 생김', 'Just now') : L(`${ago(p.at * 1000)}째`, `For ${ago(p.at * 1000)}`))] })));
+
+function problemsSection() {
+  const open = paged(problemTable), holder = h('div', { class: 'paged' });
+  let page = 1;
+  async function load() {
+    const r = await api(`/api/admin/problems?page=${page}`);
+    if (!r.ok) return;
+    page = r.page;
+    holder.replaceChildren(...[r.items.length ? problemTable(r.items) : empty(L('지난 알림이 없습니다', 'No past alerts')), pageFoot(page, r.pages, n => { page = n; return load(); })].filter(Boolean));
+  }
+  load();
+  parts.push({ last: state.snap.notify.rev, update() { if (this.last !== state.snap.notify.rev && !holder.contains(document.activeElement)) { this.last = state.snap.notify.rev; load(); } } });
+  return [live(d => !d.notify.channels.length, none => none && h('div', { class: 'note' }, L('알림을 받을 곳이 없습니다. ', 'There is nowhere to send alerts yet. '), h('a', { href: '#/notice/channels' }, L('받을 곳 추가', 'Add a destination')))),
+    flat(L('지금 생긴 문제', 'Open problems'), null, null, live(d => d.notify.open.map(p => [p, ago(p.at * 1000)]), list => list.length ? open.set(list.map(([p]) => ({ ...p, ongoing: true }))) : empty(L('문제가 없습니다', 'No problems')))),
+    flat(L('지난 알림', 'Past alerts'), null, null, holder)];
+}
+
+function channelDialog(old) {
+  let kind = old?.kind || 'slack';
+  const input = (value, attrs) => h('input', { value: value ?? '', ...attrs });
+  const name = input(old?.name, { maxlength: 60, required: true });
+  const url = { slack: input('', { type: 'url', placeholder: old?.kind === 'slack' ? old.hint : 'https://hooks.slack.com/services/…', autocomplete: 'off' }), discord: input('', { type: 'url', placeholder: old?.kind === 'discord' ? old.hint : 'https://discord.com/api/webhooks/…', autocomplete: 'off' }) };
+  const to = input(old?.to?.join(', '), { autocomplete: 'off' }), host = input(old?.host, { placeholder: 'smtp.gmail.com', autocomplete: 'off' }), port = input(old?.port || 587, { type: 'number', min: 1, max: 65535 });
+  const user = input(old?.user, { autocomplete: 'off' }), password = input('', { type: 'password', autocomplete: 'new-password', placeholder: old?.has_password ? L('저장됨', 'Saved') : '' }), sender = input(old?.sender !== old?.user ? old?.sender : '', { autocomplete: 'off' });
+  const level = h('select', {}, Object.entries(LEVEL_CHOICES).map(([k, label]) => h('option', { value: k, selected: k === (old?.level || 'info') }, label)));
+  const holder = h('div', { class: 'stack' }), seg = h('div', { class: 'seg', role: 'group', 'aria-label': L('종류', 'Type') });
+  const draw = () => {
+    seg.replaceChildren(...Object.entries(CHANNELS).map(([k, label]) => h('button', { type: 'button', 'aria-pressed': String(k === kind), onclick: () => { kind = k; draw(); } }, label)));
+    holder.replaceChildren(...(kind === 'email' ? [field(L('받는 주소', 'Send to'), to, L('여러 명이면 쉼표로 나눕니다', 'Separate several with commas')),
+      h('div', { class: 'row tops smtp' }, field(L('SMTP 서버', 'SMTP server'), host), field(L('포트', 'Port'), port)),
+      h('div', { class: 'row tops' }, field(L('계정', 'Account'), user), field(L('비밀번호', 'Password'), password, L('Gmail은 앱 비밀번호를 넣습니다', 'For Gmail, use an app password'))),
+      field(L('보내는 주소', 'Send from'), sender, L('계정이 메일 주소와 다를 때만 넣습니다', 'Only if the account is not an email address'))]
+      : [field(L('웹훅 주소', 'Webhook URL'), url[kind], kind === 'slack' ? L('슬랙 앱 설정의 Incoming Webhooks에서 만듭니다', 'Created under Incoming Webhooks in your Slack app') : L('디스코드 채널 편집 > 연동 > 웹후크에서 만듭니다', 'Created under Edit Channel > Integrations > Webhooks'))]));
+  };
+  const values = () => ({ ...(old && { id: old.id }), kind, name: name.value, level: level.value, lang: KO ? 'ko' : 'en',
+    ...(kind === 'email' ? { to: to.value, host: host.value, port: port.value, user: user.value, password: password.value, sender: sender.value } : { url: url[kind].value }) });
+  const result = h('p', { class: 'small', role: 'status', hidden: true });
+  const test = busy(L('시험 보내기', 'Send a test'), async () => {
+    const r = await api('/api/notify/test', { ...values(), name: name.value || CHANNELS[kind] });
+    result.textContent = r.ok ? L('시험 알림을 보냈습니다.', 'Test alert sent.') : explainAlert(r); result.className = r.ok ? 'small' : 'form-error'; result.hidden = false;
+  });
+  draw();
+  formDialog(old ? L('받을 곳 수정', 'Edit destination') : L('받을 곳 추가', 'Add destination'), [seg, field(L('이름', 'Name'), name), holder, field(L('받을 알림', 'Alerts to send'), level), result], old ? L('저장', 'Save') : L('추가', 'Add'),
+    async () => { const r = await api('/api/notify/channels', values()); return r.ok ? r : { ...r, text: explainAlert(r) }; }, false, [test]);
+}
+const explainAlert = r => explain(r) + (r.detail && r.reason !== 'cannot_reach' ? ` (${r.detail})` : '');
+
+function channelsSection() {
+  const list = paged(items => table([{ label: L('이름', 'Name') }, { label: L('종류', 'Type') }, { label: L('받을 알림', 'Alerts') }, { label: L('상태', 'Status') }, { label: L('마지막 전송', 'Last sent') }, { label: '', end: true }], items.map(c => ({ cells: [
+    h('span', { class: 'alert-text' }, h('strong', { class: 'break' }, c.name), h('span', { class: 'muted small break' }, c.to?.join(', ') || c.hint)), CHANNELS[c.kind], LEVEL_CHOICES[c.level],
+    c.error ? h('span', { class: 'alert-text' }, h('span', {}, h('span', { class: 'tag bad' }, L('보내지 못함', 'Failed'))), h('span', { class: 'muted small' }, explainAlert({ reason: c.error, detail: c.detail }))) : c.sent_at ? h('span', { class: 'tag ok' }, L('정상', 'Working')) : h('span', { class: 'tag' }, L('보낸 적 없음', 'Not used yet')),
+    c.sent_at ? when(c.sent_at * 1000) : '-',
+    h('span', { class: 'tools' }, busy(L('시험 보내기', 'Test'), () => act('/api/notify/test', { id: c.id }, L('시험 알림을 보냈습니다', 'Test alert sent')), 'plain'), button(L('수정', 'Edit'), () => channelDialog(c), 'plain'),
+      button(L('삭제', 'Delete'), async () => { if (await confirmDialog(L(`${josa(c.name, '을/를')} 삭제할까요?`, `Delete ${c.name}?`), L('이곳으로는 더 이상 알림을 보내지 않습니다.', 'Alerts are no longer sent there.'), L('삭제', 'Delete'))) act(`/api/notify/channels/${c.id}`, undefined, L('삭제했습니다', 'Deleted'), 'DELETE'); }, 'plain danger'))] }))));
+  return h('section', { class: 'flat' }, h('div', { class: 'flat-head' }, h('h2', {}, L('받을 곳', 'Destinations')), button(L('추가', 'Add'), () => channelDialog(), 'primary')),
+    live(d => d.notify.channels, items => items.length ? list.set(items) : empty(L('알림을 받을 곳이 없습니다', 'No destinations yet'))));
+}
+
+function rulesSection() {
+  const minutes = ['', L('분 넘게', 'min or longer')];
+  const GROUPS = [
+    [L('연결', 'Connections'), { tunnel_down: [L('터널이 끊김', 'A tunnel is down'), minutes], service_down: [L('서비스가 응답하지 않음', 'A service is not responding'), minutes],
+      server_down: [L('서버가 응답하지 않음', 'A server is not responding'), minutes], cert: [L('인증서를 발급하거나 갱신하지 못함', 'A certificate could not be issued or renewed')] }],
+    [L('보안', 'Security'), { login_new: [L('처음 보는 곳에서 대시보드 로그인', 'Dashboard sign-in from a new place')], login_blocked: [L('로그인에 5번 실패한 IP 차단', 'An IP was blocked after 5 failed sign-ins')],
+      bad_token: [L('잘못된 토큰으로 연결 시도', 'Connections with a wrong token'), [L('10분에', 'More than'), L('번 넘게', 'in 10 min')]] }],
+    [L('트래픽', 'Traffic'), { visits_up: [L('접속이 갑자기 늘어남', 'Sudden rise in visits'), [L('평소의', 'Over'), L('배 넘게', 'times the usual')]], traffic_up: [L('전송량이 갑자기 늘어남', 'Sudden rise in traffic'), [L('평소의', 'Over'), L('배 넘게', 'times the usual')]],
+      errors: [L('오류 응답(5xx)이 많음', 'Many error responses (5xx)'), [L('요청의', 'Over'), L('% 넘게', '% of requests')]], limit: [L('사용량 한도에 가까워짐', 'Close to a usage limit'), [L('한도의', 'From'), L('% 이상', '% of the limit')]] }],
+    [L('서버 상태', 'Server'), { disk: [L('디스크 공간이 모자람', 'Low disk space'), ['', L('% 넘게 사용', '% used or more')]], restarted: [L('서버가 꺼졌다가 다시 켜짐', 'The server was off and came back')], update: [L('새 버전이 나옴', 'A new version is available')] }],
+  ];
+  const rules = state.snap.notify.rules, inputs = {};
+  const row = ([kind, [label, unit]]) => {
+    const rule = rules[kind], on = h('input', { type: 'checkbox', checked: rule.on }), value = unit && h('input', { type: 'number', value: rule.value, min: rule.low, max: rule.high, required: true, 'aria-label': label });
+    const line = h('div', { class: 'rule' }, h('label', { class: 'check' }, on, label), unit && h('span', { class: 'rule-when' }, unit[0], value, unit[1]), levelTag(rule.level));
+    const show = () => { line.classList.toggle('off', !on.checked); if (value) value.disabled = !on.checked; };
+    on.addEventListener('change', show); show();
+    inputs[kind] = () => ({ on: on.checked, ...(value && { value: +value.value }) });
+    return line;
+  };
+  return h('form', { class: 'side-body', onsubmit: e => { e.preventDefault(); act('/api/notify/rules', Object.fromEntries(Object.entries(inputs).map(([k, read]) => [k, read()])), L('저장했습니다', 'Saved')); } },
+    GROUPS.map(([title, items]) => flat(title, null, null, h('div', { class: 'rules' }, Object.entries(items).map(row)))),
+    h('div', { class: 'form-foot' }, h('button', { class: 'btn primary', type: 'submit' }, L('저장', 'Save'))));
+}
+
+function refusedSection() {
   const list = paged(alerts => table([{ label: L('시각', 'Time') }, { label: L('터널', 'Tunnel') }, { label: L('이유', 'Reason') }, { label: 'IP' }, { label: L('국가', 'Country') }],
     alerts.map(a => ({ cells: [when(a.at), h('span', { class: 'break' }, a.tunnel || '-'), ALERTS[a.reason] || a.reason, ipText(a.peer_ip), country(a.country)] }))));
+  return h('section', { class: 'flat' }, h('div', { class: 'flat-head' }, h('h2', {}, L('거부된 연결', 'Refused connections')),
+    live(d => d.registration_alerts.length, n => n > 0 && button(L('모두 지우기', 'Clear all'), () => act('/api/admin/alerts/clear', {}, L('목록을 비웠습니다', 'Cleared'))))),
+  live(d => d.registration_alerts, alerts => alerts.length ? list.set(alerts.slice().reverse()) : empty(L('거부된 연결이 없습니다', 'Nothing has been refused'))));
+}
+
+function noticePage(section = '') {
+  const SECTIONS = {
+    '': [L('발생한 문제', 'Problems'), d => d.notify.open.length ? L(`지금 ${d.notify.open.length}건`, `${d.notify.open.length} open`) : L('지금 문제 없음', 'None right now'), problemsSection],
+    channels: [L('받을 곳', 'Destinations'), d => { const all = d.notify.channels, bad = all.filter(c => c.error).length; return all.length ? L(`${all.length}곳`, `${all.length}`) + (bad ? L(` · ${bad}곳 보내지 못함`, ` · ${bad} failing`) : '') : L('없음', 'None'); }, channelsSection],
+    rules: [L('감지할 문제', 'What to detect'), d => L(`${Object.values(d.notify.rules).filter(r => r.on).length}개 켜짐`, `${Object.values(d.notify.rules).filter(r => r.on).length} on`), rulesSection],
+    refused: [L('거부된 연결', 'Refused connections'), d => L(`${d.registration_alerts.length}건`, `${d.registration_alerts.length}`), refusedSection],
+  };
+  if (!SECTIONS[section]) section = '';
   return [
-    h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('거부된 연결', 'Refused connections'))),
-      live(d => d.registration_alerts.length, n => n > 0 && button(L('모두 지우기', 'Clear all'), () => act('/api/admin/alerts/clear', {}, L('목록을 비웠습니다', 'Cleared'))))),
-    live(d => d.registration_alerts, alerts => {
-      if (alerts.length) store.set('alertSeen', alerts.at(-1).at);
-      setTimeout(renderNav);
-      return h('section', { class: 'panel' }, alerts.length ? list.set(alerts.slice().reverse()) : empty(L('거부된 연결이 없습니다', 'Nothing has been refused')));
-    }),
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, L('알림', 'Alerts')))),
+    h('div', { class: 'side' }, h('nav', { 'aria-label': L('알림', 'Alerts') }, Object.entries(SECTIONS).map(([key, [label, short]]) => h('a', { href: '#/notice' + (key && '/' + key), 'aria-current': key === section && 'page' }, h('b', {}, label), live(short, text => h('small', {}, text))))),
+      h('div', { class: 'side-body' }, SECTIONS[section][2]())),
   ];
 }
 
