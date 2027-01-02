@@ -261,15 +261,28 @@ function connect() {
       toast(L(`연결이 거부됨: ${a.tunnel || a.peer_ip} (${ALERTS[a.reason] || a.reason})`, `Connection refused: ${a.tunnel || a.peer_ip} (${ALERTS[a.reason] || a.reason})`), true);
     }
   };
-  socket.onclose = async () => {
+  socket.onclose = event => {
     state.connected = false;
+    if (event.code === SIGNED_OUT) return reconnect(0);
     offline(true);
-    await new Promise(r => setTimeout(r, retry));
-    retry = Math.min(retry * 1.7, 15000);
-    const check = await api('/api/tunnels');  // 로그인이 끝났으면 api()가 로그인 화면으로 보낸다
-    if (check.ok || check.reason === 'network') connect(); else offline(true, explain(check));
+    reconnect(retry);
   };
 }
+const SIGNED_OUT = 4401;  // 서버가 로그인이 끝났다고 알리는 종료 코드
+let wake = () => {};
+async function reconnect(wait) {
+  await new Promise(r => { wake = r; setTimeout(r, wait); });
+  const check = await api('/api/session');  // 로그인이 끝났으면 api()가 로그인 화면으로 보낸다
+  if (check.ok) return connect();
+  if (check.reason === 'unauthorized') return;
+  offline(true, check.reason === 'network' ? '' : explain(check));
+  retry = Math.min(retry * 1.7, 15000);
+  reconnect(retry);
+}
+// 절전에서 깨어나거나 이 탭으로 돌아오면 기다리지 않고 바로 확인한다
+const recheck = () => { if (document.hidden) return; wake(); if (state.connected) api('/api/session'); };
+addEventListener('online', recheck);
+document.addEventListener('visibilitychange', recheck);
 function offline(on, text) {
   const problem = !on && state.snap ? serverProblem(state.snap) : '';
   $('banner').hidden = !on && !problem;
@@ -1745,6 +1758,35 @@ function dashboardSection() {
     : L('꺼져 있습니다. 켜기: sudo tunneler-server 2fa enable', 'Off. To turn it on: sudo tunneler-server 2fa enable')))];
 }
 
+/* 대시보드 로그인 기록 */
+function deviceName(agent) {
+  const find = list => (list.find(([, pattern]) => pattern.test(agent)) || [''])[0];
+  const browser = find([['Edge', /Edg(e|A|iOS)?\//], ['Samsung Internet', /SamsungBrowser/], ['Opera', /OPR\//], ['Whale', /Whale\//], ['Firefox', /Firefox|FxiOS/], ['Chrome', /Chrome|CriOS/], ['Safari', /Safari/]]);
+  const system = find([['iPhone', /iPhone/], ['iPad', /iPad/], ['Android', /Android/], ['Windows', /Windows/], ['macOS', /Macintosh/], ['ChromeOS', /CrOS/], ['Linux', /Linux/]]);
+  return [browser, system].filter(Boolean).join(' · ') || agent.slice(0, 40) || '-';
+}
+function loginsSection() {
+  const RESULTS = { ok: [L('성공', 'Signed in'), 'ok'], password: [L('비밀번호 틀림', 'Wrong password'), 'bad'], code: [L('인증 번호 틀림', 'Wrong code'), 'bad'], blocked: [L('5번 틀려 차단', 'Blocked after 5 failures'), 'bad'] };
+  const holder = h('div', { class: 'paged' }), seg = h('div', { class: 'seg', role: 'group', 'aria-label': L('결과', 'Result') });
+  let page = 1, failed = false;
+  async function load() {
+    const r = await api(`/api/admin/logins?page=${page}&failed=${+failed}`);
+    if (!r.ok) return;
+    page = r.page;
+    holder.replaceChildren(...[r.items.length ? table([{ label: L('시각', 'Time') }, { label: L('결과', 'Result') }, { label: 'IP' }, { label: L('국가', 'Country') }, { label: L('기기', 'Device') }, { label: '', end: true }],
+      r.items.map(x => ({ cells: [h('span', { title: new Date(x.at).toLocaleString(locale) }, when(x.at)), h('span', { class: 'tag ' + RESULTS[x.result]?.[1] }, RESULTS[x.result]?.[0] || x.result), ipText(x.ip), country(x.country), h('span', { title: x.agent }, deviceName(x.agent)),
+        x.mine ? h('span', { class: 'tag' }, L('이 브라우저', 'This browser')) : x.active ? h('span', { class: 'tag' }, L('로그인 중', 'Signed in now'))
+          : x.result === 'blocked' && x.blocked && button(L('차단 해제', 'Unblock'), async () => { await act('/api/admin/login-unblock', { ip: x.ip }, L('차단을 해제했습니다', 'Unblocked')); load(); }, 'plain')] })))
+      : empty(failed ? L('실패한 로그인이 없습니다', 'No failed sign-ins') : L('로그인 기록이 없습니다', 'No sign-ins yet')),
+    pageFoot(page, r.pages, n => { page = n; return load(); })].filter(Boolean));
+  }
+  const draw = () => seg.replaceChildren(...[[false, L('전체', 'All')], [true, L('실패', 'Failed')]].map(([value, label]) =>
+    h('button', { type: 'button', 'aria-pressed': String(value === failed), onclick: () => { failed = value; page = 1; draw(); load(); } }, label)));
+  draw(); load();
+  parts.push({ last: state.snap.logins.rev, update() { if (this.last !== state.snap.logins.rev && !holder.contains(document.activeElement)) { this.last = state.snap.logins.rev; load(); } } });
+  return h('section', { class: 'flat' }, h('div', { class: 'flat-head' }, h('h2', {}, L('로그인 기록', 'Sign-in history')), seg), holder);
+}
+
 function accessPage(section = '') {
   const countryShort = rule => !['deny', 'allow'].includes(rule.mode) ? L('제한 없음', 'No restriction') : rule.mode === 'deny' ? L(`${rule.countries.length}개국 차단`, `${rule.countries.length} blocked`) : L(`${rule.countries.length}개국만 허용`, `Only ${rule.countries.length} allowed`);
   const join = (...x) => x.filter(Boolean).join(' · ');
@@ -1755,6 +1797,7 @@ function accessPage(section = '') {
       () => scheduleEditor({ wrap: flat, title: L('접속 허용 시간', 'Allowed hours'), note: L('서버 시간 기준', 'In server time'), read: () => state.snap.access_schedules, url: '/api/admin/schedule' })],
     bots: [L('봇 차단', 'Bot blocking'), d => join(d.bot_blocking.enabled ? L('사용 중', 'On') : L('꺼짐', 'Off'), d.bot_flags.length && L(`${d.bot_flags.length}개 차단됨`, `${d.bot_flags.length} blocked`)), botSection],
     dashboard: [L('대시보드 허용 IP', 'Dashboard allowlist'), d => join(d.admin_ip_allow.length ? L(`${d.admin_ip_allow.length}개만 허용`, `${d.admin_ip_allow.length} allowed`) : L('어디서나 로그인 가능', 'Sign-in from anywhere'), d.login_blocks.length && L(`${d.login_blocks.length}개 차단됨`, `${d.login_blocks.length} blocked`)), dashboardSection],
+    logins: [L('로그인 기록', 'Sign-in history'), d => d.logins.at ? L(`마지막 로그인 ${when(d.logins.at)}`, `Last sign-in ${when(d.logins.at)}`) : L('기록 없음', 'None yet'), loginsSection],
   };
   if (!SECTIONS[section]) section = '';
   return [

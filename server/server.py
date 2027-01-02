@@ -2116,6 +2116,23 @@ class AdminGuard:
 
 
 LOGIN_GUARD = AdminGuard(STATE["login_blocks"])
+LAST_LOGIN = {"at": HISTORY.last_login(), "rev": 0}
+
+
+def add_login(at: str, ip: str, agent: str, result: str, session: str) -> None:
+    HISTORY.login(at, ip, agent, result, session)
+    LAST_LOGIN["rev"] += 1
+    if result == "ok":
+        LAST_LOGIN["at"] = max(LAST_LOGIN["at"], at)
+    broadcast_refresh()
+
+
+def record_login(request: web.Request, result: str, session: str = "") -> None:
+    """대시보드 로그인 기록. 입력한 아이디는 남기지 않는다. 그 칸에 비밀번호를 잘못 넣는 일이 있다."""
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()  # 서버마다 시간대가 달라도 순서가 맞게
+    row = (now, client_ip(request), request.headers.get("User-Agent", "")[:300], result, session[:16])
+    add_login(*row)
+    CLUSTER.tell("login", *row)
 TWO_FACTOR = TwoFactor(STATE["two_factor"])
 
 
@@ -2223,7 +2240,7 @@ async def basic_auth_ok(request: web.Request) -> bool:
         if not TWO_FACTOR.enabled:  # 비밀번호를 아는 사람이 6자리 번호의 실패 횟수를 지우지 못하게 한다
             LOGIN_GUARD.success(ip)
         return True
-    LOGIN_GUARD.fail(ip)
+    record_login(request, "password" if LOGIN_GUARD.fail(ip) else "blocked")
     return False
 
 
@@ -2322,8 +2339,9 @@ async def gateway(request: web.Request, handler):
 class AdminFeed:
     """느린 대시보드 하나가 서버 메모리를 쓰지 않도록 전송 큐를 제한한다."""
 
-    def __init__(self, ws: web.WebSocketResponse):
+    def __init__(self, ws: web.WebSocketResponse, session: str):
         self.ws = ws
+        self.session = session  # 쿠키의 해시. Basic 인증으로 연결했으면 비어 있다
         self.watch = ""  # 실시간 로그를 보고 있는 터널
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=256)
 
@@ -2339,6 +2357,7 @@ class AdminFeed:
 
 RELEASES = "https://github.com/rhkr8521/Tunneler/releases/"
 ADMIN_FEEDS: Set[AdminFeed] = set()
+SIGNED_OUT = 4401  # 로그인이 끝나 연결을 끊는다는 WebSocket 종료 코드
 WATCHED: Set[str] = set()
 WATCHED_ELSEWHERE: Set[str] = set()  # 메인 서버의 대시보드에서 실시간 로그를 보고 있는 터널
 BW_HISTORY: Deque[Dict[str, Any]] = deque(maxlen=180)
@@ -2370,7 +2389,7 @@ def snapshot() -> Dict[str, Any]:
                       for ip, m in sorted(BOT_IP_FLAGS.items()) if m["expires_at"] > now][:500],
         "registration_alerts": [{**a, "country": country_of(a["peer_ip"])}
                                 for a in STATE["registration_alerts"][-REGISTRATION_ALERT_LIMIT:]],
-        "blocked": len(STATE["tunnel_ip_deny"]), "blocks_rev": _blocks_rev, "login_blocks": login_block_items(), "two_factor": TWO_FACTOR.enabled,
+        "blocked": len(STATE["tunnel_ip_deny"]), "blocks_rev": _blocks_rev, "login_blocks": login_block_items(), "two_factor": TWO_FACTOR.enabled, "logins": LAST_LOGIN,
         "country_rule": STATE["country_rule"], "geo": GEO.snapshot(),
         "turn": TURN_SHARE.snapshot(), "access": ACCESS.snapshot(), "https": https_status(),
         "cloudflare": CLOUDFLARE.snapshot(),
@@ -2397,7 +2416,8 @@ async def admin_ws(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=64 * 1024, timeout=3.0, protocols=(ADMIN_WS_PROTOCOL,))
     await ws.prepare(request)
     OPEN_SOCKETS.add(ws)
-    feed = AdminFeed(ws)
+    session = session_key(request.cookies.get(ADMIN_SESSION_COOKIE, ""))
+    feed = AdminFeed(ws, session if session in ADMIN_SESSIONS else "")
     try:
         await ws.send_json({"kind": "logs", "lines": list(LOG_RING)})
         await ws.send_json({"kind": "bandwidth_history", "items": list(BW_HISTORY)})
@@ -2547,6 +2567,7 @@ async def api_login(request: web.Request) -> web.Response:
             reason = "invalid_code"
     if reason:
         left = LOGIN_GUARD.fail(ip)
+        record_login(request, ("code" if reason == "invalid_code" else "password") if left else "blocked")
         return fail(reason, 401, left=left) if left else fail("ip_blocked", 403, ip=ip)
     LOGIN_GUARD.success(ip)
     if TWO_FACTOR.enabled:
@@ -2554,6 +2575,7 @@ async def api_login(request: web.Request) -> web.Response:
     token, key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     ADMIN_SESSIONS[session_key(token)] = (time.time() + ADMIN_SESSION_TTL, session_key(key))
     ring_log(f"ADMIN LOGIN {ip}")
+    record_login(request, "ok", session_key(token))
     response = web.json_response({"ok": True, "key": key})
     response.set_cookie(ADMIN_SESSION_COOKIE, token, max_age=ADMIN_SESSION_TTL, httponly=True,
                         samesite="Lax", secure=request_is_https(request), path="/")
@@ -2562,6 +2584,7 @@ async def api_login(request: web.Request) -> web.Response:
 
 async def api_logout(request: web.Request) -> web.Response:
     ADMIN_SESSIONS.pop(session_key(request.cookies.get(ADMIN_SESSION_COOKIE, "")), None)
+    close_signed_out()
     response = web.json_response({"ok": True})
     response.del_cookie(ADMIN_SESSION_COOKIE, path="/")
     return response
@@ -2777,6 +2800,20 @@ async def api_bot_unblock(request: web.Request) -> web.Response:
 
 
 @require_admin
+async def api_logins(request: web.Request) -> web.Response:
+    """대시보드 로그인 기록. 아직 로그인되어 있는 것과 지금 이 브라우저를 표시한다."""
+    items, pages, page = await HISTORY.logins(request.query.get("failed") == "1", query_int(request, "page", 1, 1, 10**6), 20)
+    now = time.time()
+    active = {k[:16] for k, (expires, _) in ADMIN_SESSIONS.items() if expires > now}
+    mine = session_key(request.cookies.get(ADMIN_SESSION_COOKIE, ""))[:16]
+    for item in items:
+        session = item.pop("session")
+        item.update(country=country_of(item["ip"]), active=session in active, mine=session in active and session == mine,
+                    blocked=LOGIN_GUARD.blocked(item["ip"]))
+    return ok(items=items, pages=pages, page=page)
+
+
+@require_admin
 async def api_login_unblock(request: web.Request) -> web.Response:
     ip = str((await request.json()).get("ip") or "").strip()
     if not LOGIN_GUARD.release(ip):
@@ -2790,8 +2827,17 @@ async def api_login_unblock(request: web.Request) -> web.Response:
 # DATA_DIR/control.sock으로만 받는다. 파일 권한 때문에 서비스 계정과 root만 연결할 수 있다.
 def sign_out_everyone() -> None:
     ADMIN_SESSIONS.clear()
+    close_signed_out()
+
+
+def close_signed_out() -> None:
+    """로그인이 끝난 대시보드의 연결을 끊는다. 대시보드는 SIGNED_OUT을 받으면 바로 로그인 화면으로 간다."""
+    now = time.time()
+    moved = CLUSTER.on and not CLUSTER.is_main and CLUSTER.sees(CLUSTER.main)  # 이제 메인 서버가 로그인을 맡는다
     for feed in list(ADMIN_FEEDS):
-        spawn(close_ws(feed.ws, b"signed_out"))
+        if moved or (feed.session and ADMIN_SESSIONS.get(feed.session, (0.0, ""))[0] <= now):
+            ADMIN_FEEDS.discard(feed)
+            spawn(close_ws(feed.ws, b"signed_out", SIGNED_OUT))
 
 
 async def control_2fa(request: web.Request) -> web.Response:
@@ -3591,6 +3637,7 @@ async def ticker() -> None:
                     last_snapshot = payload
                     for feed in ADMIN_FEEDS:
                         feed.put('{"kind":"snapshot","snapshot":' + payload + "}")
+            close_signed_out()
             if _state_dirty and count % 5 == 0:
                 write_state()
             for store in (*STORES, TODAY):
@@ -4302,6 +4349,8 @@ def hear(server: str, kind: str, *args: Any) -> None:
         guard = {g.what: g for g in (ACCESS_GUARD, TURN_GUARD, JOIN_GUARD)}.get(args[0])
         if guard and normalize_ip(args[1]):
             guard.fail(args[1], tell=False)
+    elif kind == "login" and normalize_ip(args[1]):
+        add_login(*(str(a)[:300] for a in args[:5]))
     elif kind == "claimed":
         CLUSTER.claimed(str(args[0]), float(args[1]))
     elif kind == "disconnect" and args[0] in TUNNELS:
@@ -4475,6 +4524,8 @@ async def pass_websocket(request: web.Request, http: Any, url: Any, headers: Any
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        if upstream.close_code == SIGNED_OUT:
+            await close_ws(ws, b"signed_out", SIGNED_OUT)
     finally:
         OPEN_SOCKETS.discard(ws)
         await upstream.close()
@@ -4738,6 +4789,7 @@ def make_app() -> web.Application:
     post("/api/admin/blocks/{action:add|remove|note}", api_block)
     post("/api/admin/blocks/{action:add|remove|note}/{sub}", api_block)
     post("/api/admin/login-unblock", api_login_unblock)
+    get("/api/admin/logins", api_logins)
     get("/api/admin/countries", api_countries_get)
     post("/api/admin/countries", api_countries_set)
     post("/api/admin/countries/{sub}", api_countries_set)

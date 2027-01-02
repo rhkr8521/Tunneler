@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Tuple
 
 MAX_SESSIONS_PER_DAY = 300  # IP 하나의 하루 접속 기록 수
+MAX_LOGINS = 5000  # 대시보드 로그인 기록. 성공과 실패를 따로 세어, 실패를 쏟아부어도 성공한 기록이 밀려나지 않는다
 FLUSH_SECONDS = 5.0
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS visits (
@@ -24,6 +25,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS sessions_ip ON sessions (sub, ip, day, id);
 CREATE INDEX IF NOT EXISTS sessions_day ON sessions (day);
 CREATE INDEX IF NOT EXISTS sessions_open ON sessions (id) WHERE ended IS NULL;
+CREATE TABLE IF NOT EXISTS logins (
+    id INTEGER PRIMARY KEY, at TEXT, ip TEXT, agent TEXT, result TEXT, session TEXT);
 """
 Batch = Tuple[List[tuple], List[tuple], List[tuple]]
 
@@ -100,6 +103,19 @@ class History:
             rec["end"] = datetime.datetime.now().replace(microsecond=0).isoformat()
             self.sessions[rec["id"]] = rec
 
+    def login(self, at: str, ip: str, agent: str, result: str, session: str) -> None:
+        """대시보드 로그인 한 번. result는 ok, password, code, blocked."""
+        def run() -> None:
+            try:
+                with self.db:
+                    self.db.execute("INSERT INTO logins (at, ip, agent, result, session) VALUES (?,?,?,?,?)",
+                                    (at, ip, agent, result, session))
+                    self.db.execute("DELETE FROM logins WHERE (result = 'ok') = ?1 AND id <= (SELECT id FROM logins "
+                                    "WHERE (result = 'ok') = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)", (result == "ok", MAX_LOGINS))
+            except sqlite3.Error as exc:
+                self.log(f"HISTORY cannot save a login: {exc}")
+        self.pool.submit(run)
+
     # ----- 쓰기 -----
     def _take(self) -> Batch:
         visits = [(*key, *value) for key, value in self.visits.items()]
@@ -156,6 +172,7 @@ class History:
                 with self.db:
                     for table in ("visits", "sessions", "hours"):
                         self.db.execute(f"DELETE FROM {table} WHERE day < ?", (_day(self.keep_days),))
+                    self.db.execute("DELETE FROM logins WHERE at < ?", (_day(self.keep_days),))
             except sqlite3.Error as exc:
                 self.log(f"HISTORY cannot prune: {exc}")
         await asyncio.get_running_loop().run_in_executor(self.pool, run)
@@ -277,6 +294,23 @@ class History:
                                    "ORDER BY id DESC LIMIT ?", (*args, limit))
             return [dict(zip(("start", "end", "proto", "mapping", "remote_port"), row)) for row in rows], total
         return await self._read(query)
+
+    async def logins(self, failed: bool, page: int, size: int) -> Tuple[List[Dict[str, Any]], int, int]:
+        """대시보드 로그인 기록을 최근 것부터. (목록, 쪽수, 지금 쪽)"""
+        where = "result != 'ok'" if failed else "1"
+
+        def query() -> Tuple[List[Dict[str, Any]], int, int]:
+            total = self.db.execute(f"SELECT count(*) FROM logins WHERE {where}").fetchone()[0]
+            pages = max(1, -(-total // size))
+            at = min(page, pages)
+            rows = self.db.execute(f"SELECT at, ip, agent, result, session FROM logins WHERE {where} "
+                                   "ORDER BY at DESC, id DESC LIMIT ? OFFSET ?", (size, (at - 1) * size))
+            return [dict(zip(("at", "ip", "agent", "result", "session"), row)) for row in rows], pages, at
+        return await self._read(query)
+
+    def last_login(self) -> str:
+        """마지막으로 로그인에 성공한 때. 시작할 때만 부른다."""
+        return self.db.execute("SELECT max(at) FROM logins WHERE result = 'ok'").fetchone()[0] or ""
 
     # ----- 3.0.2까지 쓰던 JSON 기록 -----
     def import_json(self, times_file: str, sessions_file: str, *unused: str) -> None:
