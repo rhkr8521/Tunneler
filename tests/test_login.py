@@ -7,6 +7,7 @@ import stat
 import sys
 import time
 
+import aiohttp
 import pytest
 
 import twofactor
@@ -99,8 +100,11 @@ def test_two_factor(run):
         assert "is on" in (await asyncio.wait_for(proc.stdout.read(), 10)).decode() and await proc.wait() == 0
 
         # 로그인되어 있던 화면은 끊기고, 비밀번호만으로는 들어올 수 없다
+        codes = []
         while not ws.closed:
-            await ws.receive(timeout=5)
+            msg = await ws.receive(timeout=5)
+            codes.append(msg.data if msg.type == aiohttp.WSMsgType.CLOSE else None)
+        assert 4401 in codes
         async with env.http.get(env.url + "/api/tunnels", headers=cookie) as r:
             assert r.status == 401
         async with env.http.get(env.url + "/api/tunnels", auth=AUTH) as r:
@@ -153,3 +157,84 @@ def test_codes_match_rfc6238(at, code):
     assert twofactor.matching_step(secret, code, at + 30) == at // 30
     assert twofactor.matching_step(secret, code, at + 90) is None
     assert twofactor.matching_step(secret, code, at, at // 30) is None
+
+
+async def feed(env, mine):
+    ws = await env.http.ws_connect(env.url + "/admin_ws", headers={"Cookie": mine["Cookie"]},
+                                   protocols=("tunneler-admin", mine["X-Tunneler-Key"]))
+    while json.loads((await ws.receive(timeout=5)).data)["kind"] != "snapshot":
+        pass
+    return ws
+
+
+async def closed(ws, within=5):
+    async def wait():
+        async for _ in ws:
+            pass
+        return ws.close_code
+    return await asyncio.wait_for(wait(), within)
+
+
+def test_open_dashboards_are_told_as_soon_as_the_sign_in_ends(run):
+    async def body(env):
+        await env.server()
+        one, two = await sign_in(env), await sign_in(env)
+        first, same, other = await feed(env, one), await feed(env, one), await feed(env, two)
+        # 로그아웃하면 그 로그인으로 연 화면만 끝난다. 다른 곳에서 한 로그인은 그대로다
+        async with env.http.post(env.url + "/api/logout", headers=one) as r:
+            assert r.status == 200
+        assert await closed(first) == await closed(same) == 4401
+        assert json.loads((await other.receive(timeout=5)).data)["kind"]
+        await other.close()
+    run(body)
+
+
+def test_dashboard_sign_ins_are_recorded(run):
+    async def body(env):
+        await env.server()
+        mine = await sign_in(env)
+
+        async def logins(query=""):
+            async with env.http.get(env.url + "/api/admin/logins" + query, headers=mine) as r:
+                assert r.status == 200
+                return await r.json()
+        for _ in range(5):
+            await attempt(env, "203.0.113.60")
+        await attempt(env, "203.0.113.60")  # 이미 차단된 뒤의 시도는 쌓지 않는다
+        await attempt(env, "203.0.113.61", "test-password")
+        data = await logins()
+        assert [(i["result"], i["ip"]) for i in data["items"]] == [
+            ("ok", "203.0.113.61"), ("blocked", "203.0.113.60"), *[("password", "203.0.113.60")] * 4, ("ok", "127.0.0.1")]
+        assert [(i["active"], i["mine"]) for i in data["items"]] == [(True, False), *[(False, False)] * 5, (True, True)]
+        assert data["items"][1]["blocked"] and "session" not in data["items"][0]
+        assert {i["result"] for i in (await logins("?failed=1"))["items"]} == {"password", "blocked"}
+        assert b"wrong" not in (env.dir / "history.db").read_bytes()
+        async with env.http.get(env.url + "/api/admin/logins") as r:
+            assert r.status == 401
+        # 서버를 다시 시작하면 로그인은 끝나지만 기록은 남는다
+        env.procs[0].terminate()
+        await env.procs[0].wait()
+        await env.server()
+        mine = await sign_in(env)
+        data = await logins()
+        assert len(data["items"]) == 8 and [i["active"] for i in data["items"]] == [True] + [False] * 7
+        assert (await env.snapshot())["logins"]["at"] == data["items"][0]["at"]
+    run(body)
+
+
+def test_a_flood_of_failures_does_not_push_out_successes(tmp_path, monkeypatch):
+    import history
+    monkeypatch.setattr(history, "MAX_LOGINS", 3)
+    store = history.History(str(tmp_path / "h.db"), 90, print)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    store.login(now, "1.1.1.1", "", "ok", "a")
+    store.login("2001-01-01T00:00:00+00:00", "1.1.1.1", "", "ok", "a")
+    for n in range(10):
+        store.login(now, f"2.2.2.{n}", "", "password", "")
+
+    async def read():
+        await store.prune()
+        return (await store.logins(False, 1, 20))[0]
+    items = asyncio.run(read())
+    store.close()
+    assert [i["ip"] for i in items] == ["2.2.2.9", "2.2.2.8", "2.2.2.7", "1.1.1.1"]

@@ -284,6 +284,8 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 .flat { background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius); overflow: hidden; }
 .panel > .figures.flat { background: none; border: 0; }
 .flat > h2 { padding: .85rem 1.15rem; border-bottom: 1px solid var(--line); }
+.flat-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; padding: .6rem 1.15rem; border-bottom: 1px solid var(--line); }
+.flat-head + .paged th { border-top: 0; }
 .flat > h2 + p { padding: .9rem 1.15rem 0; }
 .flat > h2 + p:last-child { padding-bottom: 1.1rem; }
 .flat > .body, .flat > .adder { padding: 1.15rem; }

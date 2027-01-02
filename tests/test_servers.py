@@ -4,6 +4,7 @@ import base64
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -179,6 +180,22 @@ def test_dashboard_through_the_other_server_is_the_main_one(pair):
                 msg = json.loads((await ws.receive(timeout=5)).data)
                 kinds.append(msg["kind"])
             assert msg["me"] == "198.51.100.7"  # 다른 서버를 거쳐도 접속자의 IP는 그대로다
+            # 로그아웃은 다른 서버를 거쳐 연 화면에도 바로 전해진다
+            async with a.http.post(a.url + "/api/logout", headers={**signed_in, "X-Tunneler-Key": key}) as r:
+                assert r.status == 200
+
+            async def ended():
+                async for _ in ws:
+                    pass
+                return ws.close_code
+            assert await asyncio.wait_for(ended(), 5) == 4401
+        async with a.http.get(a.url + "/api/admin/logins", auth=AUTH) as r:
+            assert (await r.json())["items"][0]["ip"] == "198.51.100.7"
+
+        async def copied():  # 메인이 바뀌어도 기록이 이어지도록 다른 서버에도 남긴다
+            with contextlib.closing(sqlite3.connect(b.dir / "history.db")) as db:
+                return db.execute("SELECT ip, result FROM logins").fetchall() == [("198.51.100.7", "ok")]
+        await a.until(copied)
         # 다른 서버로 여러 번 틀려도 그 사람만 막힌다
         for left in (4, 3, 2, 1, None):
             async with b.http.post(b.url + "/api/login", headers={**host, "X-Forwarded-For": "198.51.100.8"},
