@@ -8,25 +8,39 @@
   <link rel="icon" href="/assets/favicon.svg?v={{ASSET}}" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/app.css?v={{ASSET}}">
 </head>
-<body class="login">
-  <main class="login-box">
-    <h1 class="brand"><img src="/assets/favicon.svg?v={{ASSET}}" alt="" width="32" height="32">Tunneler</h1>
-    <form id="login" class="stack" novalidate>
-      <div id="account" class="stack">
-      <label class="field"><span data-t="username"></span>
-        <input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
-      <label class="field"><span data-t="password"></span>
-        <input name="password" type="password" autocomplete="current-password" required></label>
+<body class="entry">
+  <div class="scene">
+    <svg viewBox="0 0 660 330" aria-hidden="true">
+      <defs><linearGradient id="light" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4cf87"/><stop offset="1" stop-color="#e0a64e"/></linearGradient></defs>
+      <circle cx="330" cy="330" r="330" fill="#1b5f3f"/><circle cx="330" cy="330" r="256" fill="#f6f8f4"/>
+      <path d="M330 74a256 256 0 0 1 256 256h-32A224 224 0 0 0 330 106z" fill="#cfdcd2"/>
+      <circle cx="330" cy="330" r="206" fill="#10402a"/><circle cx="330" cy="330" r="146" fill="url(#light)"/>
+      <path d="M330 184a146 146 0 0 1 146 146h-24A122 122 0 0 0 330 208z" fill="#c58a2e"/>
+    </svg>
+    <p class="brand"><img src="/assets/favicon.svg?v={{ASSET}}" alt="" width="32" height="32">Tunneler</p>
+  </div>
+  <main>
+    <form id="login" novalidate>
+      <div>
+        <h1 id="title"></h1>
+        <p id="hint" class="muted" data-t="code_hint" hidden></p>
       </div>
-      <label id="second" class="field" hidden><span data-t="code"></span>
-        <input name="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="123456">
-        <span class="muted small" data-t="code_hint"></span></label>
+      <div id="account" class="stack">
+        <label class="field"><span data-t="username"></span>
+          <input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
+        <label class="field"><span data-t="password"></span>
+          <input name="password" type="password" autocomplete="current-password" required></label>
+      </div>
+      <div id="second" class="cells" hidden>
+        <input name="code" inputmode="numeric" autocomplete="one-time-code" aria-labelledby="title" aria-describedby="hint error">
+        <span></span><span></span><span></span><i></i><span></span><span></span><span></span>
+      </div>
       <p id="error" class="form-error" role="alert" hidden></p>
       <button class="btn primary wide" type="submit" data-t="signin"></button>
-      <button id="back" class="btn plain wide" type="button" data-t="back" hidden></button>
+      <button id="back" class="btn plain" type="button" data-t="back" hidden></button>
     </form>
+    <footer>Copyright © {{YEAR}} rhkr8521</footer>
   </main>
-  <footer class="foot"><span>Copyright © {{YEAR}} rhkr8521</span></footer>
   <script src="/assets/login.js?v={{ASSET}}"></script>
 </body>
 </html>
