@@ -14,6 +14,7 @@ from aiohttp import web
 from cluster import Cluster, Hooks, decode_code, encode_code, signed_headers
 from conftest import AUTH, BROWSER, ROOT, Env
 from fakecf import TOKEN, FakeCloudflare
+from test_login import closed
 
 SHARED, IPS = "tunnel.example.com", ("127.0.0.1", "127.0.0.2", "127.0.0.3")
 FAST = {"CLUSTER_INTERVAL": "0.3", "CLUSTER_DOWN_SECONDS": "1.5", "CLUSTER_UP_SECONDS": "0.5"}
@@ -183,12 +184,7 @@ def test_dashboard_through_the_other_server_is_the_main_one(pair):
             # 로그아웃은 다른 서버를 거쳐 연 화면에도 바로 전해진다
             async with a.http.post(a.url + "/api/logout", headers={**signed_in, "X-Tunneler-Key": key}) as r:
                 assert r.status == 200
-
-            async def ended():
-                async for _ in ws:
-                    pass
-                return ws.close_code
-            assert await asyncio.wait_for(ended(), 5) == 4401
+            assert await closed(ws) == 4401
         async with a.http.get(a.url + "/api/admin/logins", auth=AUTH) as r:
             assert (await r.json())["items"][0]["ip"] == "198.51.100.7"
 

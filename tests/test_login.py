@@ -100,11 +100,7 @@ def test_two_factor(run):
         assert "is on" in (await asyncio.wait_for(proc.stdout.read(), 10)).decode() and await proc.wait() == 0
 
         # 로그인되어 있던 화면은 끊기고, 비밀번호만으로는 들어올 수 없다
-        codes = []
-        while not ws.closed:
-            msg = await ws.receive(timeout=5)
-            codes.append(msg.data if msg.type == aiohttp.WSMsgType.CLOSE else None)
-        assert 4401 in codes
+        assert await closed(ws) == 4401
         async with env.http.get(env.url + "/api/tunnels", headers=cookie) as r:
             assert r.status == 401
         async with env.http.get(env.url + "/api/tunnels", auth=AUTH) as r:
@@ -168,10 +164,12 @@ async def feed(env, mine):
 
 
 async def closed(ws, within=5):
+    """서버가 보낸 종료 코드. ws.close_code는 답을 보내기 전에 연결이 닫히면 1006으로 바뀐다."""
     async def wait():
-        async for _ in ws:
-            pass
-        return ws.close_code
+        while True:
+            msg = await ws.receive()
+            if msg.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                return msg.data
     return await asyncio.wait_for(wait(), within)
 
 
