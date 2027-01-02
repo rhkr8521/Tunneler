@@ -4509,12 +4509,16 @@ async def pass_websocket(request: web.Request, http: Any, url: Any, headers: Any
     ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=64 * 1024, timeout=3.0, protocols=offered[:1])
     OPEN_SOCKETS.add(ws)
 
-    async def relay(source: Any, sink: Any) -> None:
-        async for msg in source:
+    async def relay(source: Any, sink: Any) -> Any:
+        """끝날 때까지 전하고, 상대가 보낸 종료 코드를 돌려준다. close_code는 답을 보내지 못하면 1006으로 바뀐다."""
+        while True:
+            msg = await source.receive()
             if msg.type == WSMsgType.TEXT:
                 await sink.send_str(msg.data)
             elif msg.type == WSMsgType.BINARY:
                 await sink.send_bytes(msg.data)
+            else:
+                return msg.data if msg.type == WSMsgType.CLOSE else None
     try:
         await ws.prepare(request)
         tasks = [asyncio.ensure_future(relay(ws, upstream)), asyncio.ensure_future(relay(upstream, ws))]
@@ -4523,8 +4527,8 @@ async def pass_websocket(request: web.Request, http: Any, url: Any, headers: Any
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if upstream.close_code == SIGNED_OUT:
+            _, ended = await asyncio.gather(*tasks, return_exceptions=True)
+        if ended == SIGNED_OUT:
             await close_ws(ws, b"signed_out", SIGNED_OUT)
     finally:
         OPEN_SOCKETS.discard(ws)
