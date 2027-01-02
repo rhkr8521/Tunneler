@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import ipaddress
 import json
 import os
 import sqlite3
@@ -13,6 +14,8 @@ from typing import Any, Callable, Dict, List, Tuple
 
 MAX_SESSIONS_PER_DAY = 300  # IP 하나의 하루 접속 기록 수
 MAX_LOGINS = 5000  # 대시보드 로그인 기록. 성공과 실패를 따로 세어, 실패를 쏟아부어도 성공한 기록이 밀려나지 않는다
+MAX_PROBLEMS = 5000
+USUAL_DAYS = 14  # 평소 수준을 볼 때 쓰는 날 수
 FLUSH_SECONDS = 5.0
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS visits (
@@ -27,8 +30,21 @@ CREATE INDEX IF NOT EXISTS sessions_day ON sessions (day);
 CREATE INDEX IF NOT EXISTS sessions_open ON sessions (id) WHERE ended IS NULL;
 CREATE TABLE IF NOT EXISTS logins (
     id INTEGER PRIMARY KEY, at TEXT, ip TEXT, agent TEXT, result TEXT, session TEXT);
+CREATE TABLE IF NOT EXISTS problems (
+    id TEXT PRIMARY KEY, at REAL, ended REAL, kind TEXT, subject TEXT, level TEXT, data TEXT, quiet INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS problems_at ON problems (at);
+CREATE TABLE IF NOT EXISTS traffic (
+    day TEXT, sub TEXT, hour INTEGER, bytes INTEGER, PRIMARY KEY (day, sub, hour)) WITHOUT ROWID;
 """
 Batch = Tuple[List[tuple], List[tuple], List[tuple]]
+
+
+def _near(ip: str) -> str:
+    """같은 곳으로 볼 대역. 통신사가 주소를 조금씩 바꿔도 처음 보는 곳이 되지 않게 한다."""
+    try:
+        return str(ipaddress.ip_network(f"{ip}/{24 if '.' in ip else 48}", strict=False))
+    except ValueError:
+        return ip
 
 
 def _day(ago: int = 0) -> str:
@@ -76,7 +92,8 @@ class History:
         raise AssertionError
 
     # ----- 기록: 메모리에만 적어 두므로 바로 끝난다 -----
-    def seen(self, sub: str, ip: str) -> None:
+    def seen(self, sub: str, ip: str) -> bool:
+        """방문을 센다. 같은 초에 온 요청이라 세지 않았으면 False."""
         now = datetime.datetime.now()
         key, stamp = (sub, now.strftime("%Y-%m-%d"), ip), now.strftime("%H:%M:%S")
         item = self.visits.get(key)
@@ -86,9 +103,10 @@ class History:
             item[0] += 1
             item[2] = stamp
         else:
-            return
+            return False
         hour = (key[1], sub, now.hour)
         self.hours[hour] = self.hours.get(hour, 0) + 1
+        return True
 
     def start(self, sub: str, ip: str, proto: str, mapping: str, port: int) -> Dict[str, Any]:
         now = datetime.datetime.now().replace(microsecond=0)
@@ -103,11 +121,15 @@ class History:
             rec["end"] = datetime.datetime.now().replace(microsecond=0).isoformat()
             self.sessions[rec["id"]] = rec
 
-    def login(self, at: str, ip: str, agent: str, result: str, session: str) -> None:
-        """대시보드 로그인 한 번. result는 ok, password, code, blocked."""
+    def login(self, at: str, ip: str, agent: str, result: str, session: str, new_place: Callable[[], None] = lambda: None) -> None:
+        """대시보드 로그인 한 번. result는 ok, password, code, blocked. 전에 로그인한 적이 없는 곳이면 new_place를 부른다."""
         def run() -> None:
             try:
                 with self.db:
+                    if result == "ok":
+                        places = {_near(row[0]) for row in self.db.execute("SELECT DISTINCT ip FROM logins WHERE result = 'ok'")}
+                        if places and _near(ip) not in places:
+                            new_place()
                     self.db.execute("INSERT INTO logins (at, ip, agent, result, session) VALUES (?,?,?,?,?)",
                                     (at, ip, agent, result, session))
                     self.db.execute("DELETE FROM logins WHERE (result = 'ok') = ?1 AND id <= (SELECT id FROM logins "
@@ -115,6 +137,59 @@ class History:
             except sqlite3.Error as exc:
                 self.log(f"HISTORY cannot save a login: {exc}")
         self.pool.submit(run)
+
+    # ----- 이상 감지 -----
+    def problem(self, p: Dict[str, Any]) -> None:
+        def run() -> None:
+            try:
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO problems VALUES (?,?,?,?,?,?,?,?)", (
+                        p["id"], p["at"], p["ended"], p["kind"], p["subject"], p["level"],
+                        json.dumps(p["data"], ensure_ascii=False), int(p["quiet"])))
+                    self.db.execute("DELETE FROM problems WHERE ended > 0 AND at < (SELECT at FROM problems ORDER BY at DESC "
+                                    "LIMIT 1 OFFSET ?)", (MAX_PROBLEMS,))
+            except sqlite3.Error as exc:
+                self.log(f"HISTORY cannot save an alert: {exc}")
+        self.pool.submit(run)
+
+    @staticmethod
+    def _problem(row: tuple) -> Dict[str, Any]:
+        p = dict(zip(("id", "at", "ended", "kind", "subject", "level", "data", "quiet"), row))
+        return {**p, "data": json.loads(p["data"]), "quiet": bool(p["quiet"])}
+
+    def all_problems(self) -> List[Dict[str, Any]]:
+        """시작할 때만 부른다."""
+        return [self._problem(r) for r in self.db.execute("SELECT * FROM problems ORDER BY at")]
+
+    async def problems(self, page: int, size: int) -> Tuple[List[Dict[str, Any]], int, int]:
+        """끝난 문제와 한 번 일어난 일을 최근 것부터. (목록, 쪽수, 지금 쪽)"""
+        def query() -> Tuple[List[Dict[str, Any]], int, int]:
+            total = self.db.execute("SELECT count(*) FROM problems WHERE ended > 0").fetchone()[0]
+            pages = max(1, -(-total // size))
+            at = min(page, pages)
+            rows = self.db.execute("SELECT * FROM problems WHERE ended > 0 ORDER BY at DESC, id LIMIT ? OFFSET ?", (size, (at - 1) * size))
+            return [self._problem(r) for r in rows], pages, at
+        return await self._read(query)
+
+    async def usual(self, traffic: Dict[Tuple[str, str, int], int]) -> Dict[str, Tuple[List[int], List[int]]]:
+        """터널마다 지난 날들의 이 시간대(앞뒤 한 시간 포함) 접속 수와 전송량. traffic은 그전에 더해 둘 새 전송량이다."""
+        now = datetime.datetime.now()
+
+        def query() -> Dict[str, Tuple[List[int], List[int]]]:
+            with self.db:
+                self.db.executemany("INSERT INTO traffic VALUES (?,?,?,?) ON CONFLICT (day, sub, hour) DO UPDATE SET bytes = bytes + excluded.bytes",
+                                    [(*key, n) for key, n in traffic.items()])
+            result: Dict[str, Tuple[List[int], List[int]]] = {}
+            for at, (table, column) in enumerate((("hours", "count"), ("traffic", "bytes"))):
+                known = dict(self.db.execute(f"SELECT sub, min(day) FROM {table} GROUP BY sub").fetchall())
+                best = {(sub, day): n for sub, day, n in self.db.execute(
+                    f"SELECT sub, day, max({column}) FROM {table} WHERE day >= ? AND day < ? AND hour BETWEEN ? AND ? GROUP BY sub, day",
+                    (_day(USUAL_DAYS), _day(), now.hour - 1, now.hour + 1))}
+                for sub, first in known.items():
+                    days = [d for d in (_day(ago) for ago in range(1, USUAL_DAYS + 1)) if d >= first]
+                    result.setdefault(sub, ([], []))[at].extend(best.get((sub, d), 0) for d in days)
+            return result
+        return await self._read(query)
 
     # ----- 쓰기 -----
     def _take(self) -> Batch:
@@ -170,9 +245,10 @@ class History:
         def run() -> None:
             try:
                 with self.db:
-                    for table in ("visits", "sessions", "hours"):
+                    for table in ("visits", "sessions", "hours", "traffic"):
                         self.db.execute(f"DELETE FROM {table} WHERE day < ?", (_day(self.keep_days),))
                     self.db.execute("DELETE FROM logins WHERE at < ?", (_day(self.keep_days),))
+                    self.db.execute("DELETE FROM problems WHERE ended > 0 AND at < ?", (time.time() - self.keep_days * 86400,))
             except sqlite3.Error as exc:
                 self.log(f"HISTORY cannot prune: {exc}")
         await asyncio.get_running_loop().run_in_executor(self.pool, run)
