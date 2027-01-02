@@ -15,7 +15,7 @@ h1, h2, h3, p, ol, pre, dl, dd { margin: 0; padding: 0; }
 h2 { font-size: 1.5rem; line-height: 1.25; }
 h3 { font-size: 1.05rem; }
 a { color: var(--accent); text-underline-offset: .2em; }
-p, li { max-width: 68ch; }
+p, li { max-width: 44rem; }
 .muted { color: var(--muted); font-size: .92rem; }
 .band { padding: clamp(36px, 5vw, 72px) max(5vw, 20px, calc((100vw - 1160px) / 2)); }
 .sunken { background: var(--sunken); }
@@ -48,15 +48,14 @@ pre { font: .9rem/1.6 var(--mono); background: var(--code); border-radius: 7px; 
 code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
 .steps pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .command { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; align-items: start; }
-.ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1.6rem 2.4rem; }
-.ways section { display: grid; gap: .6rem; align-content: start; justify-items: start; border-top: 2px solid var(--line); padding-top: 1rem; }
-.ways .command { grid-template-columns: minmax(0, 1fr); justify-items: end; width: 100%; }
-.ways pre { width: 100%; }
+.systems > div { display: grid; grid-template-columns: 11rem minmax(0, 1fr) auto; gap: .6rem 1.2rem; align-items: center; padding-block: 1rem; border-top: 1px solid var(--line); }
+.systems > div:last-child { border-bottom: 1px solid var(--line); }
+.systems .wide { grid-template-columns: 11rem minmax(0, 1fr); }
 .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 2.4rem clamp(24px, 4vw, 56px); }
 .cols > div { display: grid; gap: .9rem; align-content: start; }
-.cols .tall { grid-template-columns: minmax(0, 1fr); justify-items: end; }
+details .tall { grid-template-columns: minmax(0, 1fr); justify-items: end; }
+details .tall pre { width: 100%; }
 .cols .command pre { width: 100%; }
-.cols h2:not(:first-child) { margin-top: 1.2rem; }
 .sunken pre { background: var(--bg); }
 .ports { display: grid; gap: .3rem; font-size: .95rem; }
 .ports > div { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: 1rem; }
@@ -64,14 +63,14 @@ code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
 .route { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: center; }
 .shot picture { display: block; }
 .shot img { display: block; width: 100%; height: auto; }
-.sunken > .shot { max-width: 900px; margin: 1.6rem auto 2.4rem; }
-.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr)); gap: 1.6rem 2rem; }
-.features dt { font-weight: 700; margin-bottom: .3rem; }
-.features dd { font-size: .95rem; color: var(--muted); }
-.split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(24px, 4vw, 56px); align-items: center; }
-.split > div:first-child { display: grid; gap: 1rem; }
-.plain { padding-left: 1.3rem; display: grid; gap: .4rem; }
-.note { background: var(--warn-bg); color: var(--warn); border-radius: 7px; padding: .8rem 1rem; }
+.split { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: clamp(24px, 4vw, 56px); align-items: center; }
+.split > div:first-child { display: grid; gap: .9rem; }
+.docs { margin: 0; padding: 0; list-style: none; display: grid; gap: .55rem; }
+details { border-top: 1px solid var(--line); }
+.cols + details { margin-top: 2.8rem; }
+details:last-of-type { border-bottom: 1px solid var(--line); }
+summary { padding-block: .9rem; font-weight: 600; cursor: pointer; }
+details > :last-child { margin-bottom: 1.2rem; }
 table { width: 100%; border-collapse: collapse; margin: 1.1rem 0; font-size: .95rem; }
 th, td { text-align: left; vertical-align: top; padding: .65rem 1rem .65rem 0; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 600; font-size: .88rem; }
@@ -90,6 +89,7 @@ footer.band { display: flex; flex-wrap: wrap; gap: .6rem 1.6rem; border-top: 1px
   .steps > li::before { position: static; }
   .command { grid-template-columns: minmax(0, 1fr); justify-items: end; }
   .command pre { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .systems > div, .systems .wide { grid-template-columns: minmax(0, 1fr) auto; } .systems h3, .systems .wide > * { grid-column: 1 / -1; }
   .ports > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .copyright { margin-left: 0; width: 100%; }
   thead { display: none; }
