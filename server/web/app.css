@@ -335,13 +335,39 @@ dialog .list { max-height: 50vh; overflow: auto; margin: 0 -1.35rem; }
 
 .login { align-items: center; justify-content: center; padding: 1.25rem; }
 .login-box { flex: none; width: min(23rem, 100%); max-width: none; margin: auto 0; padding: 0; }
-.login > .foot { justify-content: flex-end; max-width: none; padding: 1.25rem 0 0; }
-.login-box .brand { font-size: 1.4rem; margin-bottom: 1.5rem; gap: .75rem; }
 .login-box form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1.4rem; gap: 1.05rem; }
 .access-host { font-size: 1.3rem; }
 .access-note { margin: .2rem 0 1.2rem; }
-.login-box .code { font-family: var(--mono); letter-spacing: .2em; }
-.login-box input { padding: .6rem .7rem; font-size: 1rem; }
+.login-box input, .entry input { padding: .6rem .7rem; font-size: 1rem; }
+
+/* 대시보드 로그인: 왼쪽은 그림, 오른쪽은 입력 */
+.entry { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); }
+.scene { --ground: 23%; position: relative; overflow: hidden; background: #17553a; }
+.scene::after { content: ""; position: absolute; inset: auto 0 0; height: var(--ground); border-top: 4px solid #2f8159; background: radial-gradient(circle, #f4cf87 2px, #0000 2.5px) 0 1.6rem / 18px 8px repeat-x #0c3221; }
+.scene svg { position: absolute; left: 55%; bottom: var(--ground); width: min(110%, 120vh); transform: translateX(-50%); }
+.scene .brand { position: absolute; z-index: 1; left: 2.4rem; top: 2.2rem; color: #f6f8f4; font-size: 1.3rem; gap: .75rem; }
+.entry main { max-width: none; margin: 0; padding: 1.5rem; display: grid; grid-template-rows: 1fr auto; gap: 1.5rem; background: var(--surface); }
+.entry form { display: grid; gap: 1.3rem; width: min(23rem, 100%); margin: auto; }
+.entry .btn.wide { min-height: 46px; font-size: 1rem; }
+.entry #back { justify-self: center; }
+.entry footer { color: var(--muted); font-size: .82rem; text-align: right; }
+.cells { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) .7rem repeat(3, minmax(0, 1fr)); gap: .45rem; align-items: center; }
+.cells input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: text; }
+.cells span { display: grid; place-items: center; height: 58px; border: 1px solid var(--line-strong); border-radius: 9px; font: 600 1.6rem var(--mono); }
+.cells i { height: 2px; background: var(--line-strong); }
+.cells input:focus ~ .on { border: 2px solid var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent); }
+.cells input:focus ~ .on:empty::after { content: ""; width: 2px; height: 26px; background: var(--accent); }
+.cells .bad { border-color: var(--danger); color: var(--danger); }
+.cells input:focus ~ .bad { box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 16%, transparent); }
+@media (max-width: 760px) {
+  .entry { grid-template-columns: minmax(0, 1fr); grid-template-rows: 170px 1fr; }
+  .scene { --ground: 28px; }
+  .scene::after { border-top-width: 3px; background-position-y: .5rem; }
+  .scene svg { left: 50%; width: 262px; }
+  .scene .brand { left: 1.25rem; top: 1.1rem; font-size: 1.15rem; }
+  .entry main { padding: 2rem 1.25rem 1.25rem; }
+  .entry form { margin: 0 auto; align-content: start; }
+}
 
 @media (max-width: 1260px) { .top { gap: .7rem; } }
 @media (max-width: 1190px) {

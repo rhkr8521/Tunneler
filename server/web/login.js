@@ -10,9 +10,9 @@
     invalid_credentials: '아이디 또는 비밀번호가 맞지 않습니다.',
     too_many_attempts: s => `로그인에 여러 번 실패했습니다. ${s}초 뒤에 다시 시도하세요.`,
     left: n => ` ${n}번 더 틀리면 이 IP가 차단됩니다.`,
-    ip_blocked: ip => `로그인에 5번 실패해 이 IP(${ip})를 차단했습니다. 서버에서 sudo tunneler-server unblock ${ip} 를 실행하면 풀립니다.`,
-    code: '인증 번호', code_hint: 'Google Authenticator 앱에 나온 6자리 번호를 입력하세요.', back: '처음으로',
-    invalid_code: '인증 번호가 맞지 않습니다. 새 번호가 나오면 다시 입력하세요.', empty_code: '6자리 번호를 입력하세요.',
+    ip_blocked: ip => `로그인에 5번 실패해 이 IP(${ip})를 차단했습니다.`,
+    code: '인증 번호 입력', code_hint: 'Google Authenticator 앱에 나온 6자리 번호', confirm: '확인', back: '다른 계정으로 로그인',
+    invalid_code: '번호가 맞지 않습니다. 앱에 새로 나온 번호를 입력하세요.',
     forbidden_by_ip: '이 IP에서는 대시보드에 접속할 수 없습니다.',
     admin_not_configured: '관리자 계정이 설정되지 않았습니다. 서버에서 sudo tunneler-server setup을 실행하세요.',
     access: '이 주소는 로그인한 사람만 볼 수 있습니다.', access_denied: u => `${u} 사용자는 이 주소를 볼 수 없습니다. 다른 사용자로 로그인하세요.`,
@@ -24,9 +24,9 @@
     invalid_credentials: 'The username or password is incorrect.',
     too_many_attempts: s => `Too many failed attempts. Try again in ${s} seconds.`,
     left: n => ` ${n} more failed ${n === 1 ? 'attempt' : 'attempts'} will block this IP address.`,
-    ip_blocked: ip => `This IP address (${ip}) is blocked after 5 failed sign-ins. To release it, run sudo tunneler-server unblock ${ip} on the server.`,
-    code: 'Verification code', code_hint: 'Enter the 6-digit code from Google Authenticator.', back: 'Start over',
-    invalid_code: 'That code is not right. Try the next one the app shows.', empty_code: 'Enter the 6-digit code.',
+    ip_blocked: ip => `This IP address (${ip}) is blocked after 5 failed sign-ins.`,
+    code: 'Enter the code', code_hint: 'The 6-digit code in Google Authenticator', confirm: 'Confirm', back: 'Use another account',
+    invalid_code: 'That code is not right. Enter the next one the app shows.',
     forbidden_by_ip: 'The dashboard is not available from this IP address.',
     admin_not_configured: 'No admin account is set up. Run sudo tunneler-server setup on the server.',
     access: 'Sign in to open this address.', access_denied: u => `${u} cannot open this address. Sign in as someone else.`,
@@ -39,16 +39,45 @@
   const form = document.getElementById('login');
   const error = document.getElementById('error');
   const button = form.querySelector('button');
-  const second = document.getElementById('second'), back = document.getElementById('back');
-  let timer = 0, asking = false;
+  const title = document.getElementById('title'), second = document.getElementById('second'), back = document.getElementById('back');
+  let timer = 0, asking = false, busy = false, waiting = false, refused = '';
+  const refresh = () => {
+    button.disabled = busy || waiting || (asking && (form.code.value.length < 6 || form.code.value === refused));
+    button.textContent = busy ? text.busy : asking ? text.confirm : text.signin;
+  };
+  // 입력 칸은 하나이고, 여섯 칸에는 그 값을 나눠 보여 주기만 한다
+  const draw = () => {
+    const value = form.code.value, bad = value !== '' && value === refused;
+    [...second.querySelectorAll('span')].forEach((cell, i) => {
+      cell.textContent = value[i] || '';
+      cell.className = bad ? 'bad' : i === Math.min(value.length, 5) ? 'on' : '';
+    });
+    refresh();
+  };
   const ask = on => {  // 비밀번호가 맞으면 인증 번호만 묻는다
     asking = on;
     document.getElementById('account').hidden = on;
-    second.hidden = back.hidden = !on;
-    form.code.value = '';
+    second.hidden = back.hidden = document.getElementById('hint').hidden = !on;
+    title.textContent = on ? text.code : text.signin;
+    form.code.value = refused = '';
+    draw();
     (on ? form.code : form.password).focus();
   };
-  if (back) back.addEventListener('click', () => { form.password.value = ''; show(''); ask(false); });
+  if (!access) {
+    title.textContent = text.signin;
+    back.addEventListener('click', () => { form.password.value = ''; show(''); ask(false); form.username.select(); });
+    form.code.addEventListener('input', () => {
+      form.code.value = form.code.value.replace(/\D/g, '').slice(0, 6);
+      if (refused) { refused = ''; show(''); }
+      draw();
+      if (!button.disabled) form.requestSubmit();
+    });
+    // 고칠 때는 늘 끝에서 지우고, 다 찬 번호는 통째로 바꾼다
+    form.code.addEventListener('click', () => {
+      const n = form.code.value.length;
+      form.code.setSelectionRange(n === 6 ? 0 : n, n);
+    });
+  }
   // 이미 로그인되어 있으면 바로 연다
   let key = null;
   try { key = !access && localStorage.getItem('tunneler.key'); } catch { /* 저장소를 쓸 수 없는 환경 */ }
@@ -85,7 +114,8 @@
   function countdown(seconds) {
     clearInterval(timer);
     const tick = () => {
-      button.disabled = seconds > 0;
+      waiting = seconds > 0;
+      refresh();
       show(seconds > 0 ? text.too_many_attempts(seconds) : '');
       if (seconds-- <= 0) clearInterval(timer);
     };
@@ -97,12 +127,13 @@
     event.preventDefault();
     const username = form.username.value.trim();
     const password = form.password.value;
-    const code = asking ? form.code.value.replace(/\s/g, '') : '';
+    const code = asking ? form.code.value : '';
+    if (busy || waiting) return;
     if (!username || !password) return show(text.empty);
-    if (asking && !/^\d{6}$/.test(code)) { form.code.focus(); return show(text.empty_code); }
+    if (asking && (code.length < 6 || code === refused)) return form.code.focus();
     show('');
-    button.disabled = true;
-    button.textContent = text.busy;
+    busy = true;
+    refresh();
     try {
       const response = await fetch(access ? '/access/login' : '/api/login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, code, to }),
@@ -117,11 +148,12 @@
       else if (data.retry_after > 0) countdown(data.retry_after);
       else show(typeof text[data.reason] === 'string' ? text[data.reason] + (data.left ? text.left(data.left) : '') : text.network);
       if (data.reason === 'invalid_credentials') { if (asking) ask(false); form.password.select(); }
-      if (data.reason === 'invalid_code') form.code.select();
+      if (data.reason === 'invalid_code') { refused = code; draw(); form.code.select(); }
     } catch {
       show(text.network);
+    } finally {
+      busy = false;
+      refresh();
     }
-    button.textContent = text.signin;
-    if (!button.disabled || !error.textContent.match(/\d/)) button.disabled = false;
   });
 })();
